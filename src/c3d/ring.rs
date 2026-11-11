@@ -583,6 +583,9 @@ impl<'a> RingCursor<'a> {
                 | OP_STENCIL_OP
                 | OP_STENCIL_MASK
                 | OP_CLEAR_STENCIL
+                | OP_STENCIL_FUNC_SEPARATE
+                | OP_STENCIL_MASK_SEPARATE
+                | OP_STENCIL_OP_SEPARATE
         )
     }
 
@@ -979,6 +982,47 @@ impl<'a> RingCursor<'a> {
                 fixed!(1);
                 Command::ClearStencil {
                     value: w32(body, 0),
+                }
+            }
+            OP_BLEND_COLOR => {
+                fixed!(4);
+                Command::BlendColor {
+                    r: f32b(body, 0),
+                    g: f32b(body, 1),
+                    b: f32b(body, 2),
+                    a: f32b(body, 3),
+                }
+            }
+            OP_BLEND_EQUATION_SEPARATE => {
+                fixed!(2);
+                Command::BlendEquationSeparate {
+                    mode_rgb: w32(body, 0),
+                    mode_a: w32(body, 1),
+                }
+            }
+            OP_STENCIL_FUNC_SEPARATE => {
+                fixed!(4);
+                Command::StencilFuncSeparate {
+                    face: w32(body, 0),
+                    func: w32(body, 1),
+                    reference: w32(body, 2),
+                    mask: w32(body, 3),
+                }
+            }
+            OP_STENCIL_MASK_SEPARATE => {
+                fixed!(2);
+                Command::StencilMaskSeparate {
+                    face: w32(body, 0),
+                    mask: w32(body, 1),
+                }
+            }
+            OP_STENCIL_OP_SEPARATE => {
+                fixed!(4);
+                Command::StencilOpSeparate {
+                    face: w32(body, 0),
+                    fail: w32(body, 1),
+                    zfail: w32(body, 2),
+                    zpass: w32(body, 3),
                 }
             }
 
@@ -4541,14 +4585,112 @@ mod tests {
     }
 
     #[test]
+    fn decodes_blend_color() {
+        let f = |v: f32| v.to_bits();
+        let words = [
+            header(OP_BLEND_COLOR, 5),
+            f(0.25),
+            f(0.5),
+            f(0.75),
+            f(1.0),
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 20);
+        assert_eq!(
+            step,
+            Step::Command(Command::BlendColor {
+                r: 0.25,
+                g: 0.5,
+                b: 0.75,
+                a: 1.0,
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_blend_equation_separate() {
+        let words = [header(OP_BLEND_EQUATION_SEPARATE, 3), 0x8006, 0x800A];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 12);
+        assert_eq!(
+            step,
+            Step::Command(Command::BlendEquationSeparate {
+                mode_rgb: 0x8006,
+                mode_a: 0x800A,
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_stencil_func_separate() {
+        let words = [
+            header(OP_STENCIL_FUNC_SEPARATE, 5),
+            0x0404,
+            0x0207,
+            1,
+            0xFF,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 20);
+        assert_eq!(
+            step,
+            Step::Command(Command::StencilFuncSeparate {
+                face: 0x0404,
+                func: 0x0207,
+                reference: 1,
+                mask: 0xFF,
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_stencil_mask_separate() {
+        let words = [header(OP_STENCIL_MASK_SEPARATE, 3), 0x0405, 0xFF];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 12);
+        assert_eq!(
+            step,
+            Step::Command(Command::StencilMaskSeparate {
+                face: 0x0405,
+                mask: 0xFF,
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_stencil_op_separate() {
+        let words = [
+            header(OP_STENCIL_OP_SEPARATE, 5),
+            0x0408,
+            0x1E00,
+            0x1E00,
+            0x1E01,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 20);
+        assert_eq!(
+            step,
+            Step::Command(Command::StencilOpSeparate {
+                face: 0x0408,
+                fail: 0x1E00,
+                zfail: 0x1E00,
+                zpass: 0x1E01,
+            })
+        );
+    }
+
+    #[test]
     fn stencil_opcodes_are_e_bad_opcode_without_programmable() {
         let mut c = config(true);
         c.programmable = false;
-        let cases: [(u16, u16); 4] = [
+        let cases: [(u16, u16); 7] = [
             (OP_STENCIL_FUNC, 4),
             (OP_STENCIL_OP, 4),
             (OP_STENCIL_MASK, 2),
             (OP_CLEAR_STENCIL, 2),
+            (OP_STENCIL_FUNC_SEPARATE, 5),
+            (OP_STENCIL_MASK_SEPARATE, 3),
+            (OP_STENCIL_OP_SEPARATE, 5),
         ];
         for (opcode, length) in cases {
             let words = vec![header(opcode, length)]

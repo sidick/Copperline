@@ -2070,6 +2070,9 @@ pub struct PipelineKey {
     pub blend_src_alpha: BlendFactorKey,
     pub blend_dst_alpha: BlendFactorKey,
     pub blend_equation: BlendEquationKey,
+    /// `BLEND_EQUATION_SEPARATE`'s `mode_a` (spec draft 0.19, opcode
+    /// `0x021F`); `blend_equation` above is `mode_rgb`.
+    pub blend_equation_alpha: BlendEquationKey,
     pub cull: Option<FaceKey>,
     pub front_face_ccw: bool,
     /// `POLYGON_MODE`, gated to `Fill` at pipeline-build time for any
@@ -2214,32 +2217,56 @@ impl StencilOpKey {
     }
 }
 
-/// A pipeline's full stencil-test configuration (`STENCIL_FUNC`/
-/// `STENCIL_OP`/`STENCIL_MASK`'s *pipeline-fixed* half -- the reference
-/// value is draw-time state instead, set via `set_stencil_reference`,
-/// since `wgpu` allows that without rebuilding the pipeline). Applies to
-/// both faces alike, per the spec's "there is no separate front/back
-/// stencil func in version 1".
+/// One face's `STENCIL_OP_SEPARATE`/`STENCIL_FUNC_SEPARATE` pipeline-fixed
+/// state (spec draft 0.19, opcodes `0x0220`/`0x0222`) -- the reference
+/// value stays draw-time state (`set_stencil_reference`), same as before
+/// this split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StencilKey {
+pub struct StencilFaceKey {
     func: CompareFuncKey,
     fail: StencilOpKey,
     zfail: StencilOpKey,
     zpass: StencilOpKey,
+}
+impl StencilFaceKey {
+    fn to_wgpu(self) -> wgpu::StencilFaceState {
+        wgpu::StencilFaceState {
+            compare: self.func.to_wgpu(),
+            fail_op: self.fail.to_wgpu(),
+            depth_fail_op: self.zfail.to_wgpu(),
+            pass_op: self.zpass.to_wgpu(),
+        }
+    }
+}
+
+/// A pipeline's full stencil-test configuration (`STENCIL_FUNC`/
+/// `STENCIL_OP`/`STENCIL_MASK`'s *pipeline-fixed* half -- the reference
+/// value is draw-time state instead, set via `set_stencil_reference`,
+/// since `wgpu` allows that without rebuilding the pipeline). `front`/
+/// `back` are genuinely independent since `STENCIL_FUNC_SEPARATE`/
+/// `STENCIL_OP_SEPARATE` (spec draft 0.19, opcodes `0x0220`/`0x0222`):
+/// `wgpu::StencilState` has a real per-face `StencilFaceState` slot for
+/// exactly this. `read_mask`/`write_mask` stay ONE shared value, though
+/// -- a genuine `wgpu` limitation (`wgpu::StencilState` has one
+/// `read_mask`/`write_mask`, not per-face ones, unlike real GL's
+/// `GL_STENCIL_(BACK_)VALUE_MASK`/`GL_STENCIL_(BACK_)WRITEMASK`), so a
+/// draw whose front/back masks genuinely differ uses the front-face
+/// value for both at render time; `glGet(GL_STENCIL_BACK_*)` on the
+/// guest side still answers correctly either way (`state.rs`'s
+/// `RasterState::stencil_*_back` fields), since that only needs the
+/// shadow, not the render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StencilKey {
+    front: StencilFaceKey,
+    back: StencilFaceKey,
     read_mask: u8,
     write_mask: u8,
 }
 impl StencilKey {
     fn to_wgpu(self) -> wgpu::StencilState {
-        let face = wgpu::StencilFaceState {
-            compare: self.func.to_wgpu(),
-            fail_op: self.fail.to_wgpu(),
-            depth_fail_op: self.zfail.to_wgpu(),
-            pass_op: self.zpass.to_wgpu(),
-        };
         wgpu::StencilState {
-            front: face,
-            back: face,
+            front: self.front.to_wgpu(),
+            back: self.back.to_wgpu(),
             read_mask: self.read_mask as u32,
             write_mask: self.write_mask as u32,
         }
@@ -2259,6 +2286,16 @@ pub enum BlendFactorKey {
     DstColor,
     OneMinusDstColor,
     SrcAlphaSaturate,
+    // Constant-colour factors, added alongside BLEND_COLOR (spec draft
+    // 0.19, opcode 0x021E): wgpu::BlendFactor::Constant/OneMinusConstant
+    // read whatever RenderPass::set_blend_constant was last called with,
+    // which pipeline_key_from_state's caller sets from
+    // RasterState::blend_color each draw -- see build_pipeline/the draw
+    // path for the set_blend_constant call.
+    ConstantColor,
+    OneMinusConstantColor,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
 }
 impl From<BlendFactor> for BlendFactorKey {
     fn from(f: BlendFactor) -> Self {
@@ -2274,6 +2311,10 @@ impl From<BlendFactor> for BlendFactorKey {
             BlendFactor::DstColor => Self::DstColor,
             BlendFactor::OneMinusDstColor => Self::OneMinusDstColor,
             BlendFactor::SrcAlphaSaturate => Self::SrcAlphaSaturate,
+            BlendFactor::ConstantColor => Self::ConstantColor,
+            BlendFactor::OneMinusConstantColor => Self::OneMinusConstantColor,
+            BlendFactor::ConstantAlpha => Self::ConstantAlpha,
+            BlendFactor::OneMinusConstantAlpha => Self::OneMinusConstantAlpha,
         }
     }
 }
@@ -2291,6 +2332,18 @@ impl BlendFactorKey {
             Self::DstColor => wgpu::BlendFactor::Dst,
             Self::OneMinusDstColor => wgpu::BlendFactor::OneMinusDst,
             Self::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
+            Self::ConstantColor => wgpu::BlendFactor::Constant,
+            Self::OneMinusConstantColor => wgpu::BlendFactor::OneMinusConstant,
+            // wgpu has one Constant/OneMinusConstant pair, not separate
+            // colour/alpha constants (unlike GL's four distinct
+            // enumerants) -- RenderPass::set_blend_constant sets all four
+            // wgpu::Color channels from BLEND_COLOR's r/g/b/a together, so
+            // the alpha-only constant factors read the same underlying
+            // value as their colour counterparts, which is correct: GL's
+            // CONSTANT_ALPHA is BLEND_COLOR's alpha channel, exactly what
+            // wgpu's Color.a already carries.
+            Self::ConstantAlpha => wgpu::BlendFactor::Constant,
+            Self::OneMinusConstantAlpha => wgpu::BlendFactor::OneMinusConstant,
         }
     }
 }
@@ -4757,6 +4810,7 @@ impl Renderer {
         };
         let blend = if key.blend {
             let operation = key.blend_equation.to_wgpu();
+            let operation_alpha = key.blend_equation_alpha.to_wgpu();
             Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: key.blend_src.to_wgpu(),
@@ -4766,7 +4820,7 @@ impl Renderer {
                 alpha: wgpu::BlendComponent {
                     src_factor: key.blend_src_alpha.to_wgpu(),
                     dst_factor: key.blend_dst_alpha.to_wgpu(),
-                    operation,
+                    operation: operation_alpha,
                 },
             })
         } else {
@@ -4999,10 +5053,21 @@ impl Renderer {
         };
         let stencil = if state.is_enabled(state::Capability::StencilTest) {
             Some(StencilKey {
-                func: raster.stencil_func.into(),
-                fail: raster.stencil_fail_op.into(),
-                zfail: raster.stencil_zfail_op.into(),
-                zpass: raster.stencil_zpass_op.into(),
+                front: StencilFaceKey {
+                    func: raster.stencil_func.into(),
+                    fail: raster.stencil_fail_op.into(),
+                    zfail: raster.stencil_zfail_op.into(),
+                    zpass: raster.stencil_zpass_op.into(),
+                },
+                back: StencilFaceKey {
+                    func: raster.stencil_func_back.into(),
+                    fail: raster.stencil_fail_op_back.into(),
+                    zfail: raster.stencil_zfail_op_back.into(),
+                    zpass: raster.stencil_zpass_op_back.into(),
+                },
+                // Front-face masks for both, per StencilKey's own doc
+                // comment above (wgpu has one shared read_mask/
+                // write_mask, not per-face).
                 read_mask: (raster.stencil_read_mask & 0xFF) as u8,
                 write_mask: (raster.stencil_write_mask & 0xFF) as u8,
             })
@@ -5055,6 +5120,7 @@ impl Renderer {
             blend_src_alpha: raster.blend_src_alpha.into(),
             blend_dst_alpha: raster.blend_dst_alpha.into(),
             blend_equation: raster.blend_equation.into(),
+            blend_equation_alpha: raster.blend_equation_alpha.into(),
             cull,
             front_face_ccw: raster.front_face == FrontFace::Ccw,
             // wgpu has no per-face POLYGON_MODE (unlike cull_mode/
@@ -6446,6 +6512,22 @@ impl Renderer {
         (sw > 0 && sh > 0).then_some((x, y, sw, sh))
     }
 
+    /// `BLEND_COLOR`'s current value (spec draft 0.19, opcode `0x021E`)
+    /// as `wgpu::Color`, for `RenderPass::set_blend_constant` -- draw-time
+    /// state, same shape as `stencil_ref`'s `set_stencil_reference` right
+    /// next to every call site below, since `wgpu` lets the blend
+    /// constant change without rebuilding the pipeline, same as the
+    /// stencil reference.
+    fn blend_constant(state: &State) -> wgpu::Color {
+        let [r, g, b, a] = state.raster.blend_color;
+        wgpu::Color {
+            r: r as f64,
+            g: g as f64,
+            b: b as f64,
+            a: a as f64,
+        }
+    }
+
     /// `VIEWPORT`/`DEPTH_RANGE` for a programmable draw (spec commit
     /// `a5f8f04`: both are reachable under `CAP_PROGRAMMABLE` now, not
     /// just `CAP_TRANSFORM`). Unlike the fixed-function GL-space path
@@ -7178,6 +7260,7 @@ impl Renderer {
             });
             pass.set_pipeline(pipeline);
             pass.set_stencil_reference(state.raster.stencil_ref & 0xFF);
+            pass.set_blend_constant(Self::blend_constant(state));
             if let Some((x, y, sw, sh)) = Self::clamped_scissor_rect(state, def.width, def.height) {
                 pass.set_scissor_rect(x, y, sw, sh);
             }
@@ -9495,7 +9578,7 @@ impl Renderer {
                 alpha: wgpu::BlendComponent {
                     src_factor: BlendFactorKey::from(state.raster.blend_src_alpha).to_wgpu(),
                     dst_factor: BlendFactorKey::from(state.raster.blend_dst_alpha).to_wgpu(),
-                    operation: BlendEquationKey::from(state.raster.blend_equation).to_wgpu(),
+                    operation: BlendEquationKey::from(state.raster.blend_equation_alpha).to_wgpu(),
                 },
             })
         } else {
@@ -9590,10 +9673,18 @@ impl Renderer {
                     }),
                     stencil: if state.enables.stencil_test {
                         StencilKey {
-                            func: state.raster.stencil_func.into(),
-                            fail: state.raster.stencil_fail_op.into(),
-                            zfail: state.raster.stencil_zfail_op.into(),
-                            zpass: state.raster.stencil_zpass_op.into(),
+                            front: StencilFaceKey {
+                                func: state.raster.stencil_func.into(),
+                                fail: state.raster.stencil_fail_op.into(),
+                                zfail: state.raster.stencil_zfail_op.into(),
+                                zpass: state.raster.stencil_zpass_op.into(),
+                            },
+                            back: StencilFaceKey {
+                                func: state.raster.stencil_func_back.into(),
+                                fail: state.raster.stencil_fail_op_back.into(),
+                                zfail: state.raster.stencil_zfail_op_back.into(),
+                                zpass: state.raster.stencil_zpass_op_back.into(),
+                            },
                             read_mask: (state.raster.stencil_read_mask & 0xFF) as u8,
                             write_mask: (state.raster.stencil_write_mask & 0xFF) as u8,
                         }
@@ -9660,6 +9751,7 @@ impl Renderer {
             });
             pass.set_pipeline(&pipeline);
             pass.set_stencil_reference(state.raster.stencil_ref & 0xFF);
+            pass.set_blend_constant(Self::blend_constant(state));
             if let Some((_, bind_group)) = &uniform_bind_group {
                 pass.set_bind_group(0, bind_group, &[]);
             }

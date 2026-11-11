@@ -1209,6 +1209,52 @@ impl Context {
             }
             Command::StencilMask { mask } => self.state.set_stencil_mask(mask),
             Command::ClearStencil { value } => self.state.set_clear_stencil(value),
+            Command::BlendColor { r, g, b, a } => self.state.set_blend_color(r, g, b, a),
+            Command::BlendEquationSeparate { mode_rgb, mode_a } => {
+                let mode_rgb = self.decode_gl(state::BlendEquation::from_gl(mode_rgb));
+                let mode_a = self.decode_gl(state::BlendEquation::from_gl(mode_a));
+                let (Some(mode_rgb), Some(mode_a)) = (mode_rgb, mode_a) else {
+                    return;
+                };
+                self.state.set_blend_equation_separate(mode_rgb, mode_a);
+            }
+            Command::StencilFuncSeparate {
+                face,
+                func,
+                reference,
+                mask,
+            } => {
+                let face = self.decode_gl(state::Face::from_gl(face));
+                let func = self.decode_gl(state::StencilCompareFunc::from_gl(func));
+                let (Some(face), Some(func)) = (face, func) else {
+                    return;
+                };
+                self.state
+                    .set_stencil_func_separate(face, func, reference, mask);
+            }
+            Command::StencilMaskSeparate { face, mask } => {
+                let Some(face) = self.decode_gl(state::Face::from_gl(face)) else {
+                    return;
+                };
+                self.state.set_stencil_mask_separate(face, mask);
+            }
+            Command::StencilOpSeparate {
+                face,
+                fail,
+                zfail,
+                zpass,
+            } => {
+                let face = self.decode_gl(state::Face::from_gl(face));
+                let fail = self.decode_gl(state::StencilOp::from_gl(fail));
+                let zfail = self.decode_gl(state::StencilOp::from_gl(zfail));
+                let zpass = self.decode_gl(state::StencilOp::from_gl(zpass));
+                let (Some(face), Some(fail), Some(zfail), Some(zpass)) =
+                    (face, fail, zfail, zpass)
+                else {
+                    return;
+                };
+                self.state.set_stencil_op_separate(face, fail, zfail, zpass);
+            }
 
             Command::MatrixMode { mode } => {
                 let Some(m) = self.decode_gl(state::MatrixMode::from_gl(mode)) else {

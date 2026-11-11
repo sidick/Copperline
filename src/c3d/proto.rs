@@ -266,6 +266,20 @@ pub const OP_STENCIL_FUNC: u16 = 0x021A;
 pub const OP_STENCIL_OP: u16 = 0x021B;
 pub const OP_STENCIL_MASK: u16 = 0x021C;
 pub const OP_CLEAR_STENCIL: u16 = 0x021D;
+/// `BLEND_COLOR`/`BLEND_EQUATION_SEPARATE`: baseline, same tier as
+/// `BLEND_FUNC`/`BLEND_EQUATION` -- blending carries no capability bit.
+/// Added to close real `glBlendColor`/`glBlendEquationSeparate` gaps found
+/// by the OGLES2 guest library's binary-compatibility dispatch-table work
+/// (`docs/internals/c3d.md`'s draft-0.19 entry).
+pub const OP_BLEND_COLOR: u16 = 0x021E;
+pub const OP_BLEND_EQUATION_SEPARATE: u16 = 0x021F;
+/// `STENCIL_FUNC_SEPARATE`/`STENCIL_MASK_SEPARATE`/`STENCIL_OP_SEPARATE`:
+/// `CAP_PROGRAMMABLE`, same gating as their non-`_SEPARATE` siblings above.
+/// Each takes an explicit `face` (`FRONT`/`BACK`/`FRONT_AND_BACK`); the
+/// non-`_SEPARATE` opcodes keep setting both faces alike.
+pub const OP_STENCIL_FUNC_SEPARATE: u16 = 0x0220;
+pub const OP_STENCIL_MASK_SEPARATE: u16 = 0x0221;
+pub const OP_STENCIL_OP_SEPARATE: u16 = 0x0222;
 
 // Matrix (0x03xx) -- `c3d-cmd-matrix`, `CAP_TRANSFORM`.
 pub const OP_MATRIX_MODE: u16 = 0x0300;
@@ -1001,6 +1015,38 @@ pub enum Command<'a> {
     /// `CLEAR_STENCIL`, `CAP_PROGRAMMABLE`.
     ClearStencil {
         value: u32,
+    },
+    /// `BLEND_COLOR`, baseline (same tier as `BLEND_FUNC`).
+    BlendColor {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    },
+    /// `BLEND_EQUATION_SEPARATE`, baseline.
+    BlendEquationSeparate {
+        mode_rgb: u32,
+        mode_a: u32,
+    },
+    /// `STENCIL_FUNC_SEPARATE`, `CAP_PROGRAMMABLE`. `face` is
+    /// `FRONT`/`BACK`/`FRONT_AND_BACK`.
+    StencilFuncSeparate {
+        face: u32,
+        func: u32,
+        reference: u32,
+        mask: u32,
+    },
+    /// `STENCIL_MASK_SEPARATE`, `CAP_PROGRAMMABLE`.
+    StencilMaskSeparate {
+        face: u32,
+        mask: u32,
+    },
+    /// `STENCIL_OP_SEPARATE`, `CAP_PROGRAMMABLE`.
+    StencilOpSeparate {
+        face: u32,
+        fail: u32,
+        zfail: u32,
+        zpass: u32,
     },
 
     // Matrix (0x03xx) -- CAP_TRANSFORM.

@@ -227,6 +227,12 @@ gl_enum! {
         DstColor = 0x0306,             // GL_DST_COLOR
         OneMinusDstColor = 0x0307,     // GL_ONE_MINUS_DST_COLOR
         SrcAlphaSaturate = 0x0308,     // GL_SRC_ALPHA_SATURATE
+        // The four constant-colour factors, added alongside BLEND_COLOR
+        // (spec draft 0.19, opcode 0x021E) -- see c3d.md's draft history.
+        ConstantColor = 0x8001,            // GL_CONSTANT_COLOR
+        OneMinusConstantColor = 0x8002,    // GL_ONE_MINUS_CONSTANT_COLOR
+        ConstantAlpha = 0x8003,            // GL_CONSTANT_ALPHA
+        OneMinusConstantAlpha = 0x8004,    // GL_ONE_MINUS_CONSTANT_ALPHA
     }
 }
 
@@ -1201,22 +1207,57 @@ pub struct RasterState {
     pub point_size: f32,
     pub polygon_mode_front: PolygonMode,
     pub polygon_mode_back: PolygonMode,
-    /// `STENCIL_FUNC`'s `func`, `CAP_PROGRAMMABLE`. Applies to both
-    /// faces; there is no separate front/back stencil func in version 1.
+    /// `STENCIL_FUNC`'s `func`, `CAP_PROGRAMMABLE`. Front-face copy;
+    /// `STENCIL_FUNC`/`STENCIL_OP`/`STENCIL_MASK` (no face argument) write
+    /// both this and the `_back` copy below alike, matching
+    /// `STENCIL_FUNC_SEPARATE`/`STENCIL_OP_SEPARATE`/`STENCIL_MASK_SEPARATE`
+    /// (draft 0.19) called with `face` `FRONT_AND_BACK`.
     pub stencil_func: StencilCompareFunc,
-    /// `STENCIL_FUNC`'s `ref`.
+    /// `STENCIL_FUNC`'s `ref`, front face. `wgpu::RenderPass::
+    /// set_stencil_reference` only accepts one reference value for both
+    /// faces, so a draw whose front/back references genuinely differ
+    /// (via `STENCIL_FUNC_SEPARATE`) uses this front value for both at
+    /// render time -- a real, documented `wgpu` backend limitation, not
+    /// a guest-facing one: the shadow/query path above still answers
+    /// `GL_STENCIL_REF`/`GL_STENCIL_BACK_REF` correctly either way.
     pub stencil_ref: u32,
-    /// `STENCIL_FUNC`'s `mask` (the comparison read mask).
+    /// `STENCIL_FUNC`'s `mask` (the comparison read mask), front face.
+    /// Same `wgpu`-shared-value caveat as `stencil_ref` applies to the
+    /// actual draw (`wgpu::StencilState::read_mask` is one value, not
+    /// per-face).
     pub stencil_read_mask: u32,
-    /// `STENCIL_OP`'s `fail`/`zfail`/`zpass`.
+    /// `STENCIL_OP`'s `fail`/`zfail`/`zpass`, front face.
     pub stencil_fail_op: StencilOp,
     pub stencil_zfail_op: StencilOp,
     pub stencil_zpass_op: StencilOp,
     /// `STENCIL_MASK`: the write mask applied to every stencil-buffer
-    /// write, including `CLEAR`.
+    /// write, including `CLEAR`. Front face; same `wgpu`-shared-value
+    /// caveat as `stencil_ref`/`stencil_read_mask`.
     pub stencil_write_mask: u32,
+    /// Back-face copies, added alongside `STENCIL_FUNC_SEPARATE`/
+    /// `STENCIL_MASK_SEPARATE`/`STENCIL_OP_SEPARATE` (spec draft 0.19,
+    /// opcodes 0x0220-0x0222). `func`/`fail`/`zfail`/`zpass` ARE applied
+    /// separately at render time (`wgpu::StencilState::back`, which is a
+    /// real per-face slot); `ref`/masks are shadowed here for correct
+    /// `glGet(GL_STENCIL_BACK_*)` answers but the front-face copies above
+    /// are what the active draw actually uses, per the `wgpu` caveat
+    /// above.
+    pub stencil_func_back: StencilCompareFunc,
+    pub stencil_ref_back: u32,
+    pub stencil_read_mask_back: u32,
+    pub stencil_fail_op_back: StencilOp,
+    pub stencil_zfail_op_back: StencilOp,
+    pub stencil_zpass_op_back: StencilOp,
+    pub stencil_write_mask_back: u32,
     /// `CLEAR_STENCIL`.
     pub clear_stencil: u32,
+    /// `BLEND_COLOR` (spec draft 0.19, opcode `0x021E`), the constant
+    /// colour the four `CONSTANT_*` blend factors read.
+    pub blend_color: Rgba,
+    /// `BLEND_EQUATION_SEPARATE`'s `mode_a` (spec draft 0.19, opcode
+    /// `0x021F`); `blend_equation` above is `mode_rgb`. `BLEND_EQUATION`
+    /// (no `_SEPARATE`) sets both alike.
+    pub blend_equation_alpha: BlendEquation,
 }
 
 impl Default for RasterState {
@@ -1272,7 +1313,17 @@ impl Default for RasterState {
             stencil_zfail_op: StencilOp::Keep,
             stencil_zpass_op: StencilOp::Keep,
             stencil_write_mask: 0xFFFF_FFFF,
+            // Back face starts identical to front, same GL default.
+            stencil_func_back: StencilCompareFunc::Always,
+            stencil_ref_back: 0,
+            stencil_read_mask_back: 0xFFFF_FFFF,
+            stencil_fail_op_back: StencilOp::Keep,
+            stencil_zfail_op_back: StencilOp::Keep,
+            stencil_zpass_op_back: StencilOp::Keep,
+            stencil_write_mask_back: 0xFFFF_FFFF,
             clear_stencil: 0,
+            blend_color: [0.0, 0.0, 0.0, 0.0],
+            blend_equation_alpha: BlendEquation::FuncAdd,
         }
     }
 }
@@ -2219,6 +2270,19 @@ impl State {
 
     pub fn set_blend_equation(&mut self, mode: BlendEquation) {
         self.raster.blend_equation = mode;
+        self.raster.blend_equation_alpha = mode;
+    }
+
+    /// `BLEND_EQUATION_SEPARATE`, baseline (spec draft 0.19, opcode
+    /// `0x021F`).
+    pub fn set_blend_equation_separate(&mut self, mode_rgb: BlendEquation, mode_a: BlendEquation) {
+        self.raster.blend_equation = mode_rgb;
+        self.raster.blend_equation_alpha = mode_a;
+    }
+
+    /// `BLEND_COLOR`, baseline (spec draft 0.19, opcode `0x021E`).
+    pub fn set_blend_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
+        self.raster.blend_color = [r, g, b, a];
     }
 
     pub fn set_depth_func(&mut self, func: DepthFunc) {
@@ -2238,23 +2302,85 @@ impl State {
         self.raster.alpha_ref = reference;
     }
 
-    /// `STENCIL_FUNC`, `CAP_PROGRAMMABLE`.
+    /// `STENCIL_FUNC`, `CAP_PROGRAMMABLE`. Sets both faces alike --
+    /// equivalent to `set_stencil_func_separate(FrontAndBack, ...)`.
     pub fn set_stencil_func(&mut self, func: StencilCompareFunc, reference: u32, mask: u32) {
         self.raster.stencil_func = func;
         self.raster.stencil_ref = reference;
         self.raster.stencil_read_mask = mask;
+        self.raster.stencil_func_back = func;
+        self.raster.stencil_ref_back = reference;
+        self.raster.stencil_read_mask_back = mask;
     }
 
-    /// `STENCIL_OP`, `CAP_PROGRAMMABLE`.
+    /// `STENCIL_OP`, `CAP_PROGRAMMABLE`. Sets both faces alike.
     pub fn set_stencil_op(&mut self, fail: StencilOp, zfail: StencilOp, zpass: StencilOp) {
         self.raster.stencil_fail_op = fail;
         self.raster.stencil_zfail_op = zfail;
         self.raster.stencil_zpass_op = zpass;
+        self.raster.stencil_fail_op_back = fail;
+        self.raster.stencil_zfail_op_back = zfail;
+        self.raster.stencil_zpass_op_back = zpass;
     }
 
-    /// `STENCIL_MASK`, `CAP_PROGRAMMABLE`.
+    /// `STENCIL_MASK`, `CAP_PROGRAMMABLE`. Sets both faces alike.
     pub fn set_stencil_mask(&mut self, mask: u32) {
         self.raster.stencil_write_mask = mask;
+        self.raster.stencil_write_mask_back = mask;
+    }
+
+    /// `STENCIL_FUNC_SEPARATE`, `CAP_PROGRAMMABLE` (spec draft 0.19,
+    /// opcode `0x0220`). `face` `FRONT`/`BACK` touches only that face's
+    /// copy; `FRONT_AND_BACK` touches both, same as `set_stencil_func`.
+    pub fn set_stencil_func_separate(
+        &mut self,
+        face: Face,
+        func: StencilCompareFunc,
+        reference: u32,
+        mask: u32,
+    ) {
+        if face != Face::Back {
+            self.raster.stencil_func = func;
+            self.raster.stencil_ref = reference;
+            self.raster.stencil_read_mask = mask;
+        }
+        if face != Face::Front {
+            self.raster.stencil_func_back = func;
+            self.raster.stencil_ref_back = reference;
+            self.raster.stencil_read_mask_back = mask;
+        }
+    }
+
+    /// `STENCIL_OP_SEPARATE`, `CAP_PROGRAMMABLE` (spec draft 0.19, opcode
+    /// `0x0222`).
+    pub fn set_stencil_op_separate(
+        &mut self,
+        face: Face,
+        fail: StencilOp,
+        zfail: StencilOp,
+        zpass: StencilOp,
+    ) {
+        if face != Face::Back {
+            self.raster.stencil_fail_op = fail;
+            self.raster.stencil_zfail_op = zfail;
+            self.raster.stencil_zpass_op = zpass;
+        }
+        if face != Face::Front {
+            self.raster.stencil_fail_op_back = fail;
+            self.raster.stencil_zfail_op_back = zfail;
+            self.raster.stencil_zpass_op_back = zpass;
+        }
+    }
+
+    /// `STENCIL_MASK_SEPARATE`, `CAP_PROGRAMMABLE` (spec draft 0.19,
+    /// opcode `0x0221`).
+    pub fn set_stencil_mask_separate(&mut self, face: Face, mask: u32) {
+        if face != Face::Back {
+            self.raster.stencil_write_mask = mask;
+        }
+        if face != Face::Front {
+            self.raster.stencil_write_mask_back = mask;
+        }
     }
 
     /// `CLEAR_STENCIL`, `CAP_PROGRAMMABLE`.
