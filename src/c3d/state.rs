@@ -597,6 +597,9 @@ pub enum TexFormat {
     La8,
     A8,
     I8,
+    /// Optional (`TEXFMT_SUPPORTED` bit 11, G8) -- see
+    /// `proto::TextureFormat::Bgra8`'s doc comment.
+    Bgra8,
 }
 
 impl TexFormat {
@@ -611,6 +614,7 @@ impl TexFormat {
             6 => TexFormat::La8,
             7 => TexFormat::A8,
             8 => TexFormat::I8,
+            11 => TexFormat::Bgra8,
             _ => return None,
         })
     }

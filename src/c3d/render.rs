@@ -1042,6 +1042,12 @@ pub fn convert_texel_to_rgba8(fmt: TexFormat, src: &[u8]) -> Option<[u8; 4]> {
             }
             [src[0], src[0], src[0], src[0]]
         }
+        TexFormat::Bgra8 => {
+            if src.len() < 4 {
+                return None;
+            }
+            [src[2], src[1], src[0], src[3]]   // B,G,R,A -> R,G,B,A
+        }
     })
 }
 
@@ -1079,7 +1085,7 @@ fn expand4(v: u16) -> u8 {
 /// Bytes per texel of `fmt`, matching [`convert_texel_to_rgba8`]'s reads.
 pub fn tex_format_bytes_per_pixel(fmt: TexFormat) -> usize {
     match fmt {
-        TexFormat::Rgba8 => 4,
+        TexFormat::Rgba8 | TexFormat::Bgra8 => 4,
         TexFormat::Rgb8 => 3,
         TexFormat::Rgb565 | TexFormat::Rgba4444 | TexFormat::Rgba5551 | TexFormat::La8 => 2,
         TexFormat::L8 | TexFormat::A8 | TexFormat::I8 => 1,
@@ -10819,6 +10825,13 @@ mod tests {
     fn a_short_texel_source_is_none_not_a_panic() {
         assert_eq!(convert_texel_to_rgba8(TexFormat::Rgba8, &[1, 2]), None);
         assert_eq!(convert_texel_to_rgba8(TexFormat::L8, &[]), None);
+    }
+
+    #[test]
+    fn bgra8_texel_swizzles_to_rgba8() {
+        let px = convert_texel_to_rgba8(TexFormat::Bgra8, &[30, 20, 10, 40]).unwrap();
+        assert_eq!(px, [10, 20, 30, 40]);
+        assert_eq!(tex_format_bytes_per_pixel(TexFormat::Bgra8), 4);
     }
 
     #[test]

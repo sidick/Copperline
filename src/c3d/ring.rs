@@ -249,7 +249,9 @@ impl Default for DeviceConfig {
             texfmt_supported: 0xFF // RGBA8, RGB8, RGB565, RGBA4444, RGBA5551, L8, LA8, A8
                 | (1 << 8) // I8 (intensity, or palette-indexed with TEX_PALETTE)
                 | (1 << 9) // I8_INDEXED: TEX_PALETTE itself
-                | (1 << 10), // MIPGEN_SUPPORTED: TEX_GENERATE_MIPS itself
+                | (1 << 10) // MIPGEN_SUPPORTED: TEX_GENERATE_MIPS itself
+                | (1 << 11), // BGRA8 (G8): same layout SURFFMT_SUPPORTED's
+            // own B8G8R8A8 already names for surfaces
             surffmt_supported: (1 << 1) // R5G6B5
                 | (1 << 2) // R5G6B5_LE -- mandatory floor since spec draft 0.18
                 | (1 << 3) // R5G5B5
@@ -3767,6 +3769,45 @@ mod tests {
             64,
             64,
             0,
+            0x0010_0000,
+            0,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one_with(&ring, 0, 36, c);
+        assert_eq!(step, err(ErrorCode::UnsupportedFormat, 0, false));
+    }
+
+    #[test]
+    fn tex_image_accepts_bgra8_when_texfmt_supported_bit_11_is_set() {
+        let words = [
+            header(OP_TEX_IMAGE, 9),
+            1,
+            0,
+            11, // format: BGRA8 (G8)
+            64,
+            64,
+            64 * 4,
+            0x0010_0000,
+            0,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        // Default config() already has texfmt_supported bit 11 set.
+        let step = decode_one(&ring, 0, 36);
+        assert!(matches!(step, Step::Command(Command::TexImage { .. })));
+    }
+
+    #[test]
+    fn tex_image_rejects_bgra8_without_texfmt_supported_bit_11() {
+        let mut c = config(true);
+        c.texfmt_supported &= !(1 << proto::TextureFormat::Bgra8 as u32);
+        let words = [
+            header(OP_TEX_IMAGE, 9),
+            1,
+            0,
+            11, // format: BGRA8
+            64,
+            64,
+            64 * 4,
             0x0010_0000,
             0,
         ];

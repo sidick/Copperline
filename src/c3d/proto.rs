@@ -603,6 +603,11 @@ pub enum TextureFormat {
     /// Not an image format: `TEXFMT_SUPPORTED` bit 10 reports whether
     /// `TEX_GENERATE_MIPS` is implemented.
     MipgenSupported = 10,
+    /// Optional (`TEXFMT_SUPPORTED` bit 11, G8): the native pixel order
+    /// of the RTG screens this device's guest hosts are commonly paired
+    /// with, same layout `SURFFMT_SUPPORTED`'s own `B8G8R8A8` already
+    /// names for surfaces.
+    Bgra8 = 11,
 }
 
 impl TryFrom<u32> for TextureFormat {
@@ -620,6 +625,7 @@ impl TryFrom<u32> for TextureFormat {
             7 => TextureFormat::A8,
             8 => TextureFormat::I8,
             9 => TextureFormat::I8Indexed,
+            11 => TextureFormat::Bgra8,
             _ => return Err(()),
         })
     }
