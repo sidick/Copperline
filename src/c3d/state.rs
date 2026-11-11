@@ -600,6 +600,9 @@ pub enum TexFormat {
     /// Optional (`TEXFMT_SUPPORTED` bit 11, G8) -- see
     /// `proto::TextureFormat::Bgra8`'s doc comment.
     Bgra8,
+    /// Optional (`TEXFMT_SUPPORTED` bit 12, G8) -- see
+    /// `proto::TextureFormat::Depth`'s doc comment.
+    Depth,
 }
 
 impl TexFormat {
@@ -615,6 +618,7 @@ impl TexFormat {
             7 => TexFormat::A8,
             8 => TexFormat::I8,
             11 => TexFormat::Bgra8,
+            12 => TexFormat::Depth,
             _ => return None,
         })
     }
@@ -2796,17 +2800,37 @@ impl State {
         }
     }
 
+    /// `TEX_COPY_IMAGE`/`TEX_COPY_SUBIMAGE`/`TEX_PALETTE`/`TEX_GENERATE_
+    /// MIPS` all refuse a `DEPTH`-format texture outright (G8, `c3d-cmd-
+    /// textures`'s "Depth textures": a colour framebuffer has nothing
+    /// meaningful to copy into depth storage, and palette lookup/mipmap
+    /// generation have no defined meaning for depth either). `id`'s
+    /// level `0`, face `0` is the texture object's one, defining level
+    /// in version 1 -- a depth texture is never a cube map and never has
+    /// more than one level. Not yet having a defined level `0` at all
+    /// (`None`) is `Ok`: there is nothing yet to refuse.
+    pub fn check_not_depth_texture(&self, id: u32) -> Result<(), ErrorCode> {
+        let is_depth = self
+            .texture(id)
+            .and_then(|t| t.levels.get(&(0, 0)).copied())
+            .is_some_and(|l| l.format == TexFormat::Depth);
+        if is_depth {
+            Err(ErrorCode::BadArg)
+        } else {
+            Ok(())
+        }
+    }
+
     /// `TEX_DESTROY`: releases the object and unbinds it from every unit.
     /// `TEX_DESTROY`: unbinds it from every unit, and -- matching
     /// `RENDERBUFFER_DESTROY`'s identical rule, and real GL's "deleting
     /// an attached object detaches it" behaviour -- detaches it from any
-    /// framebuffer colour attachment point that held it (the only kind a
-    /// texture can ever be attached to; see `FRAMEBUFFER_ATTACH_TEXTURE`).
-    /// Without this, `FRAMEBUFFER_STATUS` on a framebuffer whose
-    /// attached texture was just destroyed would read
-    /// `FRAMEBUFFER_INCOMPLETE_ATTACHMENT` (a dangling reference) rather
-    /// than the correct `FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT` (no
-    /// attachment at all).
+    /// framebuffer colour attachment point, or (G8, depth textures) the
+    /// depth/stencil attachment point, that held it. Without this,
+    /// `FRAMEBUFFER_STATUS` on a framebuffer whose attached texture was
+    /// just destroyed would read `FRAMEBUFFER_INCOMPLETE_ATTACHMENT` (a
+    /// dangling reference) rather than the correct `FRAMEBUFFER_
+    /// INCOMPLETE_MISSING_ATTACHMENT` (no attachment at all).
     pub fn tex_destroy(&mut self, id: u32) {
         self.textures.borrow_mut().remove(&id);
         for unit in &mut self.texture_units {
@@ -2821,6 +2845,10 @@ impl State {
                 if attached {
                     *color = None;
                 }
+            }
+            let depth_attached = matches!(fb.depth_stencil, Some(FramebufferAttachment::Texture { id: tex, .. }) if tex == id);
+            if depth_attached {
+                fb.depth_stencil = None;
             }
         }
     }
@@ -3505,10 +3533,13 @@ impl State {
         Ok(())
     }
 
-    /// `FRAMEBUFFER_ATTACH_TEXTURE`. As above, but only a colour
-    /// attachment point accepts a texture in version 1 (`E_BAD_ARG`
-    /// otherwise). `texture` a cube-map object is also `E_BAD_ARG` --
-    /// use `FRAMEBUFFER_ATTACH_TEXTURE_FACE` instead.
+    /// `FRAMEBUFFER_ATTACH_TEXTURE`. A colour attachment point accepts
+    /// any (2D) texture; `DEPTH_STENCIL_ATTACHMENT` additionally accepts
+    /// a `DEPTH`-format one (G8, depth textures -- `c3d-cmd-framebuffers`'s
+    /// own "Depth textures" paragraph), any other attachment point or
+    /// texture format there is `E_BAD_ARG`. `texture` a cube-map object
+    /// is also `E_BAD_ARG` -- use `FRAMEBUFFER_ATTACH_TEXTURE_FACE`
+    /// instead.
     pub fn framebuffer_attach_texture(
         &mut self,
         target: FramebufferTarget,
@@ -3520,18 +3551,39 @@ impl State {
         if fb_id == 0 {
             return Err(ErrorCode::BadId);
         }
-        let FramebufferAttachmentPoint::Color(i) = attachment else {
-            if texture != 0 {
-                return Err(ErrorCode::BadArg);
+        let is_depth = texture != 0
+            && self
+                .texture(texture)
+                .and_then(|t| t.levels.get(&(0, 0)).copied())
+                .is_some_and(|l| l.format == TexFormat::Depth);
+        let i = match attachment {
+            FramebufferAttachmentPoint::Color(i) => {
+                // A DEPTH-format texture at a colour attachment point is
+                // `E_BAD_ARG` -- see this function's doc comment.
+                if is_depth {
+                    return Err(ErrorCode::BadArg);
+                }
+                Some(i)
             }
-            return Ok(());
+            FramebufferAttachmentPoint::DepthStencil => {
+                if texture != 0 && !is_depth {
+                    return Err(ErrorCode::BadArg);
+                }
+                None
+            }
         };
         self.check_texture_kind(texture, TextureKind::Flat)?;
         let Some(fb) = self.framebuffers.get_mut(&fb_id) else {
             return Ok(());
         };
-        if let Some(slot) = fb.colors.get_mut(i) {
-            *slot = (texture != 0).then_some(FramebufferAttachment::Texture { id: texture, level });
+        let value = (texture != 0).then_some(FramebufferAttachment::Texture { id: texture, level });
+        match i {
+            Some(i) => {
+                if let Some(slot) = fb.colors.get_mut(i) {
+                    *slot = value;
+                }
+            }
+            None => fb.depth_stencil = value,
         }
         Ok(())
     }
@@ -3729,29 +3781,51 @@ impl State {
         let Some((width, height)) = size else {
             return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
         };
-        if let Some(FramebufferAttachment::Renderbuffer(id)) = fb.depth_stencil {
-            match self
-                .renderbuffers
-                .borrow()
-                .get(&id)
-                .and_then(|rb| rb.storage)
-            {
-                Some(RenderbufferStorage::DepthStencil {
-                    width: dw,
-                    height: dh,
-                    samples: ds,
-                }) => {
-                    if dw != width || dh != height {
-                        return GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
-                    }
-                    if let Some(prev) = samples {
-                        if prev != ds {
-                            return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+        match fb.depth_stencil {
+            Some(FramebufferAttachment::Renderbuffer(id)) => {
+                match self
+                    .renderbuffers
+                    .borrow()
+                    .get(&id)
+                    .and_then(|rb| rb.storage)
+                {
+                    Some(RenderbufferStorage::DepthStencil {
+                        width: dw,
+                        height: dh,
+                        samples: ds,
+                    }) => {
+                        if dw != width || dh != height {
+                            return GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
+                        }
+                        if let Some(prev) = samples {
+                            if prev != ds {
+                                return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+                            }
                         }
                     }
+                    _ => return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
                 }
-                _ => return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
             }
+            // G8, depth textures: a `DEPTH`-format texture at
+            // `DEPTH_STENCIL_ATTACHMENT`. `attachment_size` already
+            // handles `Texture { .. }` generically (shared with colour
+            // attachments); `attachment_samples` reports `0` for any
+            // texture, matching a depth texture never being multisample
+            // in version 1.
+            Some(attachment @ FramebufferAttachment::Texture { .. }) => {
+                let Some((dw, dh)) = self.attachment_size(attachment) else {
+                    return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+                };
+                if dw != width || dh != height {
+                    return GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
+                }
+                if let Some(prev) = samples {
+                    if prev != self.attachment_samples(attachment) {
+                        return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+                    }
+                }
+            }
+            Some(FramebufferAttachment::TextureFace { .. }) | None => {}
         }
         GL_FRAMEBUFFER_COMPLETE
     }
@@ -5517,6 +5591,127 @@ mod tests {
         assert_eq!(
             s.framebuffer_status(FramebufferTarget::Draw),
             GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS
+        );
+    }
+
+    // -- G8, depth textures -------------------------------------------------
+
+    #[test]
+    fn framebuffer_attach_texture_accepts_a_depth_texture_at_depth_stencil() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Depth, 32, 32).unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::DepthStencil,
+                1,
+                0,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            s.framebuffers.get(&1).unwrap().depth_stencil,
+            Some(FramebufferAttachment::Texture { id: 1, level: 0 })
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_rejects_a_depth_texture_at_a_colour_point() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Depth, 32, 32).unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_rejects_a_non_depth_texture_at_depth_stencil() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 32, 32).unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::DepthStencil,
+                1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn tex_destroy_detaches_a_depth_texture_from_depth_stencil() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Depth, 32, 32).unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.framebuffer_attach_texture(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::DepthStencil,
+            1,
+            0,
+        )
+        .unwrap();
+        s.tex_destroy(1);
+        assert_eq!(s.framebuffers.get(&1).unwrap().depth_stencil, None);
+    }
+
+    #[test]
+    fn check_not_depth_texture_rejects_a_depth_texture_and_accepts_everything_else() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Depth, 32, 32).unwrap();
+        s.tex_create(2);
+        s.define_tex_level(2, 0, TexFormat::Rgba8, 32, 32).unwrap();
+        assert_eq!(s.check_not_depth_texture(1), Err(ErrorCode::BadArg));
+        assert_eq!(s.check_not_depth_texture(2), Ok(()));
+        // No level 0 defined yet at all: nothing to refuse.
+        s.tex_create(3);
+        assert_eq!(s.check_not_depth_texture(3), Ok(()));
+    }
+
+    #[test]
+    fn framebuffer_status_with_a_depth_texture_checks_its_size_against_colour() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Depth, 32, 32).unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.renderbuffer_create(1);
+        s.renderbuffer_storage_color(1, 64, 64, SurfaceFormat::A8r8g8b8);
+        s.framebuffer_attach_renderbuffer(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::Color(0),
+            1,
+        )
+        .unwrap();
+        s.framebuffer_attach_texture(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::DepthStencil,
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            s.framebuffer_status(FramebufferTarget::Draw),
+            GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS,
+            "colour is 64x64, the depth texture is 32x32 -- must disagree"
         );
     }
 

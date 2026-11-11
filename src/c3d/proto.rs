@@ -608,6 +608,15 @@ pub enum TextureFormat {
     /// with, same layout `SURFFMT_SUPPORTED`'s own `B8G8R8A8` already
     /// names for surfaces.
     Bgra8 = 11,
+    /// Optional (`TEXFMT_SUPPORTED` bit 12, G8, `GL_OES_depth_texture`):
+    /// 32-bit unsigned depth, `0` = near, `0xFFFF_FFFF` = far -- the
+    /// identical layout `READ_PIXELS`'s own `DEPTH` destination format
+    /// already uses. Reuses the existing combined depth/stencil storage
+    /// shape (`RENDERBUFFER_STORAGE_DEPTH_STENCIL`) rather than a second
+    /// depth-only kind; attachable only at `DEPTH_STENCIL_ATTACHMENT`,
+    /// never a colour point, never a cube-map face. `TEX_COPY_IMAGE`/
+    /// `TEX_PALETTE`/`TEX_GENERATE_MIPS` all refuse it with `E_BAD_ARG`.
+    Depth = 12,
 }
 
 impl TryFrom<u32> for TextureFormat {
@@ -626,6 +635,7 @@ impl TryFrom<u32> for TextureFormat {
             8 => TextureFormat::I8,
             9 => TextureFormat::I8Indexed,
             11 => TextureFormat::Bgra8,
+            12 => TextureFormat::Depth,
             _ => return Err(()),
         })
     }

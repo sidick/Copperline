@@ -1046,8 +1046,13 @@ pub fn convert_texel_to_rgba8(fmt: TexFormat, src: &[u8]) -> Option<[u8; 4]> {
             if src.len() < 4 {
                 return None;
             }
-            [src[2], src[1], src[0], src[3]]   // B,G,R,A -> R,G,B,A
+            [src[2], src[1], src[0], src[3]] // B,G,R,A -> R,G,B,A
         }
+        TexFormat::Depth => unreachable!(
+            "a DEPTH-format texture is never normalized through the \
+             always-RGBA8 colour pipeline -- op_tex_image/op_tex_subimage \
+             route it to their own depth-specific upload path instead"
+        ),
     })
 }
 
@@ -1085,7 +1090,7 @@ fn expand4(v: u16) -> u8 {
 /// Bytes per texel of `fmt`, matching [`convert_texel_to_rgba8`]'s reads.
 pub fn tex_format_bytes_per_pixel(fmt: TexFormat) -> usize {
     match fmt {
-        TexFormat::Rgba8 | TexFormat::Bgra8 => 4,
+        TexFormat::Rgba8 | TexFormat::Bgra8 | TexFormat::Depth => 4,
         TexFormat::Rgb8 => 3,
         TexFormat::Rgb565 | TexFormat::Rgba4444 | TexFormat::Rgba5551 | TexFormat::La8 => 2,
         TexFormat::L8 | TexFormat::A8 | TexFormat::I8 => 1,
@@ -2638,6 +2643,39 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
 }
 "#;
 
+/// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8): a
+/// full-screen-triangle pass writing `@builtin(frag_depth)` from an
+/// ordinary (non-depth-format) `R32Float` source texture -- see
+/// [`Renderer::write_depth_texture_level`]'s doc comment for why
+/// `queue.write_texture` cannot write a depth-format texture directly
+/// on an adapter using the combined `Depth32FloatStencil8` format
+/// (`wgpu` forbids a `DepthOnly`-aspect write to it outright; only
+/// reads are unrestricted). Modelled directly on [`DEPTH_RESOLVE_WGSL`]
+/// above -- same fullscreen-triangle vertex stage, same frag_depth
+/// output -- but `textureLoad`s a plain, non-multisampled `texture_2d`
+/// instead of a multisampled depth one, since the source here is a
+/// throwaway upload buffer this module itself just wrote the guest's
+/// depth values into via an ordinary `write_texture` call.
+const DEPTH_UPLOAD_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(corners[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let coord = vec2<i32>(i32(pos.x), i32(pos.y));
+    return textureLoad(src, coord, 0).r;
+}
+"#;
+
 const VERTEX_SHADER: &str = r#"
 struct VsIn {
     @location(0) clip_pos: vec4<f32>,
@@ -3013,6 +3051,47 @@ fn decode_wire_rgba8(
     Ok(rgba)
 }
 
+/// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8): the
+/// wire's `DEPTH` layout is 32-bit unsigned big-endian, `0` = near,
+/// `0xFFFF_FFFF` = far -- identical to `READ_PIXELS`'s own `DEPTH`
+/// destination format (`op_read_pixels`'s `encode_at` closure does the
+/// exact inverse of the scaling below). Normalized to `[0.0, 1.0]` `f32`
+/// here, the layout [`INTERNAL_DEPTH_FORMAT`] (`Depth32Float`) itself
+/// expects, so the result writes straight into a depth texture with no
+/// further conversion. Deliberately NOT routed through
+/// `convert_texel_to_rgba8`/the always-RGBA8 colour pipeline every other
+/// format uses: depth values are not colour, and `Depth32Float` is not
+/// a format that pipeline's internal textures are ever created with.
+fn decode_wire_depth(
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    data: Ref,
+    mem: &mut dyn Memory,
+    op_name: &'static str,
+) -> Result<Vec<f32>, RenderError> {
+    let bpp = 4u32;
+    let needed = (row_bytes.max(bpp * width) as usize) * height as usize;
+    let loc = MemLoc::from_ref(data);
+    let src = mem
+        .read(loc, needed)
+        .ok_or_else(|| RenderError::BadMemory(format!("{op_name} ref at {loc:?}")))?;
+
+    let mut out = vec![0f32; (width * height) as usize];
+    for row in 0..height {
+        let row_start = row as usize * row_bytes as usize;
+        for col in 0..width {
+            let texel_start = row_start + col as usize * bpp as usize;
+            let bits = src
+                .get(texel_start..texel_start + 4)
+                .map(|s| u32::from_be_bytes(*<&[u8; 4]>::try_from(s).expect("4-byte slice")))
+                .ok_or(RenderError::ShortPayload(op_name))?;
+            out[(row * width + col) as usize] = (bits as f64 / u32::MAX as f64) as f32;
+        }
+    }
+    Ok(out)
+}
+
 /// Writes `data` (tightly packed RGBA8, `w`x`h`) into `texture` at
 /// `level`, array layer `face` (always `0` for a `Flat` object; `0..5`
 /// for a `Cube` object's independent per-face uploads). Clamped to that
@@ -3104,6 +3183,11 @@ pub struct Renderer {
     /// [`Renderer::resolve_multisample_depth`].
     bind_group_layout_depth_resolve: wgpu::BindGroupLayout,
     depth_resolve_pipeline: wgpu::RenderPipeline,
+    /// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8)
+    /// -- see [`DEPTH_UPLOAD_WGSL`]'s doc comment and [`Renderer::
+    /// write_depth_texture_level`].
+    bind_group_layout_depth_upload: wgpu::BindGroupLayout,
+    depth_upload_pipeline: wgpu::RenderPipeline,
     surfaces: HashMap<PartKey, GpuSurface>,
     textures: HashMap<PartKey, GpuTexture>,
     /// `TEX_PALETTE`'s bound RGBA8 colour tables, by texture id --
@@ -3114,6 +3198,21 @@ pub struct Renderer {
     /// ([`decode_wire_rgba8`]); a missing or empty entry means I8 keeps
     /// its plain intensity meaning.
     palettes: HashMap<PartKey, Vec<[u8; 4]>>,
+    /// `DEPTH`-format texture objects' own real depth-capable storage
+    /// (G8, depth textures), by id -- a second representation alongside
+    /// their ordinary `textures` entry (an RGBA8 copy, `R=G=B=depth`
+    /// quantized to 8 bits, `A=255`, per `OES_depth_texture`'s sampling
+    /// rule: see [`Self::refresh_depth_sample_copy`]). Two
+    /// representations because `wgpu`'s own sampling rules force it:
+    /// a true depth-format texture binding needs `TextureSampleType
+    /// ::Depth`, but GLSL ES's plain `sampler2D` -- the only sampler
+    /// type it has, with no separate depth-sampler syntax -- always
+    /// naga-reflects to an ordinary `Float`-sampled binding, so the
+    /// genuinely depth-formatted texture here is usable ONLY as a
+    /// render target (`resolve_draw_target`'s `FramebufferAttachment
+    /// ::Texture` arm for `DEPTH_STENCIL_ATTACHMENT`), never bound
+    /// directly into a sampler's bind group. `(texture, width, height)`.
+    texture_depth: HashMap<PartKey, (wgpu::Texture, u32, u32)>,
     clear_rect_pipelines: HashMap<ClearRectPipelineKey, wgpu::RenderPipeline>,
     /// Whether this device's adapter advertised `POLYGON_MODE_LINE`/
     /// `POLYGON_MODE_POINT` -- computed once from the adapter's own
@@ -3964,6 +4063,65 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             });
+        // `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture
+        // (G8) -- see [`DEPTH_UPLOAD_WGSL`]'s doc comment.
+        // `filterable: false`: `R32Float` (the throwaway upload
+        // buffer's own format) is `wgpu`'s own unfilterable-by-default
+        // float format, and this pass only ever `textureLoad`s it
+        // (no `Sampler` binding at all), so declaring it non-filterable
+        // here is both correct and required for the layout to validate.
+        let bind_group_layout_depth_upload =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("c3d depth-upload bind group layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let depth_upload_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("c3d depth-upload pipeline layout"),
+                bind_group_layouts: &[Some(&bind_group_layout_depth_upload)],
+                immediate_size: 0,
+            });
+        let depth_upload_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("c3d depth-upload shader"),
+            source: wgpu::ShaderSource::Wgsl(DEPTH_UPLOAD_WGSL.into()),
+        });
+        let depth_upload_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("c3d depth-upload pipeline"),
+                layout: Some(&depth_upload_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &depth_upload_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_upload_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
         // A `uniform sampler2D tex[N]` uniform (`glsl.rs`'s array-sampler
         // rewrite) compiles to a `wgpu` texture/sampler *binding array*,
         // an optional feature not every backend advertises. Same
@@ -4135,9 +4293,12 @@ impl Renderer {
             bind_group_layout_clear_rect,
             bind_group_layout_depth_resolve,
             depth_resolve_pipeline,
+            bind_group_layout_depth_upload,
+            depth_upload_pipeline,
             surfaces: HashMap::new(),
             textures: HashMap::new(),
             palettes: HashMap::new(),
+            texture_depth: HashMap::new(),
             clear_rect_pipelines: HashMap::new(),
             polygon_mode_line_supported,
             polygon_mode_point_supported,
@@ -4341,6 +4502,91 @@ impl Renderer {
             .clone()
     }
 
+    /// A `DEPTH`-format texture object's own real depth-capable storage
+    /// (G8, depth textures) -- same shape and `self.depth_format` as
+    /// [`Self::ensure_renderbuffer_depth`], plus `COPY_SRC`/`COPY_DST`:
+    /// a depth texture, unlike a depth/stencil renderbuffer, is written
+    /// directly by `TEX_IMAGE`/`TEX_SUBIMAGE` (`COPY_DST`) and read back
+    /// by [`Self::refresh_depth_sample_copy`] after being rendered into
+    /// (`COPY_SRC`). Never multisampled (G8 explicitly excludes it).
+    fn ensure_texture_depth(
+        &mut self,
+        part: Namespace,
+        id: u32,
+        width: u32,
+        height: u32,
+    ) -> &wgpu::Texture {
+        let key = (part, id);
+        let needs_create =
+            !matches!(self.texture_depth.get(&key), Some((_, w, h)) if *w == width && *h == height);
+        if needs_create {
+            let size = wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            };
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("c3d depth texture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.depth_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.texture_depth.insert(key, (texture, width, height));
+        }
+        &self.texture_depth[&key].0
+    }
+
+    /// After a draw pass renders into a `DEPTH`-format texture's real
+    /// depth attachment ([`Self::ensure_texture_depth`]), its ordinary
+    /// `textures` entry (the RGBA8 copy a `sampler2D` actually reads --
+    /// see [`Self::texture_depth`]'s doc comment for why two
+    /// representations exist at all) is stale until this refreshes it:
+    /// a `DepthOnly`-aspect CPU round trip, quantized to 8 bits and
+    /// replicated `R=G=B=depth, A=255` per `OES_depth_texture`'s
+    /// sampling rule, then uploaded through the exact same
+    /// [`Self::define_texture_level`] every ordinary texture upload
+    /// already goes through. Always refreshes unconditionally (no dirty
+    /// tracking) -- correctness over the avoided-round-trip cost, same
+    /// choice this module already makes for mip generation and
+    /// render-to-texture readback elsewhere.
+    fn refresh_depth_sample_copy(
+        &mut self,
+        namespace: Namespace,
+        id: u32,
+    ) -> Result<(), RenderError> {
+        let Some((depth_tex, width, height)) = self.texture_depth.get(&(namespace, id)).cloned()
+        else {
+            return Ok(());
+        };
+        let raw = self.copy_texture_rect_to_cpu_aspect(
+            &depth_tex,
+            0,
+            0,
+            0,
+            width,
+            height,
+            wgpu::TextureAspect::DepthOnly,
+            4,
+        )?;
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for i in 0..(width * height) as usize {
+            let bits = u32::from_le_bytes(
+                *<&[u8; 4]>::try_from(&raw[i * 4..i * 4 + 4]).expect("4-byte slice"),
+            );
+            let depth = f32::from_bits(bits).clamp(0.0, 1.0);
+            let v = (depth * 255.0).round() as u8;
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+        self.define_texture_level(namespace, id, 0, width, height, &rgba)
+    }
+
     /// Resolves the current draw target -- shared by a programmable draw
     /// and `CLEAR` alike, both of which the spec defines as acting on
     /// the bound draw framebuffer: the default framebuffer (the current
@@ -4375,6 +4621,7 @@ impl Renderer {
             wgpu::TextureView,
             bool,
             u32,
+            Option<(Namespace, u32)>,
         )>,
         RenderError,
     > {
@@ -4393,6 +4640,7 @@ impl Renderer {
                 gpu.depth_view.clone(),
                 true,
                 0,
+                None,
             )));
         }
         if state.framebuffer_status(state::FramebufferTarget::Draw)
@@ -4440,6 +4688,7 @@ impl Renderer {
             })
             .collect();
 
+        let mut depth_texture_target = None;
         let (depth_view, persistent_depth) = match fb.depth_stencil {
             Some(state::FramebufferAttachment::Renderbuffer(rb_id)) => {
                 let samples = match state.renderbuffer(rb_id).and_then(|r| r.storage) {
@@ -4454,6 +4703,24 @@ impl Renderer {
                         height,
                         samples,
                     ),
+                    true,
+                )
+            }
+            // G8, depth textures: a `DEPTH`-format texture attached at
+            // `DEPTH_STENCIL_ATTACHMENT` (`state::State::
+            // framebuffer_attach_texture` already refused any other
+            // format or attachment point there). Its ordinary `textures`
+            // entry (the RGBA8 sampling copy) goes stale the moment this
+            // draw actually writes depth, so the caller refreshes it
+            // ([`Self::refresh_depth_sample_copy`]) once this draw/clear
+            // finishes -- `depth_texture_target` is how it's told to.
+            Some(state::FramebufferAttachment::Texture { id: tex_id, .. }) => {
+                depth_texture_target = Some((state.namespace(), tex_id));
+                let texture = self
+                    .ensure_texture_depth(state.namespace(), tex_id, width, height)
+                    .clone();
+                (
+                    texture.create_view(&wgpu::TextureViewDescriptor::default()),
                     true,
                 )
             }
@@ -4492,6 +4759,7 @@ impl Renderer {
             depth_view,
             persistent_depth,
             color_samples,
+            depth_texture_target,
         )))
     }
 
@@ -5549,8 +5817,15 @@ impl Renderer {
         } else {
             mask & !proto::CLEAR_MASK_DEPTH
         };
-        let Some((width, height, color_views, depth_view, _persistent_depth, _color_samples)) =
-            self.resolve_draw_target(state)?
+        let Some((
+            width,
+            height,
+            color_views,
+            depth_view,
+            _persistent_depth,
+            _color_samples,
+            depth_texture_target,
+        )) = self.resolve_draw_target(state)?
         else {
             // A CLEAR against an incomplete bound framebuffer is not a
             // protocol error, but it has no effect AND sets
@@ -5795,6 +6070,18 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             self.queue.submit(Some(encoder.finish()));
+        }
+
+        // G8, depth textures: the depth bit just cleared a DEPTH-format
+        // texture's real storage, so its RGBA8 sampling copy needs
+        // refreshing -- see `resolve_draw_target`'s `depth_texture_
+        // target` doc comment. Only when the depth bit was actually
+        // part of this clear (`mask`, already adjusted for `DEPTH_MASK`
+        // above) -- a colour-only clear leaves depth storage untouched.
+        if mask & proto::CLEAR_MASK_DEPTH != 0 {
+            if let Some((ns, id)) = depth_texture_target {
+                self.refresh_depth_sample_copy(ns, id)?;
+            }
         }
 
         Ok(())
@@ -6414,15 +6701,24 @@ impl Renderer {
     /// `BLIT_FRAMEBUFFER`'s depth/stencil source: the bound read
     /// framebuffer's `DEPTH_STENCIL_ATTACHMENT` renderbuffer, or the
     /// draw surface's own internal depth/stencil buffer when the default
-    /// framebuffer is bound as read -- renderbuffer-only (a depth/stencil
-    /// attachment is never a texture in this draft, per `FRAMEBUFFER_
-    /// ATTACH_TEXTURE`'s "only a colour attachment point accepts a
-    /// texture"). `Err(GlError(InvalidFramebufferOperation))` for an
-    /// incomplete read framebuffer (required detection, c3d.md's GL
-    /// errors section); `Ok(None)`, not an error, for a *complete*
-    /// framebuffer that simply has no depth/stencil attached -- real GL
-    /// silently drops a mask bit for a buffer that doesn't exist, rather
-    /// than erroring.
+    /// framebuffer is bound as read -- renderbuffer-only. **Deliberate
+    /// G8 gap**: a `DEPTH`-format texture at `DEPTH_STENCIL_ATTACHMENT`
+    /// (depth textures) falls through the `let Some(Renderbuffer(..))
+    /// = ... else { return Ok(None) }` below exactly like "nothing
+    /// attached" -- safe (`blit_depth_stencil` already treats `None` as
+    /// "silently drop the mask bit, real GL's own rule for a buffer
+    /// that doesn't exist"), but not actually correct: a depth texture
+    /// attachment does exist, it simply isn't copied. Extending this
+    /// to resolve a texture-backed depth attachment (mirroring
+    /// `resolve_draw_target`'s own `FramebufferAttachment::Texture` arm)
+    /// is real, undone work, deferred to keep G8's depth-texture scope
+    /// bounded -- not attempted blind in the same pass that added
+    /// render-target/sampling support. `Err(GlError(
+    /// InvalidFramebufferOperation))` for an incomplete read framebuffer
+    /// (required detection, c3d.md's GL errors section); `Ok(None)`,
+    /// not an error, for a *complete* framebuffer that simply has no
+    /// depth/stencil attached -- real GL silently drops a mask bit for
+    /// a buffer that doesn't exist, rather than erroring.
     fn resolve_depth_stencil_source(
         &mut self,
         state: &State,
@@ -7321,6 +7617,15 @@ impl Renderer {
         namespace: Namespace,
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
+        if format == TexFormat::Depth {
+            // G8, depth textures: dispatch.rs's own validation already
+            // refuses this against a cube object and keeps `level` at
+            // `0` (a depth texture has exactly one level) -- see
+            // `state::State::framebuffer_attach_texture`'s doc comment
+            // and `c3d-cmd-textures`'s "Depth textures".
+            let depths = decode_wire_depth(width, height, row_bytes, data, mem, "TEX_IMAGE")?;
+            return self.write_depth_texture_level(namespace, id, 0, 0, width, height, &depths);
+        }
         let palette = self
             .palettes
             .get(&(namespace, id))
@@ -7336,6 +7641,205 @@ impl Renderer {
             palette,
         )?;
         self.define_texture_level(namespace, id, level, width, height, &rgba)
+    }
+
+    /// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8):
+    /// writes `depths` (`width`x`height`, already normalized `[0.0,
+    /// 1.0]` by [`decode_wire_depth`]) into the texture's real depth
+    /// storage at `(x, y)`. `TEX_IMAGE` passes `x = y = 0` and its own
+    /// `width`/`height` (it defines the whole level); `TEX_SUBIMAGE`
+    /// passes a possibly-smaller rect within the existing level's full
+    /// size.
+    ///
+    /// `queue.write_texture` cannot write this directly: on an adapter
+    /// using the combined `Depth32FloatStencil8` format (most of them;
+    /// see [`INTERNAL_DEPTH_STENCIL_FORMAT`]'s own doc comment), `wgpu`
+    /// forbids a `DepthOnly`-aspect *write* outright (confirmed
+    /// empirically -- `Queue::write_texture` ... aspect DepthOnly is
+    /// forbidden -- only reads are unrestricted, which is why
+    /// [`Self::refresh_depth_sample_copy`]'s CPU round trip works fine
+    /// in the other direction). Worked around via [`DEPTH_UPLOAD_WGSL`]:
+    /// `depths` is written into a throwaway, ordinary (non-depth-format)
+    /// `R32Float` texture first -- `write_texture` has no aspect
+    /// restriction against a plain colour-ish format -- then a
+    /// full-screen-triangle pass copies it into the real depth texture
+    /// via `@builtin(frag_depth)`, which is not similarly restricted.
+    ///
+    /// A sub-rectangle write first reads the existing full level back
+    /// ([`Self::refresh_depth_sample_copy`]'s own read mechanism, reused
+    /// here for depths rather than quantized RGBA8) and splices `depths`
+    /// into it on the CPU, since the upload shader always covers the
+    /// whole texture (its fullscreen triangle has no sub-rectangle
+    /// concept) -- the same "more CPU-side work, simpler GPU-side code"
+    /// trade this module already makes elsewhere (e.g. `write_level_rect_
+    /// face`'s crop-and-repack for a narrower `TEX_SUBIMAGE` write).
+    /// Finishes by refreshing the RGBA8 sampling copy
+    /// ([`Self::refresh_depth_sample_copy`]) so a later `sampler2D` read
+    /// sees the new values.
+    #[allow(clippy::too_many_arguments)]
+    fn write_depth_texture_level(
+        &mut self,
+        namespace: Namespace,
+        id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        depths: &[f32],
+    ) -> Result<(), RenderError> {
+        let existing = self
+            .texture_depth
+            .get(&(namespace, id))
+            .map(|(_, w, h)| (*w, *h));
+        let (full_w, full_h) = existing.unwrap_or((x + width, y + height));
+        let full_depths: Vec<f32> = if x == 0 && y == 0 && width == full_w && height == full_h {
+            depths.to_vec()
+        } else {
+            let mut full = if existing.is_some() {
+                self.read_depth_texture_full(namespace, id, full_w, full_h)?
+            } else {
+                vec![0f32; (full_w * full_h) as usize]
+            };
+            for row in 0..height {
+                let dst_row = ((y + row) * full_w + x) as usize;
+                let src_row = (row * width) as usize;
+                full[dst_row..dst_row + width as usize]
+                    .copy_from_slice(&depths[src_row..src_row + width as usize]);
+            }
+            full
+        };
+        self.upload_depth_texture_full(namespace, id, full_w, full_h, &full_depths)?;
+        self.refresh_depth_sample_copy(namespace, id)
+    }
+
+    /// The read half of [`Self::write_depth_texture_level`]'s sub-
+    /// rectangle splice: the texture's current depth values, `width`x
+    /// `height`, normalized `[0.0, 1.0]` -- the same `DepthOnly`-aspect
+    /// CPU round trip [`Self::refresh_depth_sample_copy`] uses, just
+    /// returning the raw `f32` values instead of a quantized RGBA8
+    /// buffer.
+    fn read_depth_texture_full(
+        &mut self,
+        namespace: Namespace,
+        id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<f32>, RenderError> {
+        let texture = self
+            .ensure_texture_depth(namespace, id, width, height)
+            .clone();
+        let raw = self.copy_texture_rect_to_cpu_aspect(
+            &texture,
+            0,
+            0,
+            0,
+            width,
+            height,
+            wgpu::TextureAspect::DepthOnly,
+            4,
+        )?;
+        Ok((0..(width * height) as usize)
+            .map(|i| {
+                f32::from_bits(u32::from_le_bytes(
+                    *<&[u8; 4]>::try_from(&raw[i * 4..i * 4 + 4]).expect("4-byte slice"),
+                ))
+            })
+            .collect())
+    }
+
+    /// The real GPU write behind [`Self::write_depth_texture_level`]:
+    /// writes `depths` (tightly packed, `width`x`height`, `[0.0, 1.0]`)
+    /// into a throwaway `R32Float` texture via an ordinary
+    /// `write_texture` (unrestricted for a plain colour-ish format),
+    /// then a full-screen-triangle pass ([`DEPTH_UPLOAD_WGSL`]) copies
+    /// it into the texture's real depth storage via `@builtin(frag_
+    /// depth)`, sidestepping `wgpu`'s `DepthOnly`-aspect write
+    /// restriction entirely.
+    fn upload_depth_texture_full(
+        &mut self,
+        namespace: Namespace,
+        id: u32,
+        width: u32,
+        height: u32,
+        depths: &[f32],
+    ) -> Result<(), RenderError> {
+        let dst = self
+            .ensure_texture_depth(namespace, id, width, height)
+            .clone();
+        let src = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("c3d depth-upload source"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut bytes = Vec::with_capacity(depths.len() * 4);
+        for v in depths {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+        );
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("c3d depth-upload bind group"),
+            layout: &self.bind_group_layout_depth_upload,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&src_view),
+            }],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("c3d depth upload"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("c3d depth upload pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &dst_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.depth_upload_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7364,6 +7868,11 @@ impl Renderer {
         let level_h = mip_extent(existing.height, level);
         if x + width > level_w || y + height > level_h {
             return Err(RenderError::ShortPayload("TEX_SUBIMAGE rectangle"));
+        }
+
+        if format == TexFormat::Depth {
+            let depths = decode_wire_depth(width, height, row_bytes, data, mem, "TEX_SUBIMAGE")?;
+            return self.write_depth_texture_level(namespace, id, x, y, width, height, &depths);
         }
 
         let palette = self.palettes.get(&key).map_or(&[][..], Vec::as_slice);
@@ -9172,6 +9681,7 @@ impl Renderer {
             depth_view,
             persistent_depth,
             target_samples,
+            depth_texture_target,
         )) = self.resolve_draw_target(state)?
         else {
             // A programmable draw against an incomplete bound framebuffer
@@ -9795,6 +10305,15 @@ impl Renderer {
             pass.draw_indexed(0..final_indices.len() as u32, 0, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
+        // G8, depth textures: this draw may have written depth (depth
+        // testing has no separate "did it actually write" tracking, so
+        // -- same "always refresh, no dirty bit" choice as `op_clear` --
+        // unconditionally refresh when the depth attachment was a
+        // DEPTH-format texture at all. See `resolve_draw_target`'s
+        // `depth_texture_target` doc comment.
+        if let Some((ns, id)) = depth_texture_target {
+            self.refresh_depth_sample_copy(ns, id)?;
+        }
         Ok(())
     }
 
@@ -18499,6 +19018,241 @@ mod tests {
             "resolved depth must not be left at the surface's prior far (1.0) value -- \
              a silent no-op (the bug this test guards against) would leave it there \
              untouched: got {depth} (raw u32 {depth_u32})"
+        );
+    }
+
+    /// G8, depth textures: a `DEPTH`-format texture attached at a
+    /// framebuffer's `DEPTH_STENCIL_ATTACHMENT`, initialised to a known
+    /// "far" baseline via `TEX_IMAGE`, then actually rendered into
+    /// (depth writes enabled, a full-screen quad at a nearer NDC `z`),
+    /// then bound as an ordinary `sampler2D` in a second, independent
+    /// draw into a plain surface. The sampled colour must differ from
+    /// the untouched-far baseline, proving the whole round trip --
+    /// `TEX_IMAGE`'s depth-specific upload path, `resolve_draw_target`'s
+    /// `FramebufferAttachment::Texture` depth arm, and `refresh_depth_
+    /// sample_copy`'s post-draw CPU round trip -- actually carries real
+    /// depth values from the render into the texture's RGBA8 sampling
+    /// representation, not silently leaving it stale.
+    #[test]
+    fn draw_prog_renders_to_a_depth_texture_and_samples_the_result() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const DEPTH: u32 = 12; // TexFormat::Depth's own wire value.
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        const DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
+        const GL_NEAREST: u32 = 0x2600;
+        const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+        const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+
+        let vs_write = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_write = b"void main() { gl_FragColor = vec4(1.0); }\n";
+        // A nearer NDC z than the "far" (1.0) baseline TEX_IMAGE
+        // initialises the depth texture to below -- DEPTH_TEST is left
+        // disabled (compare always, write always, same reasoning as
+        // `blit_framebuffer_resolves_a_multisample_depth_target_to_a_
+        // real_depth_value` above), so this is unconditionally written.
+        #[rustfmt::skip]
+        let verts_write: Vec<f32> = vec![
+            -1.0, -1.0, 0.5, 1.0,
+             1.0, -1.0, 0.5, 1.0,
+            -1.0,  1.0, 0.5, 1.0,
+             1.0, -1.0, 0.5, 1.0,
+             1.0,  1.0, 0.5, 1.0,
+            -1.0,  1.0, 0.5, 1.0,
+        ];
+        let verts_write_bytes: Vec<u8> = verts_write.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        let vs_sample = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_sample = b"precision mediump float;\nuniform sampler2D tex;\nvoid main() { gl_FragColor = texture2D(tex, vec2(0.5, 0.5)); }\n";
+        #[rustfmt::skip]
+        let verts_sample: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_sample_bytes: Vec<u8> =
+            verts_sample.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        // The depth texture's own "far" baseline: 1.0 everywhere,
+        // big-endian u32 per the wire's DEPTH layout (decode_wire_depth's
+        // own inverse of this encoding).
+        let baseline_depth: Vec<u8> = (0..4).flat_map(|_| u32::MAX.to_be_bytes()).collect();
+
+        let a_vs_write = 0x1000u32;
+        let a_fs_write = 0x1100u32;
+        let a_vs_sample = 0x1200u32;
+        let a_fs_sample = 0x1300u32;
+        let a_verts_write = 0x2000u32;
+        let a_verts_sample = 0x2100u32;
+        let a_depth_init = 0x2200u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs_write), vs_write);
+        mem.write(MemLoc::Aperture(a_fs_write), fs_write);
+        mem.write(MemLoc::Aperture(a_vs_sample), vs_sample);
+        mem.write(MemLoc::Aperture(a_fs_sample), fs_sample);
+        mem.write(MemLoc::Aperture(a_verts_write), &verts_write_bytes);
+        mem.write(MemLoc::Aperture(a_verts_sample), &verts_sample_bytes);
+        mem.write(MemLoc::Aperture(a_depth_init), &baseline_depth);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            // --- Program A: writes solid white, used only to drive the
+            // depth write. ---
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[1, a_vs_write, vs_write.len() as u32],
+            ),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[2, a_fs_write, fs_write.len() as u32],
+            ),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            // The depth texture itself: created, given its "far"
+            // baseline via TEX_IMAGE (2x2, matching the framebuffer
+            // below), then attached.
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, DEPTH, 2, 2, 8, a_depth_init, 16],
+            ),
+            cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MIN_FILTER, GL_NEAREST]),
+            cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MAG_FILTER, GL_NEAREST]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 2, 2, A8R8G8B8]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[DRAW_FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, 1, 0],
+            ),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    verts_write_bytes.len() as u32,
+                    0x88E4,
+                    a_verts_write,
+                    verts_write_bytes.len() as u32,
+                ],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            // Binding a framebuffer object does NOT reset VIEWPORT the
+            // way SET_DRAW_SURFACE does for the default framebuffer
+            // (state::State's own default is Rect::ZERO) -- set
+            // explicitly, or this draw's triangle is clipped to nothing.
+            cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
+            // --- Program B: samples the depth texture's centre texel
+            // into a plain surface. ---
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 0]),
+            cmd(proto::OP_SURFACE_DEFINE, &[9, 2, 2, 8, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[9]),
+            cmd(proto::OP_SHADER_CREATE, &[3, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[4, GL_FRAGMENT_SHADER]),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[3, a_vs_sample, vs_sample.len() as u32],
+            ),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[4, a_fs_sample, fs_sample.len() as u32],
+            ),
+            cmd(proto::OP_SHADER_COMPILE, &[3]),
+            cmd(proto::OP_SHADER_COMPILE, &[4]),
+            cmd(proto::OP_PROGRAM_CREATE, &[2]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[2, 3]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[2, 4]),
+            cmd(proto::OP_PROGRAM_LINK, &[2]),
+            cmd(proto::OP_PROGRAM_INTERFACE, &[2, 0x5200, 512]),
+            cmd(proto::OP_USE_PROGRAM, &[2]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+
+        // Confirms the write half on its own, before program B's sample
+        // half runs at all: the depth texture's RGBA8 sampling copy
+        // must already reflect the just-drawn depth (clip z 0.5, this
+        // device's direct clip-z-to-device-depth mapping with no
+        // DEPTH_RANGE remap applied beyond its own default [0, 1]
+        // identity), not the TEX_IMAGE baseline (255) any more.
+        {
+            let tex = renderer.textures[&(Namespace::Private(0), 1)]
+                .texture
+                .clone();
+            let rgba = renderer.copy_texture_to_cpu(&tex, 2, 2).unwrap();
+            assert_eq!(
+                &rgba[0..4],
+                &[128u8, 128, 128, 255][..],
+                "depth texture's sampling copy must reflect the drawn \
+                 depth (clip z 0.5 -> device depth 0.5 -> quantized 128) \
+                 immediately after the write draw, before any sampling \
+                 draw runs at all: {rgba:?}"
+            );
+        }
+
+        // `program_interface_locations` always resolves exactly two
+        // names; passing the same one twice is the simplest way to use
+        // it for this test's single `sampler2D` uniform.
+        let [tex_loc, _] = program_interface_locations(&mut mem, 0x5200, &["tex", "tex"]);
+
+        let commands2 = vec![
+            cmd(proto::OP_UNIFORM_SAMPLER, &[2, tex_loc, 0]),
+            cmd(proto::OP_TEX_BIND, &[0, 1]),
+            cmd(proto::OP_BUFFER_CREATE, &[2]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    2,
+                    verts_sample_bytes.len() as u32,
+                    0x88E4,
+                    a_verts_sample,
+                    verts_sample_bytes.len() as u32,
+                ],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 2]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands2);
+
+        let (_, _, pixels) = renderer.read_surface_rgba8(9).unwrap();
+        assert_eq!(
+            &pixels[0..4],
+            &[128u8, 128, 128, 255][..],
+            "sampled depth must match the drawn depth exactly (clip z \
+             0.5 -> device depth 0.5 -> quantized 128), replicated R=G=B \
+             with A forced opaque per OES_depth_texture's own sampling \
+             rule -- not left at the untouched 'far' baseline (255), \
+             which would mean the render-to-depth-texture-then-sample \
+             round trip silently failed to carry the drawn depth \
+             through: {pixels:?}"
         );
     }
 }

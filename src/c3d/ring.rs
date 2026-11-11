@@ -250,8 +250,10 @@ impl Default for DeviceConfig {
                 | (1 << 8) // I8 (intensity, or palette-indexed with TEX_PALETTE)
                 | (1 << 9) // I8_INDEXED: TEX_PALETTE itself
                 | (1 << 10) // MIPGEN_SUPPORTED: TEX_GENERATE_MIPS itself
-                | (1 << 11), // BGRA8 (G8): same layout SURFFMT_SUPPORTED's
+                | (1 << 11) // BGRA8 (G8): same layout SURFFMT_SUPPORTED's
             // own B8G8R8A8 already names for surfaces
+                | (1 << 12), // DEPTH (G8, GL_OES_depth_texture): real
+            // support -- see render.rs's DepthTexture.
             surffmt_supported: (1 << 1) // R5G6B5
                 | (1 << 2) // R5G6B5_LE -- mandatory floor since spec draft 0.18
                 | (1 << 3) // R5G5B5
@@ -4705,13 +4707,7 @@ mod tests {
     #[test]
     fn decodes_blend_color() {
         let f = |v: f32| v.to_bits();
-        let words = [
-            header(OP_BLEND_COLOR, 5),
-            f(0.25),
-            f(0.5),
-            f(0.75),
-            f(1.0),
-        ];
+        let words = [header(OP_BLEND_COLOR, 5), f(0.25), f(0.5), f(0.75), f(1.0)];
         let ring = ring_with(4096, 0, &words);
         let step = decode_one(&ring, 0, 20);
         assert_eq!(
@@ -4741,13 +4737,7 @@ mod tests {
 
     #[test]
     fn decodes_stencil_func_separate() {
-        let words = [
-            header(OP_STENCIL_FUNC_SEPARATE, 5),
-            0x0404,
-            0x0207,
-            1,
-            0xFF,
-        ];
+        let words = [header(OP_STENCIL_FUNC_SEPARATE, 5), 0x0404, 0x0207, 1, 0xFF];
         let ring = ring_with(4096, 0, &words);
         let step = decode_one(&ring, 0, 20);
         assert_eq!(

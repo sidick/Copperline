@@ -1256,8 +1256,7 @@ impl Context {
                 let fail = self.decode_gl(state::StencilOp::from_gl(fail));
                 let zfail = self.decode_gl(state::StencilOp::from_gl(zfail));
                 let zpass = self.decode_gl(state::StencilOp::from_gl(zpass));
-                let (Some(face), Some(fail), Some(zfail), Some(zpass)) =
-                    (face, fail, zfail, zpass)
+                let (Some(face), Some(fail), Some(zfail), Some(zpass)) = (face, fail, zfail, zpass)
                 else {
                     return;
                 };
@@ -1444,6 +1443,10 @@ impl Context {
             }
             Command::ActiveUnit { unit } => self.state.set_active_unit(unit),
             Command::TexPalette { id, entries, data } => {
+                if let Err(code) = self.state.check_not_depth_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 if self.state.set_tex_palette(id, entries).is_ok() {
                     out.push(RenderOp::TexPalette {
                         id,
@@ -1466,6 +1469,18 @@ impl Context {
                     return;
                 };
                 if let Err(code) = self.state.check_texture_kind(id, state::TextureKind::Flat) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                // Depth textures (G8): refused whether `id` already is
+                // one, or `fmt` asks to turn it into one -- a colour
+                // framebuffer source has nothing meaningful to copy into
+                // depth storage either way.
+                if fmt == state::TexFormat::Depth {
+                    self.latch_protocol_error(ErrorCode::BadArg, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_depth_texture(id) {
                     self.latch_protocol_error(code, start);
                     return;
                 }
@@ -1513,6 +1528,10 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                if let Err(code) = self.state.check_not_depth_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 // Source rectangle off the draw surface or the bound read
                 // framebuffer, as above.
                 if let Err(code) = self
@@ -1551,6 +1570,10 @@ impl Context {
             // -- `render.rs`'s `op_tex_generate_mips` handles that case
             // as a harmless no-op.
             Command::TexGenerateMips { id } => {
+                if let Err(code) = self.state.check_not_depth_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 if self.state.texture(id).is_some() {
                     out.push(RenderOp::TexGenerateMips {
                         id,
@@ -1574,6 +1597,11 @@ impl Context {
                 let Some(fmt) = self.decode_gl(state::TexFormat::from_wire(format)) else {
                     return;
                 };
+                // Depth textures (G8) are never a cube-map face.
+                if fmt == state::TexFormat::Depth {
+                    self.latch_protocol_error(ErrorCode::BadArg, start);
+                    return;
+                }
                 if let Err(code) = self.state.check_texture_kind(id, state::TextureKind::Cube) {
                     self.latch_protocol_error(code, start);
                     return;
