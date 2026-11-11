@@ -1426,6 +1426,16 @@ impl<'a> RingCursor<'a> {
                     height,
                 }
             }
+            OP_TEX_PARAMF => {
+                fixed!(3);
+                let id = w32(body, 0);
+                check!(self.check_id(id, self.config.max_textures, start));
+                Command::TexParamF {
+                    id,
+                    pname: w32(body, 1),
+                    value: f32b(body, 2),
+                }
+            }
 
             OP_CURRENT_COLOR => {
                 fixed!(4);
@@ -4582,6 +4592,26 @@ mod tests {
         let ring = ring_with(4096, 0, &words);
         let step = decode_one(&ring, 0, 8);
         assert_eq!(step, Step::Command(Command::ClearStencil { value: 0 }));
+    }
+
+    #[test]
+    fn decodes_tex_paramf() {
+        // GL_TEXTURE_LOD_BIAS, an arbitrary f32 payload -- decode doesn't
+        // validate the pname domain (that's `dispatch.rs`'s
+        // `decode_tex_param_f`'s job); it only needs to pull the three
+        // words out correctly, `value` as `f32` rather than `TEX_PARAM`'s
+        // own `u32`.
+        let words = [header(OP_TEX_PARAMF, 4), 1, 0x8501, 1.5f32.to_bits()];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 16);
+        assert_eq!(
+            step,
+            Step::Command(Command::TexParamF {
+                id: 1,
+                pname: 0x8501,
+                value: 1.5,
+            })
+        );
     }
 
     #[test]

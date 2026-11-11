@@ -487,3 +487,22 @@ project's spec-first loop exists to surface.
   (the capture starts from the next one): by the time the trigger check
   runs, the doorbell that caused it has already been processed under the
   "not yet capturing" state the whole request was made under.
+- **`TEX_PARAMF` (`TEXTURE_LOD_BIAS`/`TEXTURE_MAX_ANISOTROPY_EXT`).**
+  Added to the spec (draft 0.19) via a gap review against
+  `ladislawv/ogles2`'s own compatibility surface. Anisotropy is real
+  support: `TextureObject::max_anisotropy` threads into `Renderer::
+  sampler`'s cache key and `wgpu::SamplerDescriptor::anisotropy_clamp`,
+  clamped to `1` whenever the sampler's filter isn't `Linear` (wgpu
+  requires every filter mode linear for the clamp to take effect at
+  all) rather than passed through to a descriptor wgpu would reject.
+  `MAX_TEXTURE_MAX_ANISOTROPY` reports `16.0`. `TEXTURE_LOD_BIAS` is
+  accepted and stored (`TextureObject::lod_bias`) but has **no visible
+  effect yet**: wgpu's `SamplerDescriptor` has no bias field at all, so
+  real support needs a new per-draw uniform threaded through every
+  fixed-function bind group layout (`_textured`/`_textured_alpha`/
+  `_textured2`/`_textured2_alpha`) and sampling call site
+  (`textureSample` -> `textureSampleBias`) -- real renderer surgery
+  this pass deliberately did not attempt blind. `MAX_TEXTURE_LOD_BIAS`
+  reports `0.0`, the spec's own "accepted, always a no-op" value, not a
+  placeholder pretending to be real support. Revisit once that shader
+  threading is worth doing on its own.

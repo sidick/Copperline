@@ -682,6 +682,14 @@ const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 
+/// `TEX_PARAMF`'s `pname` argument (`c3d-cmd-textures`). Real GL
+/// enumerants (`GL_EXT_texture_lod_bias`/`GL_EXT_texture_filter_anisotropic`).
+/// Same reason as the `u32`-valued pnames above for not being a
+/// `gl_enum!`: the pname selects which `f32` field of
+/// [`state::TexParamF`] the value belongs to.
+const GL_TEXTURE_LOD_BIAS: u32 = 0x8501;
+const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
+
 /// `TEX_ENV`'s GL-defined `pname` for the env mode (`0x2200`); the
 /// device's own `TEXCOORD_SPACE` pname is [`proto::TEX_ENV_TEXCOORD_SPACE`].
 /// See [`GL_TEXTURE_MAG_FILTER`]'s note on why this lives here rather than
@@ -1418,6 +1426,12 @@ impl Context {
                     return;
                 };
                 let _ = self.state.set_tex_param(id, param);
+            }
+            Command::TexParamF { id, pname, value } => {
+                let Some(param) = self.decode_tex_param_f(pname, value) else {
+                    return;
+                };
+                let _ = self.state.set_tex_param_f(id, param);
             }
             Command::TexEnv { unit, pname, value } => {
                 let Some(param) = self.decode_tex_env(pname, value) else {
@@ -2434,6 +2448,23 @@ impl Context {
             GL_TEXTURE_WRAP_T => Some(state::TexParam::WrapT(
                 self.decode_gl(state::TexWrap::from_gl(value))?,
             )),
+            _ => {
+                self.state.raise_gl_error(GlError::InvalidEnum);
+                None
+            }
+        }
+    }
+
+    /// `TEX_PARAMF`'s `pname`/`value` pair, decoded into a
+    /// [`state::TexParamF`]. Unlike [`Self::decode_tex_param`]'s fields,
+    /// neither pname here has an enum domain to validate against -- both
+    /// values are clamped, not rejected, by [`state::State::
+    /// set_tex_param_f`] -- so an unrecognised `pname` is this function's
+    /// only `GL_INVALID_ENUM` case.
+    fn decode_tex_param_f(&mut self, pname: u32, value: f32) -> Option<state::TexParamF> {
+        match pname {
+            GL_TEXTURE_LOD_BIAS => Some(state::TexParamF::LodBias(value)),
+            GL_TEXTURE_MAX_ANISOTROPY_EXT => Some(state::TexParamF::MaxAnisotropy(value)),
             _ => {
                 self.state.raise_gl_error(GlError::InvalidEnum);
                 None

@@ -239,6 +239,8 @@ mod greg {
     pub const ALIASED_POINT_SIZE_MAX: u32 = 0x0B0;
     pub const MAX_SYNC_OBJECTS: u32 = 0x0B4;
     pub const SHADER_LANGS_SUPPORTED: u32 = 0x0B8;
+    pub const MAX_TEXTURE_LOD_BIAS: u32 = 0x0BC;
+    pub const MAX_TEXTURE_MAX_ANISOTROPY: u32 = 0x0C0;
 }
 
 // ---------------------------------------------------------------------
@@ -1068,6 +1070,19 @@ impl C3dBoard {
             // `CAP_PROGRAMMABLE` is set.
             ALIASED_POINT_SIZE_MIN => 1.0f32.to_bits(),
             ALIASED_POINT_SIZE_MAX => 1.0f32.to_bits(),
+            // Baseline, not gated by any capability bit (`c3d-cmd-textures`'s
+            // `TEX_PARAMF` row). `MAX_TEXTURE_MAX_ANISOTROPY` reports real
+            // support; `MAX_TEXTURE_LOD_BIAS` currently reports the
+            // spec-legal `0.0` no-op bound -- see `state::Limits::
+            // max_texture_lod_bias`'s doc comment for why. Values live on
+            // `state::Limits`, not here, the same reason `MAX_SAMPLES`/
+            // `PROGRAM_BINARY_FORMAT` above do: so the register and this
+            // module's own clamping (in `set_tex_param_f`) can never
+            // drift apart.
+            MAX_TEXTURE_LOD_BIAS => state::Limits::default().max_texture_lod_bias.to_bits(),
+            MAX_TEXTURE_MAX_ANISOTROPY => state::Limits::default()
+                .max_texture_max_anisotropy
+                .to_bits(),
             _ => 0,
         }
     }
@@ -2391,6 +2406,41 @@ mod tests {
         assert_eq!(
             b.read(greg::ALIASED_POINT_SIZE_MAX, 4, &mut h),
             1.0f32.to_bits()
+        );
+    }
+
+    /// `MAX_TEXTURE_LOD_BIAS`/`MAX_TEXTURE_MAX_ANISOTROPY` are baseline,
+    /// like `ALIASED_POINT_SIZE_MIN`/`_MAX` above: not gated by
+    /// `CAP_PROGRAMMABLE`, so they must report the same with or without
+    /// it. `MAX_TEXTURE_LOD_BIAS` is currently `0.0` (the spec-legal
+    /// "accepted but always a no-op" value -- see `state::Limits::
+    /// max_texture_lod_bias`'s doc comment); `MAX_TEXTURE_MAX_ANISOTROPY`
+    /// is `16.0`, real support via `render.rs`'s `sampler` method.
+    #[test]
+    fn max_texture_lod_bias_and_anisotropy_report_regardless_of_cap_programmable() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        assert_eq!(
+            b.read(greg::MAX_TEXTURE_LOD_BIAS, 4, &mut h),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            b.read(greg::MAX_TEXTURE_MAX_ANISOTROPY, 4, &mut h),
+            16.0f32.to_bits()
+        );
+
+        let mut b = C3dBoard::with_masked_caps(0x0200_0000, proto::CAP_PROGRAMMABLE);
+        let mut h = host(&mut mem);
+        assert_eq!(
+            b.read(greg::MAX_TEXTURE_LOD_BIAS, 4, &mut h),
+            0.0f32.to_bits(),
+            "must not read 0 differently just because CAP_PROGRAMMABLE is masked off -- it's already 0.0"
+        );
+        assert_eq!(
+            b.read(greg::MAX_TEXTURE_MAX_ANISOTROPY, 4, &mut h),
+            16.0f32.to_bits(),
+            "must not read 0 just because every CAP_PROGRAMMABLE-gated register does"
         );
     }
 

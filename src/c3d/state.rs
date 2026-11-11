@@ -688,6 +688,14 @@ pub enum TexParam {
     WrapT(TexWrap),
 }
 
+/// A `TEX_PARAMF` payload. `f32` values, so no `Eq` (unlike [`TexParam`]
+/// above) -- `PartialEq` only.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TexParamF {
+    LodBias(f32),
+    MaxAnisotropy(f32),
+}
+
 /// A `TEX_ENV` payload for the pnames this module tracks (`TEX_ENV_COLOR`
 /// is its own setter, [`State::set_tex_env_color`], since it is not a
 /// `pname, value` pair).
@@ -1007,7 +1015,9 @@ impl MatrixStack {
 /// The board-configured sizes [`State`] needs but that GL 1.1 does not fix
 /// an enumerant count for -- texture units and matrix stack depths.
 /// Lights and clip planes are *not* here; see this module's doc comment.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+// `Eq` dropped here: `max_texture_lod_bias`/`max_texture_max_anisotropy`
+// below are `f32`, which has no `Eq` impl.
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Limits {
     /// `MAX_TEXTURE_UNITS`. At least 1.
     pub texture_units: usize,
@@ -1054,6 +1064,27 @@ pub struct Limits {
     /// reference `render.rs` directly), the same duplication
     /// `max_samples` already accepts.
     pub program_binary_format: u32,
+    /// `MAX_TEXTURE_LOD_BIAS`. Baseline, not gated by any capability
+    /// bit. `TEX_PARAMF`'s `TEXTURE_LOD_BIAS` clamps to `+-` this.
+    /// Currently `0.0`: real support needs a new per-draw uniform
+    /// threaded through every one of `render.rs`'s fixed-function bind
+    /// group layouts (`_textured`/`_textured_alpha`/`_textured2`/
+    /// `_textured2_alpha`) and sampling call sites, which is real,
+    /// untested renderer surgery this pass deliberately did not attempt
+    /// blind -- `0.0` is this register's spec-legal "accepted, every
+    /// bias clamps to the no-op bound" value (same idiom `MAX_SAMPLES
+    /// == 1` already uses), not a placeholder pretending to be real
+    /// support. `TEXTURE_LOD_BIAS` is still accepted and stored (never
+    /// `E_BAD_ARG`/`E_BAD_OPCODE`); it simply has no visible effect yet.
+    /// See `docs/compat-gaps.md` upstream (amiga-ogles-c3d) for this
+    /// follow-up.
+    pub max_texture_lod_bias: f32,
+    /// `MAX_TEXTURE_MAX_ANISOTROPY`. Baseline, not gated by any
+    /// capability bit. `TEX_PARAMF`'s `TEXTURE_MAX_ANISOTROPY_EXT`
+    /// clamps to `1.0..` this. Mirrors `wgpu::SamplerDescriptor::
+    /// anisotropy_clamp`'s own `u16` range as actually honoured by every
+    /// wgpu backend this device runs on (`render.rs`'s `sampler` method).
+    pub max_texture_max_anisotropy: f32,
 }
 
 impl Default for Limits {
@@ -1076,6 +1107,13 @@ impl Default for Limits {
             max_color_attachments: 4,
             max_samples: 2,
             program_binary_format: 0x4350_3031, // "CP01" -- see this field's doc comment
+            // `0.0`: not yet real support -- see `max_texture_lod_bias`'s
+            // doc comment. `16.0` for anisotropy, matching
+            // `wgpu::SamplerDescriptor::anisotropy_clamp`'s own `u16`
+            // range as actually honoured by `render.rs`'s `sampler`
+            // method -- this one *is* real support.
+            max_texture_lod_bias: 0.0,
+            max_texture_max_anisotropy: 16.0,
         }
     }
 }
@@ -1520,6 +1558,12 @@ pub struct TextureObject {
     pub mag_filter: TexFilter,
     pub wrap_s: TexWrap,
     pub wrap_t: TexWrap,
+    /// `TEX_PARAMF`'s `TEXTURE_LOD_BIAS`, clamped to
+    /// `+-MAX_TEXTURE_LOD_BIAS` at set time (`c3d-cmd-textures`).
+    pub lod_bias: f32,
+    /// `TEX_PARAMF`'s `TEXTURE_MAX_ANISOTROPY_EXT`, clamped to
+    /// `1.0..MAX_TEXTURE_MAX_ANISOTROPY` at set time.
+    pub max_anisotropy: f32,
     /// `TEX_PALETTE`'s bound palette entry count; `None` when unbound
     /// (`entries == 0` on the wire unbinds).
     pub palette_entries: Option<u32>,
@@ -1530,7 +1574,9 @@ impl Default for TextureObject {
     /// GL 1.1 defaults: `MIN_FILTER` is `NEAREST_MIPMAP_LINEAR`,
     /// `MAG_FILTER` is `LINEAR`, both wrap axes `REPEAT`. `kind` defaults
     /// to `Flat`; callers that want a cube object use
-    /// [`State::tex_create_cube`], which overrides it.
+    /// [`State::tex_create_cube`], which overrides it. `lod_bias`/
+    /// `max_anisotropy` default to `0.0`/`1.0`, each parameter's own GL
+    /// default (`1.0` anisotropy is never anisotropic).
     fn default() -> Self {
         TextureObject {
             kind: TextureKind::Flat,
@@ -1538,6 +1584,8 @@ impl Default for TextureObject {
             mag_filter: TexFilter::Linear,
             wrap_s: TexWrap::Repeat,
             wrap_t: TexWrap::Repeat,
+            lod_bias: 0.0,
+            max_anisotropy: 1.0,
             palette_entries: None,
             levels: BTreeMap::new(),
         }
@@ -2817,6 +2865,34 @@ impl State {
             TexParam::MagFilter(f) => tex.mag_filter = f,
             TexParam::WrapS(w) => tex.wrap_s = w,
             TexParam::WrapT(w) => tex.wrap_t = w,
+        }
+        Ok(())
+    }
+
+    /// `TEX_PARAMF`. `Err(GL_INVALID_OPERATION)` if `id` was never
+    /// created (or has been destroyed) -- same contract as
+    /// [`State::set_tex_param`]. Clamps to `self.limits`' matching
+    /// `MAX_TEXTURE_LOD_BIAS`/`MAX_TEXTURE_MAX_ANISOTROPY` at set time,
+    /// rather than at sampling time, so every later reader (the renderer,
+    /// a future `glGetTexParameterfv`-style query) sees the already-
+    /// clamped value with no clamp logic of its own to duplicate.
+    pub fn set_tex_param_f(&mut self, id: u32, param: TexParamF) -> Result<(), GlError> {
+        if !self.textures.borrow().contains_key(&id) {
+            self.raise_gl_error(GlError::InvalidOperation);
+            return Err(GlError::InvalidOperation);
+        }
+        let mut textures = self.textures.borrow_mut();
+        let tex = textures
+            .get_mut(&id)
+            .expect("just checked contains_key above");
+        match param {
+            TexParamF::LodBias(v) => {
+                let max = self.limits.max_texture_lod_bias;
+                tex.lod_bias = v.clamp(-max, max);
+            }
+            TexParamF::MaxAnisotropy(v) => {
+                tex.max_anisotropy = v.clamp(1.0, self.limits.max_texture_max_anisotropy);
+            }
         }
         Ok(())
     }
@@ -4870,6 +4946,50 @@ mod tests {
         let mut s = state();
         assert_eq!(
             s.set_tex_param(42, TexParam::WrapS(TexWrap::Repeat)),
+            Err(GlError::InvalidOperation)
+        );
+        assert_eq!(s.gl_error(), GlError::InvalidOperation.to_gl());
+    }
+
+    #[test]
+    fn tex_param_f_defaults_match_gl() {
+        let mut s = state();
+        s.tex_create(1);
+        let tex = s.texture(1).unwrap();
+        assert_eq!(tex.lod_bias, 0.0);
+        assert_eq!(tex.max_anisotropy, 1.0);
+    }
+
+    #[test]
+    fn tex_param_f_lod_bias_clamps_to_plus_minus_the_limit() {
+        let mut s = state();
+        s.tex_create(1);
+        let max = s.limits.max_texture_lod_bias;
+        s.set_tex_param_f(1, TexParamF::LodBias(max + 100.0))
+            .unwrap();
+        assert_eq!(s.texture(1).unwrap().lod_bias, max);
+        s.set_tex_param_f(1, TexParamF::LodBias(-(max + 100.0)))
+            .unwrap();
+        assert_eq!(s.texture(1).unwrap().lod_bias, -max);
+    }
+
+    #[test]
+    fn tex_param_f_max_anisotropy_clamps_to_one_and_the_limit() {
+        let mut s = state();
+        s.tex_create(1);
+        let max = s.limits.max_texture_max_anisotropy;
+        s.set_tex_param_f(1, TexParamF::MaxAnisotropy(0.0)).unwrap();
+        assert_eq!(s.texture(1).unwrap().max_anisotropy, 1.0);
+        s.set_tex_param_f(1, TexParamF::MaxAnisotropy(max + 100.0))
+            .unwrap();
+        assert_eq!(s.texture(1).unwrap().max_anisotropy, max);
+    }
+
+    #[test]
+    fn set_tex_param_f_on_an_undefined_texture_is_invalid_operation() {
+        let mut s = state();
+        assert_eq!(
+            s.set_tex_param_f(42, TexParamF::LodBias(1.0)),
             Err(GlError::InvalidOperation)
         );
         assert_eq!(s.gl_error(), GlError::InvalidOperation.to_gl());

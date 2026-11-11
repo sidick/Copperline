@@ -2912,13 +2912,16 @@ struct GpuTexture {
 }
 
 /// `TEXTURE_MIN_FILTER`/wrap/base-filter plus the mip-selection mode
-/// ([`tex_filter_mipmap_mode`]) a sampler was built from -- the cache key
-/// for [`Renderer::sampler`].
+/// ([`tex_filter_mipmap_mode`]) and `TEXTURE_MAX_ANISOTROPY_EXT`
+/// (rounded to `wgpu::SamplerDescriptor::anisotropy_clamp`'s own `u16`,
+/// already clamped to `1..=16` by `state::State::set_tex_param_f`) a
+/// sampler was built from -- the cache key for [`Renderer::sampler`].
 type SamplerKey = (
     wgpu::AddressMode,
     wgpu::AddressMode,
     wgpu::FilterMode,
     Option<wgpu::MipmapFilterMode>,
+    u16,
 );
 
 /// `BLIT_FRAMEBUFFER`'s colour-copy destination(s):
@@ -4679,8 +4682,24 @@ impl Renderer {
         wrap_t: wgpu::AddressMode,
         filter: wgpu::FilterMode,
         mipmap: Option<wgpu::MipmapFilterMode>,
+        anisotropy: u16,
     ) -> &wgpu::Sampler {
-        let key = (wrap_s, wrap_t, filter, mipmap);
+        // wgpu requires every filter mode `Linear` for `anisotropy_clamp`
+        // to take effect at all (`wgpu::SamplerDescriptor::
+        // anisotropy_clamp`'s own doc: "If this is not 1, all filter
+        // modes must be linear"); silently clamping to `1` on a `Nearest`
+        // texture, rather than passing the guest's requested value
+        // through to a descriptor wgpu would otherwise reject, matches
+        // `TEX_PARAMF`'s own "accepted, but may be a no-op" spec contract
+        // -- `TEXTURE_MAX_ANISOTROPY_EXT` has never been an error to set
+        // on a `NEAREST`-filtered texture in real GL either, it simply
+        // has nothing to anisotropically filter between.
+        let anisotropy = if filter == wgpu::FilterMode::Linear {
+            anisotropy
+        } else {
+            1
+        };
+        let key = (wrap_s, wrap_t, filter, mipmap, anisotropy);
         self.sampler_cache.entry(key).or_insert_with(|| {
             self.device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("c3d sampler"),
@@ -4692,6 +4711,7 @@ impl Renderer {
                 mipmap_filter: mipmap.unwrap_or(wgpu::MipmapFilterMode::Nearest),
                 lod_min_clamp: 0.0,
                 lod_max_clamp: if mipmap.is_some() { 32.0 } else { 0.0 },
+                anisotropy_clamp: anisotropy,
                 ..Default::default()
             })
         })
@@ -7050,18 +7070,17 @@ impl Renderer {
         // checker.
         let sampler_key = if key.textured {
             let obj = state.texture(primary_bound_tex);
-            let (ws, wt, min) = obj.map(|t| (t.wrap_s, t.wrap_t, t.min_filter)).unwrap_or((
-                TexWrap::Repeat,
-                TexWrap::Repeat,
-                TexFilter::Linear,
-            ));
+            let (ws, wt, min, aniso) = obj
+                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.max_anisotropy))
+                .unwrap_or((TexWrap::Repeat, TexWrap::Repeat, TexFilter::Linear, 1.0));
             let k: SamplerKey = (
                 tex_wrap_to_address_mode(ws),
                 tex_wrap_to_address_mode(wt),
                 tex_filter_to_wgpu(min),
                 tex_filter_mipmap_mode(min),
+                aniso.round() as u16,
             );
-            self.sampler(k.0, k.1, k.2, k.3);
+            self.sampler(k.0, k.1, k.2, k.3, k.4);
             Some(k)
         } else {
             None
@@ -7072,18 +7091,17 @@ impl Renderer {
         // primary stage (see `pipeline_key_from_state`'s doc comment).
         let sampler_key1 = if key.textured1 {
             let obj = state.texture(bound_tex1);
-            let (ws, wt, min) = obj.map(|t| (t.wrap_s, t.wrap_t, t.min_filter)).unwrap_or((
-                TexWrap::Repeat,
-                TexWrap::Repeat,
-                TexFilter::Linear,
-            ));
+            let (ws, wt, min, aniso) = obj
+                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.max_anisotropy))
+                .unwrap_or((TexWrap::Repeat, TexWrap::Repeat, TexFilter::Linear, 1.0));
             let k: SamplerKey = (
                 tex_wrap_to_address_mode(ws),
                 tex_wrap_to_address_mode(wt),
                 tex_filter_to_wgpu(min),
                 tex_filter_mipmap_mode(min),
+                aniso.round() as u16,
             );
-            self.sampler(k.0, k.1, k.2, k.3);
+            self.sampler(k.0, k.1, k.2, k.3, k.4);
             Some(k)
         } else {
             None
@@ -9380,18 +9398,17 @@ impl Renderer {
             let mut keys = Vec::with_capacity(texture_ids.len());
             for &texture_id in texture_ids {
                 let obj = state.texture(texture_id);
-                let (ws, wt, min) = obj.map(|t| (t.wrap_s, t.wrap_t, t.min_filter)).unwrap_or((
-                    TexWrap::Repeat,
-                    TexWrap::Repeat,
-                    TexFilter::Linear,
-                ));
+                let (ws, wt, min, aniso) = obj
+                    .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.max_anisotropy))
+                    .unwrap_or((TexWrap::Repeat, TexWrap::Repeat, TexFilter::Linear, 1.0));
                 let key: SamplerKey = (
                     tex_wrap_to_address_mode(ws),
                     tex_wrap_to_address_mode(wt),
                     tex_filter_to_wgpu(min),
                     tex_filter_mipmap_mode(min),
+                    aniso.round() as u16,
                 );
-                self.sampler(key.0, key.1, key.2, key.3);
+                self.sampler(key.0, key.1, key.2, key.3, key.4);
                 keys.push(key);
             }
             sampler_keys.push(keys);

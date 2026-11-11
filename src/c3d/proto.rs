@@ -333,6 +333,11 @@ pub const OP_TEX_IMAGE_FACE: u16 = 0x050E;
 pub const OP_TEX_SUBIMAGE_FACE: u16 = 0x050F;
 pub const OP_TEX_COPY_IMAGE_FACE: u16 = 0x0511;
 pub const OP_TEX_COPY_SUBIMAGE_FACE: u16 = 0x0512;
+/// Baseline, no capability bit. `TEX_PARAM`'s `value` is `u32`; this
+/// sibling carries an `f32` value for `GL_TEXTURE_LOD_BIAS`/
+/// `GL_TEXTURE_MAX_ANISOTROPY_EXT`, mirroring real GL's own
+/// `glTexParameteri`/`glTexParameterf` split.
+pub const OP_TEX_PARAMF: u16 = 0x0513;
 
 /// `TEX_ENV`'s device-own `pname` for texcoord scaling (`c3d-cmd-textures`),
 /// not a GL enumerant: `TEXCOORD_SPACE`, value `0` normalised / `1` texel.
@@ -1260,6 +1265,14 @@ pub enum Command<'a> {
         y: u32,
         width: u32,
         height: u32,
+    },
+    /// `TEX_PARAMF` -- baseline, no capability bit. As `TexParam`, but
+    /// `value` is `f32`: `GL_TEXTURE_LOD_BIAS`/`GL_TEXTURE_MAX_ANISOTROPY_EXT`
+    /// have no sensible `u32` encoding. See `c3d-cmd-textures`.
+    TexParamF {
+        id: u32,
+        pname: u32,
+        value: f32,
     },
 
     // Current vertex state (0x06xx).
