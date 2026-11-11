@@ -1190,7 +1190,7 @@ impl<'a> RingCursor<'a> {
                 let width = w32(body, 3);
                 let height = w32(body, 4);
                 check!(self.check_id(id, self.config.max_textures, start));
-                check!(self.check_pow2_dims(width, height, start));
+                check!(self.check_nonzero_dims(width, height, start));
                 check!(self.check_texture_size(width, height, start));
                 check!(self.check_texfmt(format, start));
                 check!(self.check_texture_row_bytes(w32(body, 5), start));
@@ -1338,7 +1338,7 @@ impl<'a> RingCursor<'a> {
                 let format = w32(body, 3);
                 check!(self.check_id(id, self.config.max_textures, start));
                 check!(self.check_face(face, start));
-                check!(self.check_pow2_dims(width, height, start));
+                check!(self.check_nonzero_dims(width, height, start));
                 if width != height {
                     return self.raise(ErrorCode::BadArg, start);
                 }
@@ -2416,11 +2416,17 @@ impl<'a> RingCursor<'a> {
         Ok(())
     }
 
-    /// `TEX_IMAGE`'s width/height must be powers of two (the spec's
-    /// "Textures" section); `0` is not a power of two either, which is
-    /// correct here since a `0`x`0` level is meaningless.
-    fn check_pow2_dims(&mut self, width: u32, height: u32, start: u32) -> Result<(), Step<'a>> {
-        if !width.is_power_of_two() || !height.is_power_of_two() {
+    /// `TEX_IMAGE`/`TEX_IMAGE_FACE` only (not `TEX_SUBIMAGE`/`TEX_COPY_
+    /// SUBIMAGE`, where a `0`-sized rectangle is a legal no-op, same as
+    /// real GL): a `0`x`0` level is meaningless, a definition this
+    /// device has never had a reason to accept. The spec's "Textures"
+    /// section places no power-of-two requirement here (dropped draft
+    /// 0.19) but says nothing permitting a zero size either, so this
+    /// device keeps rejecting it -- the same outcome the old power-of-
+    /// two check produced as an incidental side effect (`0` is not a
+    /// power of two), now stated as what it always actually was.
+    fn check_nonzero_dims(&mut self, width: u32, height: u32, start: u32) -> Result<(), Step<'a>> {
+        if width == 0 || height == 0 {
             return Err(self.raise(ErrorCode::BadArg, start));
         }
         Ok(())
@@ -3456,7 +3462,9 @@ mod tests {
     }
 
     #[test]
-    fn tex_image_rejects_non_power_of_two_dimensions() {
+    fn tex_image_accepts_non_power_of_two_dimensions() {
+        // NPOT (G8, draft 0.19): dropped from a rejection to baseline,
+        // unconditional support -- see c3d.md's "NPOT textures".
         let words = [
             header(OP_TEX_IMAGE, 9),
             1,   // id
@@ -3465,6 +3473,45 @@ mod tests {
             100, // width: not a power of two
             64,  // height
             0,   // row_bytes
+            0x0010_0000,
+            0,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 36);
+        assert!(matches!(step, Step::Command(Command::TexImage { .. })));
+    }
+
+    #[test]
+    fn tex_image_face_accepts_non_power_of_two_square_dimensions() {
+        let words = [
+            header(OP_TEX_IMAGE_FACE, 10),
+            1,  // id
+            0,  // face
+            0,  // level
+            0,  // format: RGBA8
+            48, // width: not a power of two, but square
+            48, // height
+            0,  // row_bytes
+            0x0010_0000,
+            0,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one(&ring, 0, 40);
+        assert!(matches!(step, Step::Command(Command::TexImageFace { .. })));
+    }
+
+    #[test]
+    fn tex_image_rejects_a_zero_dimension() {
+        // Not a power-of-two artifact: a 0x0 level stays rejected on its
+        // own terms even now that NPOT is otherwise unrestricted.
+        let words = [
+            header(OP_TEX_IMAGE, 9),
+            1,
+            0,
+            0, // format: RGBA8
+            0, // width: zero
+            64,
+            0,
             0x0010_0000,
             0,
         ];
