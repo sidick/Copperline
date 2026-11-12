@@ -1108,11 +1108,11 @@ impl C3dBoard {
             ALIASED_POINT_SIZE_MIN => 1.0f32.to_bits(),
             ALIASED_POINT_SIZE_MAX => 1.0f32.to_bits(),
             // Baseline, not gated by any capability bit (`c3d-cmd-textures`'s
-            // `TEX_PARAMF` row). `MAX_TEXTURE_MAX_ANISOTROPY` reports real
-            // support; `MAX_TEXTURE_LOD_BIAS` currently reports the
-            // spec-legal `0.0` no-op bound -- see `state::Limits::
-            // max_texture_lod_bias`'s doc comment for why. Values live on
-            // `state::Limits`, not here, the same reason `MAX_SAMPLES`/
+            // `TEX_PARAMF` row). Both `MAX_TEXTURE_MAX_ANISOTROPY` and
+            // `MAX_TEXTURE_LOD_BIAS` report real support -- see
+            // `state::Limits::max_texture_lod_bias`'s doc comment for
+            // the latter's own value. Values live on `state::Limits`,
+            // not here, the same reason `MAX_SAMPLES`/
             // `PROGRAM_BINARY_FORMAT` above do: so the register and this
             // module's own clamping (in `set_tex_param_f`) can never
             // drift apart.
@@ -2449,10 +2449,10 @@ mod tests {
     /// `MAX_TEXTURE_LOD_BIAS`/`MAX_TEXTURE_MAX_ANISOTROPY` are baseline,
     /// like `ALIASED_POINT_SIZE_MIN`/`_MAX` above: not gated by
     /// `CAP_PROGRAMMABLE`, so they must report the same with or without
-    /// it. `MAX_TEXTURE_LOD_BIAS` is currently `0.0` (the spec-legal
-    /// "accepted but always a no-op" value -- see `state::Limits::
-    /// max_texture_lod_bias`'s doc comment); `MAX_TEXTURE_MAX_ANISOTROPY`
-    /// is `16.0`, real support via `render.rs`'s `sampler` method.
+    /// it. Both report real support: `MAX_TEXTURE_LOD_BIAS` is `4.0`
+    /// (see `state::Limits::max_texture_lod_bias`'s doc comment for why
+    /// this value), `MAX_TEXTURE_MAX_ANISOTROPY` is `16.0`, via
+    /// `render.rs`'s `sampler` method.
     #[test]
     fn max_texture_lod_bias_and_anisotropy_report_regardless_of_cap_programmable() {
         let mut b = board();
@@ -2460,7 +2460,7 @@ mod tests {
         let mut h = host(&mut mem);
         assert_eq!(
             b.read(greg::MAX_TEXTURE_LOD_BIAS, 4, &mut h),
-            0.0f32.to_bits()
+            4.0f32.to_bits()
         );
         assert_eq!(
             b.read(greg::MAX_TEXTURE_MAX_ANISOTROPY, 4, &mut h),
@@ -2471,8 +2471,8 @@ mod tests {
         let mut h = host(&mut mem);
         assert_eq!(
             b.read(greg::MAX_TEXTURE_LOD_BIAS, 4, &mut h),
-            0.0f32.to_bits(),
-            "must not read 0 differently just because CAP_PROGRAMMABLE is masked off -- it's already 0.0"
+            4.0f32.to_bits(),
+            "must not read differently just because CAP_PROGRAMMABLE is masked off"
         );
         assert_eq!(
             b.read(greg::MAX_TEXTURE_MAX_ANISOTROPY, 4, &mut h),

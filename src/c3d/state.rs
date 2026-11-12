@@ -1162,18 +1162,25 @@ pub struct Limits {
     pub program_binary_format: u32,
     /// `MAX_TEXTURE_LOD_BIAS`. Baseline, not gated by any capability
     /// bit. `TEX_PARAMF`'s `TEXTURE_LOD_BIAS` clamps to `+-` this.
-    /// Currently `0.0`: real support needs a new per-draw uniform
-    /// threaded through every one of `render.rs`'s fixed-function bind
-    /// group layouts (`_textured`/`_textured_alpha`/`_textured2`/
-    /// `_textured2_alpha`) and sampling call sites, which is real,
-    /// untested renderer surgery this pass deliberately did not attempt
-    /// blind -- `0.0` is this register's spec-legal "accepted, every
-    /// bias clamps to the no-op bound" value (same idiom `MAX_SAMPLES
-    /// == 1` already uses), not a placeholder pretending to be real
-    /// support. `TEXTURE_LOD_BIAS` is still accepted and stored (never
-    /// `E_BAD_ARG`/`E_BAD_OPCODE`); it simply has no visible effect yet.
-    /// See `docs/compat-gaps.md` upstream (amiga-ogles-c3d) for this
-    /// follow-up.
+    /// Real support (closed a later session, after the register had
+    /// shipped reporting the spec-legal "accepted, clamps to the no-op
+    /// bound" `0.0` -- same idiom `MAX_SAMPLES == 1` already uses):
+    /// both the `CAP_PROGRAMMABLE` path (`render.rs`'s `glsl::
+    /// apply_lod_bias`, baking the bound texture's bias as a literal
+    /// into the per-draw shader-module clone, the same trick `glsl::
+    /// apply_clip_control_remap` already uses) and the baseline
+    /// fixed-function path (`PipelineKey`'s `tex0_lod_bias_bits`/
+    /// `tex1_lod_bias_bits`, baked into `fragment_shader_source`'s
+    /// generated WGSL text as a `textureSampleBias` call) now apply it
+    /// for real -- no new per-draw uniform or bind group needed either
+    /// way, since the bias is a texture-OBJECT property already
+    /// readable at pipeline/shader-build time, not a per-draw value.
+    /// `4.0`: no hard device limit exists (the bias is baked as a
+    /// literal, not bound by any `wgpu` sampler field), so this is a
+    /// generous-but-sane bound matching common real desktop GL driver
+    /// reports for `GL_EXT_texture_lod_bias`, not a hardware-derived
+    /// number the way `max_texture_max_anisotropy` mirrors `wgpu`'s own
+    /// `u16` range.
     pub max_texture_lod_bias: f32,
     /// `MAX_TEXTURE_MAX_ANISOTROPY`. Baseline, not gated by any
     /// capability bit. `TEX_PARAMF`'s `TEXTURE_MAX_ANISOTROPY_EXT`
@@ -1203,12 +1210,12 @@ impl Default for Limits {
             max_color_attachments: 4,
             max_samples: 2,
             program_binary_format: 0x4350_3031, // "CP01" -- see this field's doc comment
-            // `0.0`: not yet real support -- see `max_texture_lod_bias`'s
-            // doc comment. `16.0` for anisotropy, matching
-            // `wgpu::SamplerDescriptor::anisotropy_clamp`'s own `u16`
-            // range as actually honoured by `render.rs`'s `sampler`
-            // method -- this one *is* real support.
-            max_texture_lod_bias: 0.0,
+            // `4.0`: real support -- see `max_texture_lod_bias`'s own
+            // doc comment for why this value specifically. `16.0` for
+            // anisotropy, matching `wgpu::SamplerDescriptor::
+            // anisotropy_clamp`'s own `u16` range as actually honoured
+            // by `render.rs`'s `sampler` method.
+            max_texture_lod_bias: 4.0,
             max_texture_max_anisotropy: 16.0,
         }
     }

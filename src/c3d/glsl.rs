@@ -1052,6 +1052,436 @@ fn replace_return_value(
     false
 }
 
+/// `TEX_PARAMF`'s `TEXTURE_LOD_BIAS` (`c3d-cmd-textures`): a per-TEXTURE-
+/// OBJECT property, applied to a fresh per-draw clone of the compiled
+/// fragment module -- the same reason [`apply_clip_control_remap`]
+/// applies its own remap per-draw rather than once at compile time:
+/// which texture OBJECT is actually bound to a given sampler uniform
+/// can change between two draws of the same already-linked program, so
+/// baking a bias in once at compile time would freeze whichever texture
+/// happened to be bound at the first draw.
+///
+/// `bias_by_binding` is `(binding number within @group(0), bias)` --
+/// `render.rs`'s `draw_prog` resolves this from each sampler uniform's
+/// currently bound texture unit, using `UniformBinding::fragment_binding`'s
+/// same numbering the bind-group-layout construction already relies on.
+/// A sampler ARRAY uniform (`uniform sampler2D tex[N];`) is resolved to
+/// its element `0`'s own bias only -- every `ImageSample` reading any
+/// element of that binding shares it, a documented simplification: a
+/// true per-element bias would need tracing which array index each call
+/// site actually used, not just which binding it samples from.
+///
+/// A `0.0` bias is skipped entirely (no mutation at all, for that
+/// binding) rather than baked in as an explicit no-op `textureSampleBias
+/// (.., 0.0)` -- behaviourally identical, but leaves a program with
+/// every texture at the default bias generating the exact same WGSL
+/// text this function never ran on, matching `render.rs`'s own `sampler`
+/// method already skipping real work for default parameter values.
+///
+/// Rebuilds the ENTIRE expression arena (every matching function's, and
+/// the entry point's) in old-handle order, rather than mutating the
+/// matching `ImageSample`'s `level` field in place -- confirmed the hard
+/// way, not assumed, that the simpler in-place mutation `remap_gl_
+/// position_z`'s own doc comment might suggest is safe for a `Literal`
+/// operand is NOT: `naga::Expression::needs_pre_emit` ("considered
+/// emitted at the start of a function") only exempts a `Literal` from
+/// needing its own `Statement::Emit` coverage -- it does NOT exempt it
+/// from `naga::valid::handles`' own, SEPARATE, unconditional rule that
+/// every expression's operand handle must be numerically SMALLER than
+/// the expression referencing it (confirmed by writing exactly that
+/// in-place mutation, which `naga`'s own validator rejected: "`[5]`
+/// depends on `[6]`, which has not been processed yet" -- `[6]` being a
+/// freshly-`append`ed `Literal`, necessarily later than the pre-existing
+/// `ImageSample` at `[5]` it was asked to bias). Since `Arena::append`
+/// can only ever hand out a LARGER handle than everything already
+/// present, satisfying that rule for an EXISTING `ImageSample` is
+/// impossible without moving it -- so this rebuilds the whole arena
+/// instead, prepending every needed bias `Literal` FIRST (before
+/// touching any original expression at all), so each one's handle is
+/// smaller than literally everything that follows, including the
+/// `ImageSample` it biases. Every other original expression is then
+/// re-`append`ed in its OLD order with its own operand handles remapped
+/// through the handle built up so far (`remap_expr`) -- always possible
+/// because an operand's OLD handle is always smaller than its OLD
+/// user's, so by the forward-order invariant it has always already been
+/// remapped by the time its user is processed. `remap_block` then fixes
+/// up every handle embedded in the function's own statement tree
+/// (`Emit` ranges included) the same way.
+///
+/// Only ever applied to a *fragment* module (`render.rs`'s `draw_prog`
+/// never calls this on `vs_module`) -- `SampleLevel::Bias` is fragment-
+/// stage-only in WGSL (no implicit derivatives exist in a vertex
+/// shader), so this is never reached for the one shader stage where it
+/// would be invalid. Every image this device's fixed GLSL ES 1.00
+/// surface can possibly sample through `texture2D`/`textureCube`
+/// (plain colour, depth-as-colour via `GL_OES_depth_texture`, or cube)
+/// is `naga`'s `ImageClass::Sampled { multi: false, .. }` -- never
+/// `Depth` (GLSL ES 1.00 has no shadow-sampler comparison built-ins at
+/// all) or multisampled (GLES2 exposes no shader-visible multisample
+/// image) -- exactly the class `naga`'s validator allows `Bias` against.
+pub fn apply_lod_bias(module: &mut naga::Module, bias_by_binding: &[(u32, f32)]) {
+    if bias_by_binding.iter().all(|&(_, bias)| bias == 0.0) {
+        return;
+    }
+    // Every texture (never the separate sampler-object half of a
+    // `sampler2D`/`samplerCube` split -- `fragment_binding` is always
+    // the texture half, glsl.rs's "tex"/"samp" naming) this bias could
+    // possibly apply to, keyed by its own `GlobalVariable` handle.
+    let bias_by_global: std::collections::HashMap<naga::Handle<naga::GlobalVariable>, f32> =
+        module
+            .global_variables
+            .iter()
+            .filter_map(|(handle, gv)| {
+                let binding = gv.binding.as_ref()?;
+                if binding.group != 0 {
+                    return None;
+                }
+                bias_by_binding
+                    .iter()
+                    .find(|&&(b, bias)| b == binding.binding && bias != 0.0)
+                    .map(|&(_, bias)| (handle, bias))
+            })
+            .collect();
+    if bias_by_global.is_empty() {
+        return;
+    }
+    for (_, func) in module.functions.iter_mut() {
+        apply_lod_bias_to_function(func, &bias_by_global);
+    }
+    for ep in module.entry_points.iter_mut() {
+        apply_lod_bias_to_function(&mut ep.function, &bias_by_global);
+    }
+}
+
+fn apply_lod_bias_to_function(
+    func: &mut naga::Function,
+    bias_by_global: &std::collections::HashMap<naga::Handle<naga::GlobalVariable>, f32>,
+) {
+    // Which OLD handles are an eligible `ImageSample` (and the bias each
+    // one needs) -- computed against the arena BEFORE it gets replaced
+    // below, same as `trace_to_global_variable`'s existing callers
+    // elsewhere in this file.
+    let fixes: std::collections::HashMap<naga::Handle<naga::Expression>, f32> = func
+        .expressions
+        .iter()
+        .filter_map(|(handle, expr)| match *expr {
+            naga::Expression::ImageSample {
+                image,
+                level: naga::SampleLevel::Auto,
+                ..
+            } => {
+                let global = trace_to_global_variable(&func.expressions, image)?;
+                let bias = *bias_by_global.get(&global)?;
+                Some((handle, bias))
+            }
+            _ => None,
+        })
+        .collect();
+    if fixes.is_empty() {
+        return;
+    }
+
+    let old_expressions = core::mem::replace(&mut func.expressions, naga::Arena::new());
+
+    // Every needed bias `Literal`, prepended before ANYTHING else -- see
+    // `apply_lod_bias`'s own doc comment for why this has to come first,
+    // not inline at each `ImageSample`'s own (necessarily later) point
+    // in the rebuild below. Keyed by the OLD `ImageSample` handle it
+    // biases, iterated in a fixed (sorted) order purely so this
+    // function's output is deterministic -- `HashMap` iteration order
+    // is not, and two runs biasing the exact same module should produce
+    // the exact same `Module` for this crate's own `#[derive(Hash)]`-
+    // free-but-still-content-addressed caching elsewhere to stay sound.
+    let mut fix_order: Vec<_> = fixes.iter().map(|(&h, &bias)| (h, bias)).collect();
+    fix_order.sort_by_key(|&(h, _)| h.index());
+    let literal_for_sample: std::collections::HashMap<_, _> = fix_order
+        .into_iter()
+        .map(|(old_sample, bias)| {
+            let literal = func.expressions.append(
+                naga::Expression::Literal(naga::Literal::F32(bias)),
+                naga::Span::UNDEFINED,
+            );
+            (old_sample, literal)
+        })
+        .collect();
+
+    // Re-`append` every original expression in its old order, operand
+    // handles remapped through `map` (always already populated for any
+    // operand, since an operand's old handle is always smaller than its
+    // user's -- the same forward-order invariant `naga`'s own validator
+    // enforces).
+    let mut map: std::collections::HashMap<
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    > = std::collections::HashMap::with_capacity(old_expressions.len());
+    for (old_handle, expr) in old_expressions.iter() {
+        let mut new_expr = remap_expr(expr.clone(), &map);
+        if let Some(&literal) = literal_for_sample.get(&old_handle) {
+            let naga::Expression::ImageSample { ref mut level, .. } = new_expr else {
+                unreachable!("fixes was filtered on exactly this variant above");
+            };
+            *level = naga::SampleLevel::Bias(literal);
+        }
+        let new_handle = func.expressions.append(new_expr, naga::Span::UNDEFINED);
+        map.insert(old_handle, new_handle);
+    }
+
+    remap_block(&mut func.body, &map);
+
+    let old_named = core::mem::take(&mut func.named_expressions);
+    for (old_handle, name) in old_named.into_iter() {
+        if let Some(&new_handle) = map.get(&old_handle) {
+            func.named_expressions.insert(new_handle, name);
+        }
+    }
+}
+
+/// Clones `expr` with every embedded `Handle<Expression>` operand
+/// remapped through `map` -- the exact variant/field shape of `naga`'s
+/// own (crate-private) `compact::expressions::ModuleMap::adjust_
+/// expression`, confirmed directly against that source for this pinned
+/// `naga` version rather than guessed, since missing a variant here
+/// would silently leave a stale OLD handle inside a freshly-`append`ed
+/// expression -- a wrong-operand correctness bug, not a validator
+/// rejection, so there is no safety net catching an incomplete match the
+/// way there is for `remap_block`'s statement-side panic below.
+///
+/// Variants this match does NOT cover (`RayQuery*`, `Subgroup*`,
+/// `Cooperative*`, `WorkGroupUniformLoadResult`) are compute-/ray-
+/// tracing-only naga features `naga::front::glsl` -- fed only GLSL ES
+/// 1.00 vertex/fragment source, never a compute shader -- cannot ever
+/// produce; grouped into one `_ => expr` catch-all rather than one
+/// dead-but-correct arm each, on the understanding that a real instance
+/// reaching this function would be a `naga::front::glsl` capability
+/// change this file has not kept up with, not a case this rewrite
+/// itself needs to get right.
+fn remap_expr(
+    mut expr: naga::Expression,
+    map: &std::collections::HashMap<naga::Handle<naga::Expression>, naga::Handle<naga::Expression>>,
+) -> naga::Expression {
+    use naga::Expression as Ex;
+    let adjust = |h: &mut naga::Handle<naga::Expression>| {
+        *h = map[h];
+    };
+    let adjust_opt = |h: &mut Option<naga::Handle<naga::Expression>>| {
+        if let Some(h) = h {
+            adjust(h);
+        }
+    };
+    match &mut expr {
+        Ex::Compose { components, .. } => {
+            for c in components.iter_mut() {
+                adjust(c);
+            }
+        }
+        Ex::Access { base, index } => {
+            adjust(base);
+            adjust(index);
+        }
+        Ex::AccessIndex { base, .. } => adjust(base),
+        Ex::Splat { value, .. } => adjust(value),
+        Ex::Swizzle { vector, .. } => adjust(vector),
+        Ex::Load { pointer } => adjust(pointer),
+        Ex::ImageSample {
+            image,
+            sampler,
+            coordinate,
+            array_index,
+            offset,
+            level,
+            depth_ref,
+            ..
+        } => {
+            adjust(image);
+            adjust(sampler);
+            adjust(coordinate);
+            adjust_opt(array_index);
+            adjust_opt(offset);
+            match level {
+                naga::SampleLevel::Auto | naga::SampleLevel::Zero => {}
+                naga::SampleLevel::Exact(h) | naga::SampleLevel::Bias(h) => adjust(h),
+                naga::SampleLevel::Gradient { x, y } => {
+                    adjust(x);
+                    adjust(y);
+                }
+            }
+            adjust_opt(depth_ref);
+        }
+        Ex::ImageLoad {
+            image,
+            coordinate,
+            array_index,
+            sample,
+            level,
+        } => {
+            adjust(image);
+            adjust(coordinate);
+            adjust_opt(array_index);
+            adjust_opt(sample);
+            adjust_opt(level);
+        }
+        Ex::ImageQuery { image, query } => {
+            adjust(image);
+            if let naga::ImageQuery::Size { level } = query {
+                adjust_opt(level);
+            }
+        }
+        Ex::Unary { expr, .. } => adjust(expr),
+        Ex::Binary { left, right, .. } => {
+            adjust(left);
+            adjust(right);
+        }
+        Ex::Select {
+            condition,
+            accept,
+            reject,
+        } => {
+            adjust(condition);
+            adjust(accept);
+            adjust(reject);
+        }
+        Ex::Derivative { expr, .. } => adjust(expr),
+        Ex::Relational { argument, .. } => adjust(argument),
+        Ex::Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => {
+            adjust(arg);
+            adjust_opt(arg1);
+            adjust_opt(arg2);
+            adjust_opt(arg3);
+        }
+        Ex::As { expr, .. } => adjust(expr),
+        Ex::ArrayLength(expr) => adjust(expr),
+        // No embedded `Handle<Expression>` at all.
+        Ex::Literal(_)
+        | Ex::Constant(_)
+        | Ex::Override(_)
+        | Ex::ZeroValue(_)
+        | Ex::FunctionArgument(_)
+        | Ex::LocalVariable(_)
+        | Ex::GlobalVariable(_)
+        | Ex::CallResult(_)
+        | Ex::AtomicResult { .. }
+        | Ex::WorkGroupUniformLoadResult { .. } => {}
+        // See this function's own doc comment: compute-/ray-tracing-only,
+        // unreachable from `naga::front::glsl`.
+        _ => {}
+    }
+    expr
+}
+
+/// Fixes up every `Handle<Expression>` embedded in `block`'s own
+/// statement tree (recursively, through nested `If`/`Switch`/`Loop`/
+/// `Block` statements -- the same traversal shape [`drop_emits_for`]/
+/// [`replace_return_value`] already use) through `map`. `Emit` ranges
+/// are the one case that isn't a simple per-field lookup: a `Range` is
+/// a contiguous SPAN, not a list of handles, but `apply_lod_bias_to_
+/// function` only ever produces a 1-for-1 old-to-new mapping (every
+/// bias `Literal` was prepended separately, before the rebuild proper --
+/// see that function's own doc comment), so an old contiguous range
+/// remains exactly as contiguous under `map`, and reconstructing it from
+/// just its two endpoints is correct.
+///
+/// Panics on any statement kind this never expects to see -- `Atomic`/
+/// `ImageStore`/`RayQuery`/`Subgroup*`/`WorkGroupUniformLoad`/barriers
+/// are all compute-/ray-tracing-/storage-image-only, none of which
+/// `naga::front::glsl` can produce from GLSL ES 1.00 vertex/fragment
+/// source (no compute shaders, no storage images, no barriers in this
+/// device's shader surface at all) -- a real instance reaching this
+/// panic would mean `naga::front::glsl`'s own capability surface grew
+/// past what this rewrite accounts for, which should fail loudly during
+/// this feature's own development/testing, not silently miscompile a
+/// guest shader.
+fn remap_block(
+    block: &mut naga::Block,
+    map: &std::collections::HashMap<naga::Handle<naga::Expression>, naga::Handle<naga::Expression>>,
+) {
+    for i in 0..block.len() {
+        match &mut block[i] {
+            naga::Statement::Emit(range) => {
+                if let Some((first, last)) = range.first_and_last() {
+                    *range = naga::Range::new_from_bounds(map[&first], map[&last]);
+                }
+            }
+            naga::Statement::Block(inner) => remap_block(inner, map),
+            naga::Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
+                *condition = map[condition];
+                remap_block(accept, map);
+                remap_block(reject, map);
+            }
+            naga::Statement::Switch { selector, cases } => {
+                *selector = map[selector];
+                for case in cases {
+                    remap_block(&mut case.body, map);
+                }
+            }
+            naga::Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                remap_block(body, map);
+                remap_block(continuing, map);
+                if let Some(h) = break_if {
+                    *h = map[h];
+                }
+            }
+            naga::Statement::Break | naga::Statement::Continue | naga::Statement::Kill => {}
+            naga::Statement::Return { value } => {
+                if let Some(h) = value {
+                    *h = map[h];
+                }
+            }
+            naga::Statement::Store { pointer, value } => {
+                *pointer = map[pointer];
+                *value = map[value];
+            }
+            naga::Statement::Call {
+                arguments, result, ..
+            } => {
+                for a in arguments.iter_mut() {
+                    *a = map[a];
+                }
+                if let Some(r) = result {
+                    *r = map[r];
+                }
+            }
+            other => panic!(
+                "c3d: glsl::apply_lod_bias's expression rebuild hit a naga::Statement variant \
+                 ({other:?}) GLSL ES 1.00 compilation should never produce -- see remap_block's \
+                 own doc comment"
+            ),
+        }
+    }
+}
+
+/// As [`expression_indexes_into_binding_array`]'s own traversal, but
+/// returns the `GlobalVariable` handle itself rather than a bool -- an
+/// ordinary (non-array) sampler/texture global is referenced directly;
+/// a binding-array element is reached through one or more `Access`/
+/// `AccessIndex` layers first ([`fix_sampler_binding_array_types`]'s own
+/// doc comment on why the front end shapes array indexing this way).
+fn trace_to_global_variable(
+    expressions: &naga::Arena<naga::Expression>,
+    handle: naga::Handle<naga::Expression>,
+) -> Option<naga::Handle<naga::GlobalVariable>> {
+    match expressions[handle] {
+        naga::Expression::AccessIndex { base, .. } | naga::Expression::Access { base, .. } => {
+            trace_to_global_variable(expressions, base)
+        }
+        naga::Expression::GlobalVariable(h) => Some(h),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1475,5 +1905,137 @@ mod clip_control_remap_tests {
         };
         apply_clip_control_remap(&mut module, true);
         validate(&module).expect("untouched module must still validate");
+    }
+}
+
+#[cfg(test)]
+mod lod_bias_tests {
+    use super::*;
+
+    fn validate(module: &naga::Module) -> Result<(), String> {
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(module)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    fn texture_binding(module: &naga::Module, name: &str) -> u32 {
+        module
+            .global_variables
+            .iter()
+            .find_map(|(_, gv)| {
+                (gv.name.as_deref() == Some(name)).then(|| gv.binding.as_ref().unwrap().binding)
+            })
+            .unwrap_or_else(|| panic!("no global variable named {name}"))
+    }
+
+    fn has_bias_sample(module: &naga::Module) -> bool {
+        let is_bias = |e: &naga::Expression| {
+            matches!(
+                e,
+                naga::Expression::ImageSample {
+                    level: naga::SampleLevel::Bias(_),
+                    ..
+                }
+            )
+        };
+        module
+            .functions
+            .iter()
+            .any(|(_, f)| f.expressions.iter().any(|(_, e)| is_bias(e)))
+            || module
+                .entry_points
+                .iter()
+                .any(|ep| ep.function.expressions.iter().any(|(_, e)| is_bias(e)))
+    }
+
+    const SRC: &str = "precision mediump float;\n\
+                       uniform sampler2D tex;\n\
+                       varying vec2 uv;\n\
+                       void main() { gl_FragColor = texture2D(tex, uv); }\n";
+
+    /// A `0.0` bias (the default, and `MAX_TEXTURE_LOD_BIAS`'s own
+    /// no-op value when a device lacks real support) must not touch
+    /// the module at all -- `apply_lod_bias`'s own doc comment.
+    #[test]
+    fn zero_bias_is_a_no_op_and_still_validates() {
+        let mut module = match compile(SRC, naga::ShaderStage::Fragment) {
+            CompileResult::Ok(m) => *m,
+            CompileResult::Err(e) => panic!("shader rejected: {e}"),
+        };
+        let binding = texture_binding(&module, "tex_tex");
+        apply_lod_bias(&mut module, &[(binding, 0.0)]);
+        assert!(
+            !has_bias_sample(&module),
+            "a 0.0 bias must not rewrite anything"
+        );
+        validate(&module).expect("untouched module must still validate");
+    }
+
+    /// The real, previously-missing behaviour: a nonzero bias rewrites
+    /// the matching `ImageSample`'s `level` from `Auto` to `Bias`, and
+    /// the result still passes `naga`'s own validator -- the exact
+    /// regression this closure's own research pass was worried about
+    /// (referencing a freshly-appended `Literal` from an earlier,
+    /// already-existing expression), confirmed empirically rather than
+    /// only reasoned about against `naga`'s source.
+    #[test]
+    fn nonzero_bias_rewrites_the_sample_and_still_validates() {
+        let mut module = match compile(SRC, naga::ShaderStage::Fragment) {
+            CompileResult::Ok(m) => *m,
+            CompileResult::Err(e) => panic!("shader rejected: {e}"),
+        };
+        let binding = texture_binding(&module, "tex_tex");
+        validate(&module).expect("baseline module must validate before any remap");
+        apply_lod_bias(&mut module, &[(binding, 2.5)]);
+        assert!(
+            has_bias_sample(&module),
+            "a nonzero bias must rewrite the sample to use SampleLevel::Bias"
+        );
+        validate(&module).expect("biased module must still validate");
+    }
+
+    /// A bias entry naming a binding this module doesn't have (e.g. a
+    /// different program's texture unit) must not touch anything --
+    /// `apply_lod_bias` matches by `@binding(N)` within `@group(0)`,
+    /// not by position in `bias_by_binding`.
+    #[test]
+    fn a_bias_for_an_unrelated_binding_is_a_no_op() {
+        let mut module = match compile(SRC, naga::ShaderStage::Fragment) {
+            CompileResult::Ok(m) => *m,
+            CompileResult::Err(e) => panic!("shader rejected: {e}"),
+        };
+        let binding = texture_binding(&module, "tex_tex");
+        apply_lod_bias(&mut module, &[(binding + 100, 2.5)]);
+        assert!(
+            !has_bias_sample(&module),
+            "a bias for a binding this module doesn't have must not rewrite anything"
+        );
+        validate(&module).expect("untouched module must still validate");
+    }
+
+    /// `textureCube` sampling (a `samplerCube` uniform) is just as
+    /// eligible for `Bias` as `texture2D` -- `naga`'s validator allows
+    /// `SampleLevel::Bias` against a `Cube`-dimension image exactly as
+    /// it does `D2` (the fork's own research pass confirmed this
+    /// directly against the validator source); this is the empirical
+    /// check.
+    #[test]
+    fn cube_sampling_also_rewrites_and_still_validates() {
+        let src = "precision mediump float;\n\
+                   uniform samplerCube cube;\n\
+                   varying vec3 dir;\n\
+                   void main() { gl_FragColor = textureCube(cube, dir); }\n";
+        let mut module = match compile(src, naga::ShaderStage::Fragment) {
+            CompileResult::Ok(m) => *m,
+            CompileResult::Err(e) => panic!("shader rejected: {e}"),
+        };
+        let binding = texture_binding(&module, "cube_tex");
+        apply_lod_bias(&mut module, &[(binding, 1.0)]);
+        assert!(has_bias_sample(&module));
+        validate(&module).expect("biased cube-sampling module must still validate");
     }
 }

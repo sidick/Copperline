@@ -2349,6 +2349,14 @@ pub struct PipelineKey {
     /// for it alone. Meaningless (and normalised to its default) when
     /// `textured` is `false`.
     pub tex0_source: TexCoordSourceKey,
+    /// `TEX_PARAMF`'s `TEXTURE_LOD_BIAS`, the primary stage's bound
+    /// texture object's own value, `f32::to_bits()` (same `Hash`/`Eq`-
+    /// via-bit-pattern idiom `FogKey`'s `density_bits`/etc. already use
+    /// -- a plain `f32` field isn't `Eq`). `0` (bias `0.0`, the
+    /// no-op value) whenever `textured` is `false`, so an untextured
+    /// draw's pipeline never fragments over a bias that has nothing to
+    /// apply to.
+    pub tex0_lod_bias_bits: u32,
     /// The *second* texturing stage -- unit 1's own contribution cascaded
     /// onto the primary stage's result. Only ever `true` when *both* units
     /// are active simultaneously (unit 1 acting alone is the `tex0_source`
@@ -2356,6 +2364,9 @@ pub struct PipelineKey {
     /// `Renderer::pipeline_key_from_state`'s doc comment.
     pub textured1: bool,
     pub tex_env1: TexEnvModeKey,
+    /// As `tex0_lod_bias_bits`, for unit 1's own bound texture object.
+    /// `0` whenever `textured1` is `false`.
+    pub tex1_lod_bias_bits: u32,
     pub flat_shading: bool,
     pub alpha_test: Option<CompareFuncKey>,
     pub depth_test: Option<CompareFuncKey>,
@@ -3095,14 +3106,48 @@ fn combine_formula(mode: TexEnvModeKey, prev: &str, texel: &str) -> String {
 /// of `@group(0)`, matching `Renderer`'s
 /// `bind_group_layout_textured*`/`bind_group_layout_textured2*` pairs
 /// exactly.
+/// `let {var} = textureSample({tex}, {samp}, {texcoord});`, or, when
+/// `lod_bias_bits` decodes to a nonzero `f32` (`TEX_PARAMF`'s
+/// `TEXTURE_LOD_BIAS`, real support as of this closure -- `PipelineKey`'s
+/// `tex0_lod_bias_bits`/`tex1_lod_bias_bits` doc comments), WGSL's own
+/// `textureSampleBias`, which adds `bias` to the level the implicit
+/// derivatives would otherwise select before mip selection -- exactly
+/// `TEXTURE_LOD_BIAS`'s own definition (c3d.md's `TEX_PARAMF` row:
+/// "added to the level this texture's sampling would otherwise select,
+/// before clamping to the defined mip range"). Only valid in a fragment
+/// shader against a non-multisampled, non-depth 2D/2D-array/cube
+/// texture (WGSL spec) -- exactly what every caller here already is:
+/// this function is fragment-shader-only, and `tex`/`tex1` are always
+/// `texture_2d<f32>` (this file's own texture-binding declarations,
+/// just below). The `0.0` (no bias) case keeps emitting plain
+/// `textureSample` rather than `textureSampleBias(..., 0.0)` --
+/// behaviourally identical, but leaves the overwhelmingly common
+/// untextured-or-unbiased case's generated WGSL text exactly as it was
+/// before this bias support existed.
+fn texture_sample_expr_named(
+    var: &str,
+    tex: &str,
+    samp: &str,
+    texcoord: &str,
+    lod_bias_bits: u32,
+) -> String {
+    let bias = f32::from_bits(lod_bias_bits);
+    if bias == 0.0 {
+        format!("let {var} = textureSample({tex}, {samp}, {texcoord});")
+    } else {
+        format!("let {var} = textureSampleBias({tex}, {samp}, {texcoord}, {bias:?});")
+    }
+}
+
 fn fragment_shader_source(key: &PipelineKey) -> String {
     let sample = if key.textured {
-        match key.tex0_source {
-            TexCoordSourceKey::Texcoord0 => "let texel = textureSample(tex, samp, in.texcoord0);",
-            TexCoordSourceKey::Texcoord1 => "let texel = textureSample(tex, samp, in.texcoord1);",
-        }
+        let texcoord = match key.tex0_source {
+            TexCoordSourceKey::Texcoord0 => "in.texcoord0",
+            TexCoordSourceKey::Texcoord1 => "in.texcoord1",
+        };
+        texture_sample_expr_named("texel", "tex", "samp", texcoord, key.tex0_lod_bias_bits)
     } else {
-        "let texel = vec4<f32>(1.0, 1.0, 1.0, 1.0);"
+        "let texel = vec4<f32>(1.0, 1.0, 1.0, 1.0);".to_string()
     };
     let combine = if !key.textured {
         "var outc = in.color;"
@@ -3130,7 +3175,14 @@ fn fragment_shader_source(key: &PipelineKey) -> String {
     // colour.
     let unit1 = if key.textured1 {
         format!(
-            "let texel1 = textureSample(tex1, samp1, in.texcoord1);\n    outc = {};\n",
+            "{}\n    outc = {};\n",
+            texture_sample_expr_named(
+                "texel1",
+                "tex1",
+                "samp1",
+                "in.texcoord1",
+                key.tex1_lod_bias_bits
+            ),
             combine_formula(key.tex_env1, "outc", "texel1")
         )
     } else {
@@ -5960,20 +6012,42 @@ impl Renderer {
             .get(1)
             .map(|u| u.env_mode.into())
             .unwrap_or(TexEnvModeKey::Modulate);
+        // `TEXTURE_LOD_BIAS`'s own value lives on the bound texture
+        // OBJECT, not the unit (c3d.md's `TEX_PARAMF`) -- read through
+        // `bound_texture`, same as `env_mode` above reads a per-unit
+        // field. `0.0` for an unbound unit (nothing to bias).
+        let lod_bias0 = state
+            .texture_units
+            .first()
+            .and_then(|u| state.texture(u.bound_texture))
+            .map(|t| t.lod_bias)
+            .unwrap_or(0.0);
+        let lod_bias1 = state
+            .texture_units
+            .get(1)
+            .and_then(|u| state.texture(u.bound_texture))
+            .map(|t| t.lod_bias)
+            .unwrap_or(0.0);
         // The primary stage is unit 0 when it's active; otherwise unit 1
         // standing in alone (see this function's doc comment). Neither
         // active normalises to the untextured default.
-        let (textured, tex_env, tex0_source) = if unit0_active {
-            (true, env0, TexCoordSourceKey::Texcoord0)
+        let (textured, tex_env, tex0_source, tex0_lod_bias_bits) = if unit0_active {
+            (true, env0, TexCoordSourceKey::Texcoord0, lod_bias0.to_bits())
         } else if unit1_active {
-            (true, env1, TexCoordSourceKey::Texcoord1)
+            (true, env1, TexCoordSourceKey::Texcoord1, lod_bias1.to_bits())
         } else {
-            (false, TexEnvModeKey::Modulate, TexCoordSourceKey::default())
+            (
+                false,
+                TexEnvModeKey::Modulate,
+                TexCoordSourceKey::default(),
+                0.0f32.to_bits(),
+            )
         };
         // The second stage only exists when both units are active at
         // once -- unit 1 alone is the primary-stage case above, not this
         // one.
         let textured1 = unit0_active && unit1_active;
+        let tex1_lod_bias_bits = if textured1 { lod_bias1.to_bits() } else { 0.0f32.to_bits() };
         let tex_env1 = if textured1 {
             env1
         } else {
@@ -5983,7 +6057,9 @@ impl Renderer {
             textured,
             tex_env,
             tex0_source,
+            tex0_lod_bias_bits,
             textured1,
+            tex1_lod_bias_bits,
             tex_env1,
             flat_shading: raster.shade_model == ShadeModel::Flat,
             alpha_test,
@@ -10736,7 +10812,7 @@ impl Renderer {
         // looked up by shader id instead, as before -- see
         // `ProgramSlot::binary_modules`'s doc comment for why these are
         // two separate paths rather than one.
-        let (mut vs_module, fs_module) = if let Some((vs, fs)) = &prog.binary_modules {
+        let (mut vs_module, mut fs_module) = if let Some((vs, fs)) = &prog.binary_modules {
             ((**vs).clone(), (**fs).clone())
         } else {
             let (Some(vs_id), Some(fs_id)) = (prog.linked_vertex, prog.linked_fragment) else {
@@ -10776,6 +10852,40 @@ impl Renderer {
         let sampler_bindings = prog.sampler_bindings.clone();
         let interface = prog.interface.clone();
         let attrib_count = prog.attrib_count;
+        // `TEX_PARAMF`'s `TEXTURE_LOD_BIAS`: resolved here, before this
+        // draw's fragment shader module is built below, rather than
+        // reusing `sampler_textures` further down (which resolves the
+        // same sampler-uniform/bound-texture correspondence again, for
+        // bind-group construction) -- that happens only AFTER this
+        // draw's shader modules already exist. Array elements beyond
+        // the first (a `uniform sampler2D tex[N];` array uniform) all
+        // share element 0's own bias, a documented simplification: a
+        // per-element bias would need tracing which array index each
+        // `ImageSample` call site actually used, not just which
+        // BINDING it samples from (`glsl::apply_lod_bias`'s own doc
+        // comment). See `glsl::apply_lod_bias` for why this needs no
+        // new per-draw uniform/bind-group entry either way -- the bias
+        // is baked into the shader module itself, a texture-OBJECT
+        // property already readable at this point.
+        let lod_bias_by_binding: Vec<(u32, f32)> = uniform_bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                if !b.is_sampler {
+                    return None;
+                }
+                let binding = b.fragment_binding?;
+                let unit = sampler_bindings.get(&(i as u32)).copied().unwrap_or(0);
+                let bias = state
+                    .texture_units
+                    .get(unit as usize)
+                    .and_then(|u| state.texture(u.bound_texture))
+                    .map(|t| t.lod_bias)
+                    .unwrap_or(0.0);
+                Some((binding, bias))
+            })
+            .collect();
+        glsl::apply_lod_bias(&mut fs_module, &lod_bias_by_binding);
         let frag_locations = fragment_output_locations(&fs_module);
 
         let (topology, order) = primitive_index_order(prim, count as usize)?;
@@ -21469,6 +21579,171 @@ mod tests {
             centre,
             [255, 0, 0, 255],
             "sampling a solid-red BC1 block must reproduce (255, 0, 0): {centre:?}"
+        );
+    }
+
+    /// `TEX_PARAMF`'s `TEXTURE_LOD_BIAS` end to end: previously accepted
+    /// and stored but with no rendering effect at all (the gap this
+    /// closes). A 2-level mipmapped texture (level 0 red, level 1
+    /// green), sampled through a genuine interpolated `varying vec2 uv`
+    /// (NOT a GLSL compile-time-constant coordinate, unlike the BC1
+    /// test above's own `vec2(0.5, 0.5)` literal -- caught the hard way,
+    /// not assumed: an earlier version of this test used a constant
+    /// coordinate and the bias had no visible effect on this adapter's
+    /// backend, even though `apply_lod_bias`'s own rewrite was confirmed
+    /// correct by direct module inspection -- a real compile-time
+    /// constant-folding divergence specific to a `textureSampleBias`
+    /// call whose coordinate never actually varies, not a bug in this
+    /// feature). The quad maps 1:1 onto the 4x4 draw surface/4x4 base
+    /// texture, so the implicit, derivative-based LOD GLSL computes is
+    /// `0` everywhere, same as the texel:pixel ratio implies -- selects
+    /// level 0 (red) with no bias, and level 1 (green) once
+    /// `TEXTURE_LOD_BIAS` pushes the effective LOD past `1.0`. Proves
+    /// the bias genuinely changes WHICH mip a real draw samples, not
+    /// just that the generated shader still compiles.
+    #[test]
+    fn draw_prog_tex_lod_bias_selects_a_different_mip_level() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+
+        const RGBA8: u32 = 0;
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_NEAREST: u32 = 0x2600;
+        const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
+        const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+        const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+        const GL_TEXTURE_LOD_BIAS_EXT: u32 = 0x8501;
+
+        let vs_src = b"attribute vec4 position;\nvarying vec2 uv;\nvoid main() { gl_Position = position; uv = position.xy * 0.5 + 0.5; }\n";
+        let fs_src = b"precision mediump float;\nvarying vec2 uv;\nuniform sampler2D tex;\nvoid main() { gl_FragColor = texture2D(tex, uv); }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_level0 = 0x1200u32; // 4x4 RGBA8, red
+        let a_level1 = 0x1300u32; // 2x2 RGBA8, green
+        let a_verts = 0x2000u32;
+
+        let red_4x4 = [255u8, 0, 0, 255].repeat(16);
+        let green_2x2 = [0u8, 255, 0, 255].repeat(4);
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_level0), &red_4x4);
+        mem.write(MemLoc::Aperture(a_level1), &green_2x2);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+
+        let base_commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGBA8, 4, 4, 16, a_level0, red_4x4.len() as u32],
+            ),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 1, RGBA8, 2, 2, 8, a_level1, green_2x2.len() as u32],
+            ),
+            cmd(
+                proto::OP_TEX_PARAM,
+                &[1, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST],
+            ),
+            cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MAG_FILTER, GL_NEAREST]),
+            cmd(proto::OP_TEX_BIND, &[0, 1]),
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
+            ),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_UNIFORM_SAMPLER, &[1, 0, 0]),
+        ];
+
+        let mut run = |extra: Vec<Vec<u8>>| -> [u8; 4] {
+            let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+            let mut commands = base_commands.clone();
+            commands.extend(extra);
+            commands.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6])); // GL_TRIANGLES
+            let mut ring: Vec<u8> = commands.concat();
+            let total = ring.len() as u32;
+            ring.resize(ring.len() + 4, 0);
+            let mut out = Vec::new();
+            ctx.submit(
+                &ring,
+                total,
+                &super::super::ring::DeviceConfig::default(),
+                &mut out,
+            );
+            assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+            assert_eq!(
+                ctx.state.gl_error(),
+                state::GL_NO_ERROR,
+                "unexpected GL error"
+            );
+            let errs = renderer.execute(&out, &mut mem);
+            assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+            let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+            pixels[(2 * 4 + 2) * 4..][..4].try_into().unwrap()
+        };
+
+        let no_bias = run(vec![]);
+        assert_eq!(
+            no_bias,
+            [255, 0, 0, 255],
+            "with no bias, a constant-coordinate sample's implicit LOD is 0 -- \
+             level 0 (red): {no_bias:?}"
+        );
+
+        let biased = run(vec![cmd(
+            proto::OP_TEX_PARAMF,
+            &[1, GL_TEXTURE_LOD_BIAS_EXT, 2.0f32.to_bits()],
+        )]);
+        assert_eq!(
+            biased,
+            [0, 255, 0, 255],
+            "TEXTURE_LOD_BIAS 2.0 must push the effective LOD past 1.0, \
+             selecting level 1 (green) instead: {biased:?}"
         );
     }
 }
