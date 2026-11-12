@@ -603,6 +603,21 @@ pub enum TexFormat {
     /// Optional (`TEXFMT_SUPPORTED` bit 12, G8) -- see
     /// `proto::TextureFormat::Depth`'s doc comment.
     Depth,
+    /// Optional (`TEXFMT_SUPPORTED` bits 13-17, G8) -- see
+    /// `proto::TextureFormat::Rgba32F`'s doc comment, and the parallel
+    /// variants for the narrower channel layouts.
+    Rgba32F,
+    Rgb32F,
+    La32F,
+    L32F,
+    A32F,
+    /// Optional (`TEXFMT_SUPPORTED` bits 18-22, G8) -- see
+    /// `proto::TextureFormat::Rgba16F`'s doc comment.
+    Rgba16F,
+    Rgb16F,
+    La16F,
+    L16F,
+    A16F,
 }
 
 impl TexFormat {
@@ -619,8 +634,47 @@ impl TexFormat {
             8 => TexFormat::I8,
             11 => TexFormat::Bgra8,
             12 => TexFormat::Depth,
+            13 => TexFormat::Rgba32F,
+            14 => TexFormat::Rgb32F,
+            15 => TexFormat::La32F,
+            16 => TexFormat::L32F,
+            17 => TexFormat::A32F,
+            18 => TexFormat::Rgba16F,
+            19 => TexFormat::Rgb16F,
+            20 => TexFormat::La16F,
+            21 => TexFormat::L16F,
+            22 => TexFormat::A16F,
             _ => return None,
         })
+    }
+
+    /// True for any of the ten `GL_OES_texture_float`/
+    /// `GL_OES_texture_half_float` formats (G8) -- `TEX_COPY_IMAGE`/
+    /// `TEX_COPY_SUBIMAGE`/`TEX_PALETTE` refuse all ten with `E_BAD_ARG`
+    /// (c3d.md's "Float and half-float textures"), unlike
+    /// `TEX_GENERATE_MIPS`, which does not call this.
+    pub fn is_float(self) -> bool {
+        matches!(
+            self,
+            TexFormat::Rgba32F
+                | TexFormat::Rgb32F
+                | TexFormat::La32F
+                | TexFormat::L32F
+                | TexFormat::A32F
+                | TexFormat::Rgba16F
+                | TexFormat::Rgb16F
+                | TexFormat::La16F
+                | TexFormat::L16F
+                | TexFormat::A16F
+        )
+    }
+
+    /// True only for `Rgba16F` -- the one float format a device may
+    /// accept at a **colour** `FRAMEBUFFER_ATTACH_TEXTURE` point
+    /// (`GL_EXT_color_buffer_half_float`). Every other float/half-float
+    /// format is `E_BAD_ARG` there, same as `Depth`.
+    pub fn is_colour_renderable_float(self) -> bool {
+        matches!(self, TexFormat::Rgba16F)
     }
 }
 
@@ -2821,6 +2875,28 @@ impl State {
         }
     }
 
+    /// `TEX_COPY_IMAGE`/`TEX_COPY_SUBIMAGE`/`TEX_PALETTE` all refuse any
+    /// of the ten `GL_OES_texture_float`/`GL_OES_texture_half_float`
+    /// formats outright (G8, "Float and half-float textures": a colour
+    /// framebuffer's own storage is always normalized, never floating-
+    /// point, so there is nothing coherent to copy into float-precision
+    /// storage, and indexed palette lookup has no defined meaning for it
+    /// either). Deliberately a separate check from
+    /// [`Self::check_not_depth_texture`] rather than one combined guard:
+    /// `TEX_GENERATE_MIPS` calls only the depth one, since averaging
+    /// floating-point texel values *is* well-defined, unlike depth.
+    pub fn check_not_float_texture(&self, id: u32) -> Result<(), ErrorCode> {
+        let is_float = self
+            .texture(id)
+            .and_then(|t| t.levels.get(&(0, 0)).copied())
+            .is_some_and(|l| l.format.is_float());
+        if is_float {
+            Err(ErrorCode::BadArg)
+        } else {
+            Ok(())
+        }
+    }
+
     /// `TEX_DESTROY`: releases the object and unbinds it from every unit.
     /// `TEX_DESTROY`: unbinds it from every unit, and -- matching
     /// `RENDERBUFFER_DESTROY`'s identical rule, and real GL's "deleting
@@ -3534,12 +3610,14 @@ impl State {
     }
 
     /// `FRAMEBUFFER_ATTACH_TEXTURE`. A colour attachment point accepts
-    /// any (2D) texture; `DEPTH_STENCIL_ATTACHMENT` additionally accepts
-    /// a `DEPTH`-format one (G8, depth textures -- `c3d-cmd-framebuffers`'s
-    /// own "Depth textures" paragraph), any other attachment point or
-    /// texture format there is `E_BAD_ARG`. `texture` a cube-map object
-    /// is also `E_BAD_ARG` -- use `FRAMEBUFFER_ATTACH_TEXTURE_FACE`
-    /// instead.
+    /// any (2D) texture except a non-`Rgba16F` float/half-float one (G8,
+    /// "Float and half-float textures" -- only `Rgba16F` is colour-
+    /// renderable, `GL_EXT_color_buffer_half_float`'s guarantee);
+    /// `DEPTH_STENCIL_ATTACHMENT` additionally accepts a `DEPTH`-format
+    /// one (G8, depth textures -- `c3d-cmd-framebuffers`'s own "Depth
+    /// textures" paragraph), any other attachment point or texture
+    /// format there is `E_BAD_ARG`. `texture` a cube-map object is also
+    /// `E_BAD_ARG` -- use `FRAMEBUFFER_ATTACH_TEXTURE_FACE` instead.
     pub fn framebuffer_attach_texture(
         &mut self,
         target: FramebufferTarget,
@@ -3551,16 +3629,20 @@ impl State {
         if fb_id == 0 {
             return Err(ErrorCode::BadId);
         }
-        let is_depth = texture != 0
-            && self
-                .texture(texture)
-                .and_then(|t| t.levels.get(&(0, 0)).copied())
-                .is_some_and(|l| l.format == TexFormat::Depth);
+        let format = (texture != 0)
+            .then(|| self.texture(texture))
+            .flatten()
+            .and_then(|t| t.levels.get(&(0, 0)).copied())
+            .map(|l| l.format);
+        let is_depth = format == Some(TexFormat::Depth);
+        let is_non_renderable_float =
+            format.is_some_and(|f| f.is_float() && !f.is_colour_renderable_float());
         let i = match attachment {
             FramebufferAttachmentPoint::Color(i) => {
-                // A DEPTH-format texture at a colour attachment point is
+                // A DEPTH-format texture, or a float/half-float format
+                // other than `Rgba16F`, at a colour attachment point is
                 // `E_BAD_ARG` -- see this function's doc comment.
-                if is_depth {
+                if is_depth || is_non_renderable_float {
                     return Err(ErrorCode::BadArg);
                 }
                 Some(i)
@@ -3590,7 +3672,11 @@ impl State {
 
     /// `FRAMEBUFFER_ATTACH_TEXTURE_FACE`: as `FRAMEBUFFER_ATTACH_TEXTURE`,
     /// but names one face (render-to-cube-face). `texture` a 2D object is
-    /// `E_BAD_ARG`.
+    /// `E_BAD_ARG`. Unlike `FRAMEBUFFER_ATTACH_TEXTURE`, every float/
+    /// half-float format is `E_BAD_ARG` here too (G8, "Float and
+    /// half-float textures") -- including `RGBA16F`, which IS
+    /// colour-renderable at the plain 2D point: render-to-float-texture
+    /// is a 2D object's own privilege only in this draft.
     pub fn framebuffer_attach_texture_face(
         &mut self,
         target: FramebufferTarget,
@@ -3609,6 +3695,14 @@ impl State {
             }
             return Ok(());
         };
+        if texture != 0
+            && self
+                .texture(texture)
+                .and_then(|t| t.levels.get(&(0, 0)).copied())
+                .is_some_and(|l| l.format.is_float())
+        {
+            return Err(ErrorCode::BadArg);
+        }
         self.check_texture_kind(texture, TextureKind::Cube)?;
         let Some(fb) = self.framebuffers.get_mut(&fb_id) else {
             return Ok(());
@@ -5712,6 +5806,146 @@ mod tests {
             s.framebuffer_status(FramebufferTarget::Draw),
             GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS,
             "colour is 64x64, the depth texture is 32x32 -- must disagree"
+        );
+    }
+
+    // -- G8, float/half-float textures ---------------------------------------
+
+    #[test]
+    fn check_not_float_texture_rejects_every_float_format_and_accepts_everything_else() {
+        let mut s = state();
+        let float_formats = [
+            TexFormat::Rgba32F,
+            TexFormat::Rgb32F,
+            TexFormat::La32F,
+            TexFormat::L32F,
+            TexFormat::A32F,
+            TexFormat::Rgba16F,
+            TexFormat::Rgb16F,
+            TexFormat::La16F,
+            TexFormat::L16F,
+            TexFormat::A16F,
+        ];
+        for (i, fmt) in float_formats.iter().enumerate() {
+            let id = i as u32 + 1;
+            s.tex_create(id);
+            s.define_tex_level(id, 0, *fmt, 4, 4).unwrap();
+            assert_eq!(s.check_not_float_texture(id), Err(ErrorCode::BadArg));
+        }
+        let rgba8_id = float_formats.len() as u32 + 1;
+        s.tex_create(rgba8_id);
+        s.define_tex_level(rgba8_id, 0, TexFormat::Rgba8, 4, 4)
+            .unwrap();
+        assert_eq!(s.check_not_float_texture(rgba8_id), Ok(()));
+        let depth_id = rgba8_id + 1;
+        s.tex_create(depth_id);
+        s.define_tex_level(depth_id, 0, TexFormat::Depth, 4, 4)
+            .unwrap();
+        assert_eq!(s.check_not_float_texture(depth_id), Ok(()));
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_accepts_rgba16f_at_a_colour_point() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Rgba16F, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            s.framebuffers.get(&1).unwrap().colors[0],
+            Some(FramebufferAttachment::Texture { id: 1, level: 0 })
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_rejects_rgba32f_at_a_colour_point() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Rgba32F, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_rejects_rgb16f_at_a_colour_point() {
+        // RGB16F is still a half-float format, but narrower than RGBA --
+        // only RGBA16F is colour-renderable, per c3d.md's "Float and
+        // half-float textures".
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Rgb16F, 32, 32).unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_rejects_rgba16f_at_depth_stencil() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Rgba16F, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::DepthStencil,
+                1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_face_rejects_rgba16f_even_though_it_is_colour_renderable() {
+        // Unlike the plain 2D FRAMEBUFFER_ATTACH_TEXTURE above, the
+        // cube-face point refuses RGBA16F too -- render-to-float-
+        // texture is a 2D object's own privilege only in this draft.
+        let mut s = state();
+        s.tex_create_cube(1);
+        s.define_tex_level_face(1, 0, 0, TexFormat::Rgba16F, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture_face(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
         );
     }
 

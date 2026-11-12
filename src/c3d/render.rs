@@ -1053,6 +1053,20 @@ pub fn convert_texel_to_rgba8(fmt: TexFormat, src: &[u8]) -> Option<[u8; 4]> {
              always-RGBA8 colour pipeline -- op_tex_image/op_tex_subimage \
              route it to their own depth-specific upload path instead"
         ),
+        TexFormat::Rgba32F
+        | TexFormat::Rgb32F
+        | TexFormat::La32F
+        | TexFormat::L32F
+        | TexFormat::A32F
+        | TexFormat::Rgba16F
+        | TexFormat::Rgb16F
+        | TexFormat::La16F
+        | TexFormat::L16F
+        | TexFormat::A16F => unreachable!(
+            "a float/half-float-format texture (G8) is never normalized through the \
+             always-RGBA8 colour pipeline -- op_tex_image/op_tex_subimage route it to \
+             decode_wire_rgba_float instead"
+        ),
     })
 }
 
@@ -1087,14 +1101,265 @@ fn expand4(v: u16) -> u8 {
     ((v * 255 + 7) / 15) as u8
 }
 
-/// Bytes per texel of `fmt`, matching [`convert_texel_to_rgba8`]'s reads.
+/// Bytes per texel of `fmt`, matching [`convert_texel_to_rgba8`]'s reads
+/// (for the 8-bit formats) or [`convert_texel_to_rgba_f32`]'s (for the
+/// ten G8 float/half-float formats) -- this is the WIRE layout's own
+/// per-texel size, independent of how many bytes the GPU texture this
+/// renderer stores the decoded result in actually uses (see
+/// [`gpu_bytes_per_texel`] for that).
 pub fn tex_format_bytes_per_pixel(fmt: TexFormat) -> usize {
     match fmt {
         TexFormat::Rgba8 | TexFormat::Bgra8 | TexFormat::Depth => 4,
         TexFormat::Rgb8 => 3,
         TexFormat::Rgb565 | TexFormat::Rgba4444 | TexFormat::Rgba5551 | TexFormat::La8 => 2,
         TexFormat::L8 | TexFormat::A8 | TexFormat::I8 => 1,
+        TexFormat::Rgba32F => 16,
+        TexFormat::Rgb32F => 12,
+        TexFormat::La32F | TexFormat::Rgba16F => 8,
+        TexFormat::Rgb16F => 6,
+        TexFormat::L32F | TexFormat::A32F | TexFormat::La16F => 4,
+        TexFormat::L16F | TexFormat::A16F => 2,
     }
+}
+
+/// The `wgpu` texture format a [`TexFormat`] is stored in on the GPU
+/// (G8): every 8-bit format normalizes to [`INTERNAL_COLOR_FORMAT`]
+/// (`Rgba8Unorm`), same as before this draft; a 32-bit float format
+/// (`RGBA32F`/`RGB32F`/`LA32F`/`L32F`/`A32F`) is `Rgba32Float`; a
+/// 16-bit half-float format (`RGBA16F`/`RGB16F`/`LA16F`/`L16F`/`A16F`)
+/// is `Rgba16Float`. Narrower channel layouts (`RGB`/`LA`/`L`/`A`) are
+/// still stored 4-channel on the GPU, same as `L8`/`LA8`/`A8` already
+/// are -- [`convert_texel_to_rgba_f32`] expands them at decode time.
+/// `Depth` never reaches this: its own storage
+/// ([`INTERNAL_DEPTH_STENCIL_FORMAT`]) is handled entirely outside this
+/// always-RGBA-shaped colour-texture path.
+pub fn texture_wgpu_format(fmt: TexFormat) -> wgpu::TextureFormat {
+    match fmt {
+        TexFormat::Rgba32F
+        | TexFormat::Rgb32F
+        | TexFormat::La32F
+        | TexFormat::L32F
+        | TexFormat::A32F => wgpu::TextureFormat::Rgba32Float,
+        TexFormat::Rgba16F
+        | TexFormat::Rgb16F
+        | TexFormat::La16F
+        | TexFormat::L16F
+        | TexFormat::A16F => wgpu::TextureFormat::Rgba16Float,
+        TexFormat::Depth => unreachable!(
+            "a DEPTH-format texture never reaches texture_wgpu_format -- it has its own \
+             separate storage, texture_depth, outside this always-RGBA colour-texture path"
+        ),
+        _ => INTERNAL_COLOR_FORMAT,
+    }
+}
+
+/// GPU-side bytes per texel for `gpu_format` -- `4` for
+/// [`INTERNAL_COLOR_FORMAT`] (`Rgba8Unorm`), `8` for `Rgba16Float`, `16`
+/// for `Rgba32Float`. The only three formats [`texture_wgpu_format`]
+/// ever returns, so this covers every ordinary (non-depth) texture
+/// this renderer creates.
+fn gpu_bytes_per_texel(gpu_format: wgpu::TextureFormat) -> u32 {
+    match gpu_format {
+        wgpu::TextureFormat::Rgba16Float => 8,
+        wgpu::TextureFormat::Rgba32Float => 16,
+        _ => 4,
+    }
+}
+
+/// Decodes one texel of a `GL_OES_texture_float`/`GL_OES_texture_half_
+/// float` format (G8) at `src` to `[r, g, b, a]`, widening a half-float
+/// channel to `f32` and expanding a narrower channel layout to RGBA the
+/// same way [`convert_texel_to_rgba8`] already does for the 8-bit
+/// formats (`RGB` -> `a = 1.0`; `LA` -> `r = g = b = l`; `L` -> `r = g =
+/// b = l, a = 1.0`; `A` -> `r = g = b = 0.0`). `None` if `src` is too
+/// short for one texel of `fmt`. Every multi-byte field is big-endian,
+/// matching this wire's universal packing rule.
+fn convert_texel_to_rgba_f32(fmt: TexFormat, src: &[u8]) -> Option<[f32; 4]> {
+    fn f32_be(b: &[u8]) -> f32 {
+        f32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    }
+    fn f16_be(b: &[u8]) -> f32 {
+        half::f16::from_bits(u16::from_be_bytes([b[0], b[1]])).to_f32()
+    }
+    Some(match fmt {
+        TexFormat::Rgba32F => {
+            if src.len() < 16 {
+                return None;
+            }
+            [
+                f32_be(&src[0..4]),
+                f32_be(&src[4..8]),
+                f32_be(&src[8..12]),
+                f32_be(&src[12..16]),
+            ]
+        }
+        TexFormat::Rgb32F => {
+            if src.len() < 12 {
+                return None;
+            }
+            [
+                f32_be(&src[0..4]),
+                f32_be(&src[4..8]),
+                f32_be(&src[8..12]),
+                1.0,
+            ]
+        }
+        TexFormat::La32F => {
+            if src.len() < 8 {
+                return None;
+            }
+            let l = f32_be(&src[0..4]);
+            [l, l, l, f32_be(&src[4..8])]
+        }
+        TexFormat::L32F => {
+            if src.len() < 4 {
+                return None;
+            }
+            let l = f32_be(&src[0..4]);
+            [l, l, l, 1.0]
+        }
+        TexFormat::A32F => {
+            if src.len() < 4 {
+                return None;
+            }
+            [0.0, 0.0, 0.0, f32_be(&src[0..4])]
+        }
+        TexFormat::Rgba16F => {
+            if src.len() < 8 {
+                return None;
+            }
+            [
+                f16_be(&src[0..2]),
+                f16_be(&src[2..4]),
+                f16_be(&src[4..6]),
+                f16_be(&src[6..8]),
+            ]
+        }
+        TexFormat::Rgb16F => {
+            if src.len() < 6 {
+                return None;
+            }
+            [
+                f16_be(&src[0..2]),
+                f16_be(&src[2..4]),
+                f16_be(&src[4..6]),
+                1.0,
+            ]
+        }
+        TexFormat::La16F => {
+            if src.len() < 4 {
+                return None;
+            }
+            let l = f16_be(&src[0..2]);
+            [l, l, l, f16_be(&src[2..4])]
+        }
+        TexFormat::L16F => {
+            if src.len() < 2 {
+                return None;
+            }
+            let l = f16_be(&src[0..2]);
+            [l, l, l, 1.0]
+        }
+        TexFormat::A16F => {
+            if src.len() < 2 {
+                return None;
+            }
+            [0.0, 0.0, 0.0, f16_be(&src[0..2])]
+        }
+        _ => unreachable!("convert_texel_to_rgba_f32 called with a non-float format"),
+    })
+}
+
+/// Packs `[r, g, b, a]` into `gpu_format`'s own native little-endian
+/// byte layout -- `Rgba32Float`'s 16 bytes (4x`f32`) or `Rgba16Float`'s
+/// 8 bytes (4x`f16`, rounding each channel via [`half::f16::from_f32`]).
+/// The inverse of reading a texel back off one of this renderer's own
+/// float/half-float GPU textures.
+fn rgba_f32_to_gpu_bytes(px: [f32; 4], gpu_format: wgpu::TextureFormat, out: &mut Vec<u8>) {
+    match gpu_format {
+        wgpu::TextureFormat::Rgba32Float => {
+            for v in px {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        wgpu::TextureFormat::Rgba16Float => {
+            for v in px {
+                out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+        }
+        _ => unreachable!("rgba_f32_to_gpu_bytes called with a non-float gpu_format"),
+    }
+}
+
+/// The inverse of [`rgba_f32_to_gpu_bytes`]: decodes one texel's worth
+/// of `gpu_format`'s native bytes back to `[r, g, b, a]` `f32`. Used to
+/// read a float/half-float texture's existing content back to CPU
+/// memory for [`Renderer::generate_mips_for_face`]'s box filter and
+/// [`Renderer::define_texture_level_generic`]'s level/face carry-
+/// forward, mirroring [`convert_texel_to_rgba8`]'s role for the 8-bit
+/// path.
+fn gpu_bytes_to_rgba_f32(gpu_format: wgpu::TextureFormat, src: &[u8]) -> [f32; 4] {
+    match gpu_format {
+        wgpu::TextureFormat::Rgba32Float => [
+            f32::from_le_bytes(src[0..4].try_into().expect("4 bytes")),
+            f32::from_le_bytes(src[4..8].try_into().expect("4 bytes")),
+            f32::from_le_bytes(src[8..12].try_into().expect("4 bytes")),
+            f32::from_le_bytes(src[12..16].try_into().expect("4 bytes")),
+        ],
+        wgpu::TextureFormat::Rgba16Float => {
+            let half_at = |b: &[u8]| {
+                half::f16::from_bits(u16::from_le_bytes(b.try_into().expect("2 bytes"))).to_f32()
+            };
+            [
+                half_at(&src[0..2]),
+                half_at(&src[2..4]),
+                half_at(&src[4..6]),
+                half_at(&src[6..8]),
+            ]
+        }
+        _ => unreachable!("gpu_bytes_to_rgba_f32 called with a non-float gpu_format"),
+    }
+}
+
+/// As [`decode_wire_rgba8`], but for one of the ten `GL_OES_texture_
+/// float`/`GL_OES_texture_half_float` formats (G8): decodes a `TEX_
+/// IMAGE`/`TEX_SUBIMAGE` wire payload straight to a tightly-packed
+/// `width`x`height` buffer in [`texture_wgpu_format`]'s own native byte
+/// layout -- ready for an unmodified `queue.write_texture`, with no
+/// separate "decode to RGBA, then re-encode to the GPU's byte width"
+/// pass needed, since [`convert_texel_to_rgba_f32`]/[`rgba_f32_to_gpu_bytes`]
+/// already do both steps per texel in one pass here.
+fn decode_wire_rgba_float(
+    format: TexFormat,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    data: Ref,
+    mem: &mut dyn Memory,
+    op_name: &'static str,
+) -> Result<Vec<u8>, RenderError> {
+    let wire_bpp = tex_format_bytes_per_pixel(format) as u32;
+    let needed = (row_bytes.max(wire_bpp * width) as usize) * height as usize;
+    let loc = MemLoc::from_ref(data);
+    let src = mem
+        .read(loc, needed)
+        .ok_or_else(|| RenderError::BadMemory(format!("{op_name} ref at {loc:?}")))?;
+
+    let gpu_format = texture_wgpu_format(format);
+    let out_bpp = gpu_bytes_per_texel(gpu_format) as usize;
+    let mut out = Vec::with_capacity((width * height) as usize * out_bpp);
+    for row in 0..height {
+        let row_start = row as usize * row_bytes as usize;
+        for col in 0..width {
+            let texel_start = row_start + col as usize * wire_bpp as usize;
+            let texel = src
+                .get(texel_start..)
+                .and_then(|s| convert_texel_to_rgba_f32(format, s))
+                .ok_or(RenderError::ShortPayload(op_name))?;
+            rgba_f32_to_gpu_bytes(texel, gpu_format, &mut out);
+        }
+    }
+    Ok(out)
 }
 
 /// One parsed window-space vertex: everything a fragment might need,
@@ -2953,6 +3218,19 @@ struct GpuTexture {
     width: u32,
     height: u32,
     mip_level_count: u32,
+    /// `INTERNAL_COLOR_FORMAT` (`Rgba8Unorm`) for every ordinary 8-bit
+    /// format (the historical case, and still every format before G8);
+    /// `Rgba16Float`/`Rgba32Float` for one of the ten `GL_OES_texture_
+    /// float`/`GL_OES_texture_half_float` formats (G8) -- see
+    /// [`texture_wgpu_format`]. Read back by the sampling bind-group
+    /// code to pick `TextureSampleType::Float { filterable }` correctly
+    /// (`Rgba32Float` is `wgpu`'s own unfilterable-by-default float
+    /// format, matching the real `ladislawv/ogles2` driver's own
+    /// "32-bit float formats are sampled with nearest filtering"
+    /// documented deviation) and by [`Renderer::resolve_color_attachment`]
+    /// so a render-to-`RGBA16F`-texture pass declares the right
+    /// `wgpu::ColorTargetState` format.
+    format: wgpu::TextureFormat,
 }
 
 /// `TEXTURE_MIN_FILTER`/wrap/base-filter plus the mip-selection mode
@@ -3092,9 +3370,11 @@ fn decode_wire_depth(
     Ok(out)
 }
 
-/// Writes `data` (tightly packed RGBA8, `w`x`h`) into `texture` at
-/// `level`, array layer `face` (always `0` for a `Flat` object; `0..5`
-/// for a `Cube` object's independent per-face uploads). Clamped to that
+/// Writes `data` (tightly packed at `bytes_per_texel` -- `4` for
+/// `Rgba8Unorm`, `8`/`16` for a G8 float/half-float texture, see
+/// [`gpu_bytes_per_texel`] -- `w`x`h`) into `texture` at `level`, array
+/// layer `face` (always `0` for a `Flat` object; `0..5` for a `Cube`
+/// object's independent per-face uploads). Clamped to that
 /// level's actual extent (`mip_extent` of the texture's own base size,
 /// read back off `texture` itself rather than threaded through as a
 /// parameter) -- the defensive boundary against a guest-supplied
@@ -3111,6 +3391,7 @@ fn write_level_rect_face(
     w: u32,
     h: u32,
     data: &[u8],
+    bytes_per_texel: u32,
 ) {
     if w == 0 || h == 0 {
         return;
@@ -3120,12 +3401,12 @@ fn write_level_rect_face(
     if out_w == 0 || out_h == 0 {
         return;
     }
-    let mut packed = vec![0u8; (out_w * out_h * 4) as usize];
+    let mut packed = vec![0u8; (out_w * out_h * bytes_per_texel) as usize];
     for row in 0..out_h {
-        let src = (row * w * 4) as usize;
-        let dst = (row * out_w * 4) as usize;
-        packed[dst..dst + (out_w * 4) as usize]
-            .copy_from_slice(&data[src..src + (out_w * 4) as usize]);
+        let src = (row * w * bytes_per_texel) as usize;
+        let dst = (row * out_w * bytes_per_texel) as usize;
+        packed[dst..dst + (out_w * bytes_per_texel) as usize]
+            .copy_from_slice(&data[src..src + (out_w * bytes_per_texel) as usize]);
     }
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -3141,7 +3422,7 @@ fn write_level_rect_face(
         &packed,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(out_w * 4),
+            bytes_per_row: Some(out_w * bytes_per_texel),
             rows_per_image: Some(out_h),
         },
         wgpu::Extent3d {
@@ -4617,7 +4898,7 @@ impl Renderer {
         Option<(
             u32,
             u32,
-            Vec<Option<wgpu::TextureView>>,
+            Vec<Option<(wgpu::TextureView, wgpu::TextureFormat)>>,
             wgpu::TextureView,
             bool,
             u32,
@@ -4636,7 +4917,7 @@ impl Renderer {
             return Ok(Some((
                 def.width,
                 def.height,
-                vec![Some(gpu.color_view.clone())],
+                vec![Some((gpu.color_view.clone(), INTERNAL_COLOR_FORMAT))],
                 gpu.depth_view.clone(),
                 true,
                 0,
@@ -4659,8 +4940,11 @@ impl Renderer {
         // and the attached colours don't fully overlap (e.g. a
         // depth-only draw with every slot `NONE`). `FRAMEBUFFER_COMPLETE`
         // already guarantees every attached colour (and depth/stencil,
-        // if attached) agrees in size.
-        let mut resolved: Vec<Option<(u32, u32, wgpu::TextureView, u32)>> =
+        // if attached) agrees in size. The format travels alongside each
+        // view from G8 onward -- `RGBA16F` colour-render-to-texture
+        // means not every attachment is `INTERNAL_COLOR_FORMAT` any
+        // more (see `resolve_color_attachment`'s `Texture` arm).
+        let mut resolved: Vec<Option<(u32, u32, wgpu::TextureView, u32, wgpu::TextureFormat)>> =
             Vec::with_capacity(fb.colors.len());
         let mut width = 0;
         let mut height = 0;
@@ -4668,23 +4952,23 @@ impl Renderer {
         for color in &fb.colors {
             resolved.push(match color {
                 Some(attachment) => {
-                    let (w, h, view, samples) =
+                    let (w, h, view, samples, format) =
                         self.resolve_color_attachment(state, *attachment)?;
                     width = w;
                     height = h;
                     color_samples = samples;
-                    Some((w, h, view, samples))
+                    Some((w, h, view, samples, format))
                 }
                 None => None,
             });
         }
-        let color_views: Vec<Option<wgpu::TextureView>> = fb
+        let color_views: Vec<Option<(wgpu::TextureView, wgpu::TextureFormat)>> = fb
             .draw_buffers
             .iter()
             .map(|slot| {
                 slot.and_then(|i| resolved.get(i))
                     .and_then(|v| v.as_ref())
-                    .map(|(_, _, view, _)| view.clone())
+                    .map(|(_, _, view, _, format)| (view.clone(), *format))
             })
             .collect();
 
@@ -4796,7 +5080,7 @@ impl Renderer {
         &mut self,
         state: &State,
         attachment: state::FramebufferAttachment,
-    ) -> Result<(u32, u32, wgpu::TextureView, u32), RenderError> {
+    ) -> Result<(u32, u32, wgpu::TextureView, u32, wgpu::TextureFormat), RenderError> {
         match attachment {
             state::FramebufferAttachment::Renderbuffer(rb_id) => {
                 let Some(state::RenderbufferStorage::Color {
@@ -4819,6 +5103,10 @@ impl Renderer {
                         samples,
                     ),
                     samples,
+                    // A colour renderbuffer's storage format is a
+                    // SURFACE format, never one of G8's float/half-float
+                    // TEXTURE formats -- always `INTERNAL_COLOR_FORMAT`.
+                    INTERNAL_COLOR_FORMAT,
                 ))
             }
             state::FramebufferAttachment::Texture { id, level } => {
@@ -4833,7 +5121,12 @@ impl Renderer {
                     mip_level_count: Some(1),
                     ..Default::default()
                 });
-                Ok((width, height, view, 0))
+                // G8: `RGBA16F` is colour-renderable (`state.rs`'s
+                // `framebuffer_attach_texture` already refused every
+                // other float/half-float format at this point), so
+                // `tex.format` may genuinely be `Rgba16Float` here, not
+                // just `INTERNAL_COLOR_FORMAT`.
+                Ok((width, height, view, 0, tex.format))
             }
             state::FramebufferAttachment::TextureFace { id, face, level } => {
                 let tex = self
@@ -4853,7 +5146,14 @@ impl Renderer {
                     mip_level_count: Some(1),
                     ..Default::default()
                 });
-                Ok((width, height, view, 0))
+                // G8: every float/half-float format is refused at this
+                // attachment point unconditionally, even `RGBA16F`
+                // (`state.rs`'s `framebuffer_attach_texture_face`), so
+                // `tex.format` here is always `INTERNAL_COLOR_FORMAT` --
+                // asserted, not just assumed, since a mismatch here
+                // would mean that guard regressed.
+                debug_assert_eq!(tex.format, INTERNAL_COLOR_FORMAT);
+                Ok((width, height, view, 0, INTERNAL_COLOR_FORMAT))
             }
         }
     }
@@ -4874,10 +5174,23 @@ impl Renderer {
     /// reading back a cube-map face through `READ_PIXELS`/`TEX_COPY_*`
     /// yet, and doing so correctly needs a `z`/array-layer origin this
     /// function's `(width, height, texture, level)` shape doesn't carry.
+    ///
+    /// Also returns the attachment's real `wgpu::TextureFormat` (G8):
+    /// `Rgba16Float` for a render-to-float-texture colour attachment,
+    /// else always [`INTERNAL_COLOR_FORMAT`]. Only [`Self::op_read_pixels`]
+    /// reads that format back correctly today ("Float and half-float
+    /// textures"'s own `READ_PIXELS` guarantee); `TEX_COPY_IMAGE`/
+    /// `TEX_COPY_SUBIMAGE` sourcing from an `RGBA16F` read-framebuffer
+    /// attachment into an ordinary destination format is a real,
+    /// deliberately deferred gap this draft does not close (same class
+    /// as `BLIT_FRAMEBUFFER` to/from a depth TEXTURE already is) -- a
+    /// `wgpu` format-mismatch validation error, not silent data
+    /// corruption, so left for a later pass rather than blocked here.
+    #[allow(clippy::type_complexity)]
     fn resolve_read_source(
         &mut self,
         state: &State,
-    ) -> Result<Option<(u32, u32, wgpu::Texture, u32)>, RenderError> {
+    ) -> Result<Option<(u32, u32, wgpu::Texture, u32, wgpu::TextureFormat)>, RenderError> {
         let fb_id = state.read_framebuffer();
         if fb_id == 0 {
             let surf_id = state.draw_surface();
@@ -4888,7 +5201,13 @@ impl Renderer {
                 .ensure_surface(Namespace::Private(state.context_index()), surf_id, &def)?
                 .color
                 .clone();
-            return Ok(Some((def.width, def.height, color, 0)));
+            return Ok(Some((
+                def.width,
+                def.height,
+                color,
+                0,
+                INTERNAL_COLOR_FORMAT,
+            )));
         }
         if state.framebuffer_status(state::FramebufferTarget::Read)
             != state::GL_FRAMEBUFFER_COMPLETE
@@ -4928,7 +5247,7 @@ impl Renderer {
                     .expect("just ensured")
                     .0
                     .clone();
-                Ok(Some((width, height, texture, 0)))
+                Ok(Some((width, height, texture, 0, INTERNAL_COLOR_FORMAT)))
             }
             state::FramebufferAttachment::Texture { id, level } => {
                 let tex = self
@@ -4937,7 +5256,13 @@ impl Renderer {
                     .ok_or(RenderError::UnknownObject("texture", id))?;
                 let width = mip_extent(tex.width, level);
                 let height = mip_extent(tex.height, level);
-                Ok(Some((width, height, tex.texture.clone(), level)))
+                Ok(Some((
+                    width,
+                    height,
+                    tex.texture.clone(),
+                    level,
+                    tex.format,
+                )))
             }
             state::FramebufferAttachment::TextureFace { .. } => Err(RenderError::Unimplemented(
                 "READ_PIXELS/TEX_COPY_* sourcing from a cube-map-face framebuffer attachment",
@@ -5196,15 +5521,23 @@ impl Renderer {
             })
     }
 
-    fn clear_rect_pipeline_for(&mut self, key: &ClearRectPipelineKey) -> &wgpu::RenderPipeline {
+    fn clear_rect_pipeline_for(
+        &mut self,
+        key: &ClearRectPipelineKey,
+        surface_format: wgpu::TextureFormat,
+    ) -> &wgpu::RenderPipeline {
         if !self.clear_rect_pipelines.contains_key(key) {
-            let pipeline = self.build_clear_rect_pipeline(key);
+            let pipeline = self.build_clear_rect_pipeline(key, surface_format);
             self.clear_rect_pipelines.insert(*key, pipeline);
         }
         self.clear_rect_pipelines.get(key).expect("just inserted")
     }
 
-    fn build_clear_rect_pipeline(&self, key: &ClearRectPipelineKey) -> wgpu::RenderPipeline {
+    fn build_clear_rect_pipeline(
+        &self,
+        key: &ClearRectPipelineKey,
+        surface_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -5236,8 +5569,12 @@ impl Renderer {
             }
             mask
         };
-        let surface_format = wgpu::TextureFormat::Rgba8Unorm; // internal target format
-        let _ = key.surface_format; // reserved, matches PipelineKey's own note
+        // `surface_format` is this call's own parameter (G8: the real
+        // resolved colour attachment's format, `Rgba8Unorm` or
+        // `Rgba16Float`) -- `key.surface_format` itself is only the
+        // hashed `TextureFormatKey` twin that fragments the pipeline
+        // cache when it changes, not reconstructible back to a real
+        // `wgpu::TextureFormat`.
 
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -5898,7 +6235,23 @@ impl Renderer {
         // stencil (shared, not per-attachment) rides along on the first
         // pass only; a depth/stencil-only clear (`active_colors` empty)
         // still gets its own pass.
-        let active_colors: Vec<&wgpu::TextureView> = color_views.iter().flatten().collect();
+        let active_colors: Vec<&wgpu::TextureView> =
+            color_views.iter().flatten().map(|(v, _)| v).collect();
+        // G8: the scissored/partial-mask draw path below needs ONE real
+        // `wgpu::ColorTargetState` format for its cached pipeline --
+        // the first active attachment's own format stands in for all of
+        // them, the same "any one is representative" simplification
+        // this function's depth/sample-count handling above already
+        // makes, on the same `FRAMEBUFFER_COMPLETE` guarantee. Falls
+        // back to `INTERNAL_COLOR_FORMAT` when there is no active
+        // colour attachment at all (a depth/stencil-only clear, where
+        // this format is never actually read against a real view).
+        let active_color_format = color_views
+            .iter()
+            .flatten()
+            .next()
+            .map(|(_, f)| *f)
+            .unwrap_or(INTERNAL_COLOR_FORMAT);
         {
             let mut encoder = self
                 .device
@@ -5979,9 +6332,9 @@ impl Renderer {
                 } else {
                     0
                 },
-                surface_format: wgpu::TextureFormat::Rgba8Unorm.into(),
+                surface_format: active_color_format.into(),
             };
-            self.clear_rect_pipeline_for(&key);
+            self.clear_rect_pipeline_for(&key, active_color_format);
             let pipeline = self.clear_rect_pipelines.get(&key).expect("just ensured");
 
             let uniform_bytes = clear_rect_uniform_bytes(
@@ -6170,7 +6523,9 @@ impl Renderer {
         // here means only "READ_BUFFER is NONE/an empty slot", unchanged
         // from before. The draw side's incompleteness follows the same
         // rule every other draw-shaped op does.
-        let Some((src_w, src_h, src_tex, src_level)) = self.resolve_read_source(state)? else {
+        let Some((src_w, src_h, src_tex, src_level, _src_format)) =
+            self.resolve_read_source(state)?
+        else {
             return Ok(());
         };
         let Some((_, _, dests)) = self.resolve_blit_color_destinations(state)? else {
@@ -7626,6 +7981,25 @@ impl Renderer {
             let depths = decode_wire_depth(width, height, row_bytes, data, mem, "TEX_IMAGE")?;
             return self.write_depth_texture_level(namespace, id, 0, 0, width, height, &depths);
         }
+        if format.is_float() {
+            // G8, float/half-float textures: straight to the GPU's own
+            // native byte layout, no palette involved (never indexed --
+            // `check_not_float_texture` already keeps TEX_PALETTE off
+            // these formats).
+            let gpu_bytes =
+                decode_wire_rgba_float(format, width, height, row_bytes, data, mem, "TEX_IMAGE")?;
+            return self.define_texture_level_generic(
+                namespace,
+                id,
+                TexKind::Flat,
+                0,
+                level,
+                width,
+                height,
+                &gpu_bytes,
+                texture_wgpu_format(format),
+            );
+        }
         let palette = self
             .palettes
             .get(&(namespace, id))
@@ -7875,6 +8249,47 @@ impl Renderer {
             return self.write_depth_texture_level(namespace, id, x, y, width, height, &depths);
         }
 
+        if format.is_float() {
+            // G8, float/half-float textures: unlike depth, a plain
+            // `write_texture` sub-rectangle write is not aspect-
+            // restricted for an ordinary colour-ish format
+            // (`Rgba16Float`/`Rgba32Float`), so this needs no CPU
+            // read-back/splice at all -- same shape as the 8-bit path
+            // just below, decoded via `decode_wire_rgba_float` instead
+            // of `decode_wire_rgba8`.
+            let gpu_bytes = decode_wire_rgba_float(
+                format,
+                width,
+                height,
+                row_bytes,
+                data,
+                mem,
+                "TEX_SUBIMAGE",
+            )?;
+            let bytes_per_texel = gpu_bytes_per_texel(texture_wgpu_format(format));
+            let texture = &self.textures[&key].texture;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &gpu_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * bytes_per_texel),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(());
+        }
+
         let palette = self.palettes.get(&key).map_or(&[][..], Vec::as_slice);
         let rgba = decode_wire_rgba8(
             format,
@@ -7924,6 +8339,34 @@ impl Renderer {
         namespace: Namespace,
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
+        if format.is_float() {
+            // G8, float/half-float textures: cube faces are allowed
+            // (unlike depth) -- c3d.md's "Float and half-float
+            // textures" explicitly permits `TEX_IMAGE_FACE` against any
+            // of the ten, just never a float/half-float colour-render-
+            // to-face attachment later (enforced in `state.rs`'s
+            // `framebuffer_attach_texture_face`, not here).
+            let gpu_bytes = decode_wire_rgba_float(
+                format,
+                width,
+                height,
+                row_bytes,
+                data,
+                mem,
+                "TEX_IMAGE_FACE",
+            )?;
+            return self.define_texture_level_generic(
+                namespace,
+                id,
+                TexKind::Cube,
+                face,
+                level,
+                width,
+                height,
+                &gpu_bytes,
+                texture_wgpu_format(format),
+            );
+        }
         let palette = self
             .palettes
             .get(&(namespace, id))
@@ -7968,6 +8411,40 @@ impl Renderer {
         let level_h = mip_extent(existing.height, level);
         if x + width > level_w || y + height > level_h {
             return Err(RenderError::ShortPayload("TEX_SUBIMAGE_FACE rectangle"));
+        }
+
+        if format.is_float() {
+            let gpu_bytes = decode_wire_rgba_float(
+                format,
+                width,
+                height,
+                row_bytes,
+                data,
+                mem,
+                "TEX_SUBIMAGE_FACE",
+            )?;
+            let bytes_per_texel = gpu_bytes_per_texel(texture_wgpu_format(format));
+            let texture = &self.textures[&key].texture;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d { x, y, z: face },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &gpu_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * bytes_per_texel),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(());
         }
 
         let palette = self.palettes.get(&key).map_or(&[][..], Vec::as_slice);
@@ -8197,9 +8674,16 @@ impl Renderer {
         base_w: u32,
         base_h: u32,
     ) -> Result<(), RenderError> {
+        let tex = &self.textures[&(namespace, id)];
+        let gpu_format = tex.format;
+        let texture = tex.texture.clone();
+        if gpu_format != INTERNAL_COLOR_FORMAT {
+            return self.generate_mips_for_face_float(
+                namespace, id, kind, face, base_w, base_h, gpu_format, &texture,
+            );
+        }
         let (mut w, mut h) = (base_w, base_h);
-        let tex = &self.textures[&(namespace, id)].texture;
-        let mut prev = self.copy_texture_rect_to_cpu_face(tex, face, 0, 0, 0, w, h)?;
+        let mut prev = self.copy_texture_rect_to_cpu_face(&texture, face, 0, 0, 0, w, h, 4)?;
 
         let mut level = 1;
         while w > 1 || h > 1 {
@@ -8228,7 +8712,85 @@ impl Renderer {
                 }
             }
             self.define_texture_level_generic(
-                namespace, id, kind, face, level, next_w, next_h, &next,
+                namespace,
+                id,
+                kind,
+                face,
+                level,
+                next_w,
+                next_h,
+                &next,
+                INTERNAL_COLOR_FORMAT,
+            )?;
+            prev = next;
+            w = next_w;
+            h = next_h;
+            level += 1;
+        }
+        Ok(())
+    }
+
+    /// [`Self::generate_mips_for_face`]'s float/half-float path (G8):
+    /// the exact same box filter (same `axis_taps` weighting, same
+    /// "edge texel repeated on an odd dimension" rule), just averaging
+    /// real `f32` channel values instead of quantizing to a `u8` -- the
+    /// spec's own point in allowing `TEX_GENERATE_MIPS` on these ten
+    /// formats unrestricted (unlike depth): a box average of floating-
+    /// point texel values has a well-defined answer, with no rounding-
+    /// direction ambiguity to pin down.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_mips_for_face_float(
+        &mut self,
+        namespace: Namespace,
+        id: u32,
+        kind: TexKind,
+        face: u32,
+        base_w: u32,
+        base_h: u32,
+        gpu_format: wgpu::TextureFormat,
+        texture: &wgpu::Texture,
+    ) -> Result<(), RenderError> {
+        let bytes_per_texel = gpu_bytes_per_texel(gpu_format);
+        let (mut w, mut h) = (base_w, base_h);
+        let raw =
+            self.copy_texture_rect_to_cpu_face(texture, face, 0, 0, 0, w, h, bytes_per_texel)?;
+        let mut prev: Vec<[f32; 4]> = (0..(w * h) as usize)
+            .map(|i| {
+                let at = i * bytes_per_texel as usize;
+                gpu_bytes_to_rgba_f32(gpu_format, &raw[at..at + bytes_per_texel as usize])
+            })
+            .collect();
+
+        let mut level = 1;
+        while w > 1 || h > 1 {
+            let next_w = mip_extent(w, 1);
+            let next_h = mip_extent(h, 1);
+            let x_taps: Vec<_> = (0..next_w).map(|ox| axis_taps(w, next_w, ox)).collect();
+            let y_taps: Vec<_> = (0..next_h).map(|oy| axis_taps(h, next_h, oy)).collect();
+            let mut next: Vec<[f32; 4]> = vec![[0.0; 4]; (next_w * next_h) as usize];
+            for oy in 0..next_h {
+                for ox in 0..next_w {
+                    let out = (oy * next_w + ox) as usize;
+                    for c in 0..4usize {
+                        let mut sum = 0.0f64;
+                        let mut total_weight = 0u32;
+                        for &(sx, xw) in &x_taps[ox as usize] {
+                            for &(sy, yw) in &y_taps[oy as usize] {
+                                let weight = xw * yw;
+                                sum += weight as f64 * prev[(sy * w + sx) as usize][c] as f64;
+                                total_weight += weight;
+                            }
+                        }
+                        next[out][c] = (sum / total_weight as f64) as f32;
+                    }
+                }
+            }
+            let mut bytes = Vec::with_capacity(next.len() * bytes_per_texel as usize);
+            for &px in &next {
+                rgba_f32_to_gpu_bytes(px, gpu_format, &mut bytes);
+            }
+            self.define_texture_level_generic(
+                namespace, id, kind, face, level, next_w, next_h, &bytes, gpu_format,
             )?;
             prev = next;
             w = next_w;
@@ -8269,6 +8831,7 @@ impl Renderer {
             width,
             height,
             rgba,
+            INTERNAL_COLOR_FORMAT,
         )
     }
 
@@ -8296,6 +8859,7 @@ impl Renderer {
             width,
             height,
             rgba,
+            INTERNAL_COLOR_FORMAT,
         )
     }
 
@@ -8329,9 +8893,19 @@ impl Renderer {
         width: u32,
         height: u32,
         rgba: &[u8],
+        gpu_format: wgpu::TextureFormat,
     ) -> Result<(), RenderError> {
         let key = (namespace, id);
-        let existing = self.textures.get(&key).filter(|tex| tex.kind == kind);
+        // A format change (G8: an ordinary texture redefined as a
+        // float/half-float one, or vice versa) is discarded exactly
+        // like a kind change already is above -- carrying the old
+        // bytes forward into a differently-shaped GPU texture would
+        // misinterpret them, not merely resize them.
+        let existing = self
+            .textures
+            .get(&key)
+            .filter(|tex| tex.kind == kind && tex.format == gpu_format);
+        let bytes_per_texel = gpu_bytes_per_texel(gpu_format);
         let face_count = kind.face_count();
         // Level 0's shape is the texture's base size; a guest defining a
         // higher level before level 0 (not something any real driver
@@ -8379,8 +8953,16 @@ impl Renderer {
                     // wgpu to read past the old texture's actual bounds.
                     let w = mip_extent(tex.width, lvl);
                     let h = mip_extent(tex.height, lvl);
-                    let data =
-                        self.copy_texture_rect_to_cpu_face(&tex.texture, f, lvl, 0, 0, w, h)?;
+                    let data = self.copy_texture_rect_to_cpu_face(
+                        &tex.texture,
+                        f,
+                        lvl,
+                        0,
+                        0,
+                        w,
+                        h,
+                        bytes_per_texel,
+                    )?;
                     carried.push((f, lvl, w, h, data));
                 }
             }
@@ -8392,7 +8974,7 @@ impl Renderer {
             mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: INTERNAL_COLOR_FORMAT,
+            format: gpu_format,
             // COPY_SRC alongside the usual TEXTURE_BINDING|COPY_DST: a
             // texture with more than one level may need reading back by
             // a *later* call to this function, to carry its other levels
@@ -8401,7 +8983,11 @@ impl Renderer {
             // already existed before this call). RENDER_ATTACHMENT: any
             // texture object may be named by `FRAMEBUFFER_ATTACH_TEXTURE`
             // (render-to-texture), unconditionally -- the spec does not
-            // distinguish a "renderable" texture from any other.
+            // distinguish a "renderable" texture from any other at the
+            // `wgpu` level (G8's `RGBA16F`-only colour-attachment
+            // restriction is enforced in `state.rs`, before this
+            // function is ever reached, not by withholding the usage
+            // flag here).
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC
@@ -8409,7 +8995,16 @@ impl Renderer {
             view_formats: &[],
         });
         for (f, lvl, w, h, data) in &carried {
-            write_level_rect_face(&self.queue, &texture, *f, *lvl, *w, *h, data);
+            write_level_rect_face(
+                &self.queue,
+                &texture,
+                *f,
+                *lvl,
+                *w,
+                *h,
+                data,
+                bytes_per_texel,
+            );
         }
         write_level_rect_face(
             &self.queue,
@@ -8419,6 +9014,7 @@ impl Renderer {
             width,
             height,
             rgba,
+            bytes_per_texel,
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -8437,6 +9033,7 @@ impl Renderer {
                 width: base_w,
                 height: base_h,
                 mip_level_count,
+                format: gpu_format,
             },
         );
         Ok(())
@@ -8473,7 +9070,7 @@ impl Renderer {
         // bound, sources from its `READ_BUFFER`-selected colour
         // attachment instead of the draw surface -- see
         // `Self::resolve_read_source`'s doc comment.
-        let Some((_, _, color, src_level)) = self.resolve_read_source(state)? else {
+        let Some((_, _, color, src_level, _src_format)) = self.resolve_read_source(state)? else {
             // `READ_BUFFER` == `NONE` (or an empty slot): not a protocol
             // error, no effect. An incomplete read framebuffer is instead
             // `Err(GlError(InvalidFramebufferOperation))`, already
@@ -8532,6 +9129,7 @@ impl Renderer {
                     width,
                     height,
                     mip_level_count: 1,
+                    format: INTERNAL_COLOR_FORMAT,
                 },
             );
             return Ok(());
@@ -8583,7 +9181,7 @@ impl Renderer {
         // means only `READ_BUFFER` == `NONE`/an empty slot -- an
         // incomplete read framebuffer is `Err` from `resolve_read_source`
         // itself, already propagated by `?` above.
-        let Some((_, _, color, src_level)) = self.resolve_read_source(state)? else {
+        let Some((_, _, color, src_level, _src_format)) = self.resolve_read_source(state)? else {
             return Ok(());
         };
         let dest = &self.textures[&(state.namespace(), id)].texture;
@@ -8836,7 +9434,7 @@ impl Renderer {
                 // selected colour attachment instead of the draw
                 // surface -- the same source `TEX_COPY_IMAGE` resolves
                 // to, by the same rule.
-                let Some((src_width, src_height, color, level)) =
+                let Some((src_width, src_height, color, level, src_format)) =
                     self.resolve_read_source(state)?
                 else {
                     // `READ_BUFFER` == `NONE` (or an empty slot): not a
@@ -8846,8 +9444,45 @@ impl Renderer {
                     // propagated by `?` above.
                     return Ok(());
                 };
-                let bytes =
-                    self.copy_texture_rect_to_cpu(&color, level, 0, 0, src_width, src_height)?;
+                let bytes = if src_format == wgpu::TextureFormat::Rgba16Float {
+                    // G8: an `RGBA16F` colour attachment -- "Float and
+                    // half-float textures"'s own `READ_PIXELS` guarantee
+                    // ("always converts to whichever destination format
+                    // the call requests ... clamping to 0..1 only if
+                    // that destination format itself cannot represent a
+                    // wider range"). Every `WireSurfaceFormat` this wire
+                    // defines is 8-bit-channel, so that clamp always
+                    // applies here -- quantized once, up front, into the
+                    // same tightly-packed 4-byte-per-texel `u8` RGBA
+                    // layout every other source already produces, so
+                    // `encode_at` below needs no float-aware branch of
+                    // its own.
+                    let raw = self.copy_texture_rect_to_cpu_aspect(
+                        &color,
+                        level,
+                        0,
+                        0,
+                        src_width,
+                        src_height,
+                        wgpu::TextureAspect::All,
+                        8,
+                    )?;
+                    let mut out = vec![0u8; (src_width * src_height * 4) as usize];
+                    for i in 0..(src_width * src_height) as usize {
+                        let [r, g, b, a] =
+                            gpu_bytes_to_rgba_f32(src_format, &raw[i * 8..i * 8 + 8]);
+                        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        out[i * 4..i * 4 + 4].copy_from_slice(&[
+                            to_u8(r),
+                            to_u8(g),
+                            to_u8(b),
+                            to_u8(a),
+                        ]);
+                    }
+                    out
+                } else {
+                    self.copy_texture_rect_to_cpu(&color, level, 0, 0, src_width, src_height)?
+                };
                 (bytes, src_width, src_height)
             }
         };
@@ -9909,21 +10544,52 @@ impl Renderer {
         // `&mut self`, so this has to happen before the entries below
         // borrow `self.textures`/`self.sampler_cache` immutably (mirrors
         // `submit_draw`'s identical ensure-then-look-up split).
+        // G8: a texture unit bound to a 32-bit float format (`RGBA32F`/
+        // `RGB32F`/`LA32F`/`L32F`/`A32F`) is sampled nearest-only, always
+        // -- `wgpu`'s own unfilterable-by-default rule for `Rgba32Float`
+        // (see `texture_wgpu_format`'s doc comment), and conveniently
+        // the exact behaviour c3d.md's "Float and half-float textures"
+        // already licenses a device to pick regardless of the bound
+        // `TEX_PARAM` filter, matching the real `ladislawv/ogles2`
+        // driver's own documented deviation. `wgpu` further requires a
+        // `NonFiltering`-bound sampler to itself use only `Nearest`
+        // filter modes, so the sampler key is forced here, not just the
+        // bind-group-layout's `sample_type` below -- both must agree.
+        let all_filterable: Vec<bool> = sampler_textures
+            .iter()
+            .map(|(_, _, texture_ids)| {
+                texture_ids.iter().all(|id| {
+                    self.textures
+                        .get(&(state.namespace(), *id))
+                        .is_none_or(|t| t.format != wgpu::TextureFormat::Rgba32Float)
+                })
+            })
+            .collect();
         let mut sampler_keys: Vec<Vec<SamplerKey>> = Vec::with_capacity(sampler_textures.len());
-        for (_, _, texture_ids) in &sampler_textures {
+        for ((_, _, texture_ids), &filterable) in sampler_textures.iter().zip(&all_filterable) {
             let mut keys = Vec::with_capacity(texture_ids.len());
             for &texture_id in texture_ids {
                 let obj = state.texture(texture_id);
                 let (ws, wt, min, aniso) = obj
                     .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.max_anisotropy))
                     .unwrap_or((TexWrap::Repeat, TexWrap::Repeat, TexFilter::Linear, 1.0));
-                let key: SamplerKey = (
-                    tex_wrap_to_address_mode(ws),
-                    tex_wrap_to_address_mode(wt),
-                    tex_filter_to_wgpu(min),
-                    tex_filter_mipmap_mode(min),
-                    aniso.round() as u16,
-                );
+                let key: SamplerKey = if filterable {
+                    (
+                        tex_wrap_to_address_mode(ws),
+                        tex_wrap_to_address_mode(wt),
+                        tex_filter_to_wgpu(min),
+                        tex_filter_mipmap_mode(min),
+                        aniso.round() as u16,
+                    )
+                } else {
+                    (
+                        tex_wrap_to_address_mode(ws),
+                        tex_wrap_to_address_mode(wt),
+                        wgpu::FilterMode::Nearest,
+                        None,
+                        1,
+                    )
+                };
                 self.sampler(key.0, key.1, key.2, key.3, key.4);
                 keys.push(key);
             }
@@ -9982,7 +10648,10 @@ impl Renderer {
         // above).
         let mut bind_group_slot_textures: Vec<(u32, Vec<u32>)> = Vec::new();
         let mut bind_group_slot_samplers: Vec<(u32, Vec<SamplerKey>)> = Vec::new();
-        for ((binding, want_kind, texture_ids), keys) in sampler_textures.iter().zip(&sampler_keys)
+        for (((binding, want_kind, texture_ids), keys), &filterable) in sampler_textures
+            .iter()
+            .zip(&sampler_keys)
+            .zip(&all_filterable)
         {
             let array_count =
                 std::num::NonZeroU32::new(texture_ids.len() as u32).filter(|n| n.get() > 1);
@@ -9999,7 +10668,7 @@ impl Renderer {
                     binding: slot,
                     visibility,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        sample_type: wgpu::TextureSampleType::Float { filterable },
                         view_dimension,
                         multisampled: false,
                     },
@@ -10007,6 +10676,14 @@ impl Renderer {
                 });
                 bind_group_slot_textures.push((slot, texture_ids.clone()));
             }
+            // G8: a `NonFiltering` sampler binding pairs with the
+            // `filterable: false` texture entry above (`Rgba32Float`) --
+            // `wgpu` requires the two to agree.
+            let sampler_binding_type = if filterable {
+                wgpu::SamplerBindingType::Filtering
+            } else {
+                wgpu::SamplerBindingType::NonFiltering
+            };
             for (slot, visibility) in [
                 (binding.vertex_sampler_binding, wgpu::ShaderStages::VERTEX),
                 (
@@ -10018,7 +10695,7 @@ impl Renderer {
                 bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
                     binding: slot,
                     visibility,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ty: wgpu::BindingType::Sampler(sampler_binding_type),
                     count: array_count,
                 });
                 bind_group_slot_samplers.push((slot, keys.clone()));
@@ -10135,10 +10812,28 @@ impl Renderer {
             .copied()
             .max()
             .map_or(0, |m| m as usize + 1);
+        // G8: each location's own real attachment format -- `RGBA16F`
+        // for a render-to-float-texture colour attachment, else
+        // `INTERNAL_COLOR_FORMAT`, including a location with no real
+        // attachment bound (the scratch stand-in below is always an
+        // ordinary `INTERNAL_COLOR_FORMAT` texture). Unlike the
+        // sampling bind-group entries above, every colour target here
+        // is filterable's own non-concern -- `wgpu::ColorTargetState`
+        // has no filterable field, only `BlendState`, which `RGBA16F`
+        // already supports (unlike `RGBA32F`, never colour-renderable
+        // in the first place -- `state.rs` already refused it before
+        // this draw could ever reach here).
+        let target_format = |loc: usize| -> wgpu::TextureFormat {
+            color_views
+                .get(loc)
+                .and_then(|v| v.as_ref())
+                .map(|(_, f)| *f)
+                .unwrap_or(INTERNAL_COLOR_FORMAT)
+        };
         let mut targets: Vec<Option<wgpu::ColorTargetState>> = vec![None; target_count];
         for &loc in &frag_locations {
             targets[loc as usize] = Some(wgpu::ColorTargetState {
-                format: INTERNAL_COLOR_FORMAT,
+                format: target_format(loc as usize),
                 blend,
                 write_mask: wgpu::ColorWrites::ALL,
             });
@@ -10151,7 +10846,7 @@ impl Renderer {
             .map(|loc| {
                 targets[loc].as_ref()?;
                 Some(match color_views.get(loc).and_then(|v| v.as_ref()) {
-                    Some(view) => view.clone(),
+                    Some((view, _)) => view.clone(),
                     None => self.scratch_color_view(target_width, target_height),
                 })
             })
@@ -10456,9 +11151,12 @@ impl Renderer {
     /// module's `TEX_IMAGE_FACE`/`TEX_COPY_*_FACE` paths need to carry a
     /// face's other levels forward across a [`Self::define_texture_level_generic`]
     /// recreate, or to read a face's rectangle back off a GPU-side
-    /// texture-to-texture copy destination. Always `TextureAspect::All`,
-    /// 4 bytes/texel -- every texture object (unlike the depth/stencil
-    /// surface aspect split) is colour-only.
+    /// texture-to-texture copy destination. Always `TextureAspect::All`
+    /// -- every texture object (unlike the depth/stencil surface aspect
+    /// split) is colour-only -- but `bytes_per_texel` is now the
+    /// caller's own concern (G8: `4` for `Rgba8Unorm`, `8`/`16` for a
+    /// float/half-float texture, see [`gpu_bytes_per_texel`]), not
+    /// always `4`.
     fn copy_texture_rect_to_cpu_face(
         &self,
         texture: &wgpu::Texture,
@@ -10468,8 +11166,8 @@ impl Renderer {
         y: u32,
         width: u32,
         height: u32,
+        bytes_per_texel: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        let bytes_per_texel = 4u32;
         let bytes_per_row_unaligned = width * bytes_per_texel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = bytes_per_row_unaligned.div_ceil(align) * align;
@@ -17313,7 +18011,7 @@ mod tests {
         );
         for (face, &expected) in colors.iter().enumerate() {
             let pixel = renderer
-                .copy_texture_rect_to_cpu_face(&tex.texture, face as u32, 1, 0, 0, 1, 1)
+                .copy_texture_rect_to_cpu_face(&tex.texture, face as u32, 1, 0, 0, 1, 1, 4)
                 .unwrap();
             assert_eq!(
                 pixel, expected,
@@ -17371,7 +18069,7 @@ mod tests {
 
         let tex = &renderer.textures[&(Namespace::Private(0), 1)];
         let face2 = renderer
-            .copy_texture_rect_to_cpu_face(&tex.texture, 2, 0, 0, 0, 2, 2)
+            .copy_texture_rect_to_cpu_face(&tex.texture, 2, 0, 0, 0, 2, 2, 4)
             .unwrap();
         assert_eq!(
             &face2[0..4],
@@ -17379,7 +18077,7 @@ mod tests {
             "face 2 should now be cleared to black: {face2:?}"
         );
         let face0 = renderer
-            .copy_texture_rect_to_cpu_face(&tex.texture, 0, 0, 0, 0, 2, 2)
+            .copy_texture_rect_to_cpu_face(&tex.texture, 0, 0, 0, 0, 2, 2, 4)
             .unwrap();
         assert_eq!(
             &face0[0..4],
@@ -19253,6 +19951,321 @@ mod tests {
              which would mean the render-to-depth-texture-then-sample \
              round trip silently failed to carry the drawn depth \
              through: {pixels:?}"
+        );
+    }
+
+    #[test]
+    fn draw_prog_renders_to_an_rgba16f_texture_and_samples_the_result() {
+        // G8, float/half-float textures: an RGBA16F texture IS its own
+        // colour attachment (unlike depth, no dual-representation
+        // scheme is needed -- the real `Rgba16Float` texture flows
+        // straight through the ordinary sampling bind-group machinery,
+        // `texture_wgpu_format`'s whole point). A constant-colour write
+        // pass writes a value genuinely outside `0..1`, proving the
+        // attachment keeps full float range rather than clamping like
+        // an ordinary `RGBA8` target would; a `READ_PIXELS` and a
+        // second sampling draw both confirm the clamp happens only at
+        // their own 8-bit-channel destination, not in the texture
+        // itself.
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const RGBA16F: u32 = 18; // TexFormat::Rgba16F's own wire value.
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const FRAMEBUFFER_BOTH: u32 = 0x8D40; // GL_FRAMEBUFFER: binds read+draw
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        const GL_NEAREST: u32 = 0x2600;
+        const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+        const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+
+        let vs_write = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_write = b"void main() { gl_FragColor = vec4(2.0, 0.5, -1.0, 1.0); }\n";
+        #[rustfmt::skip]
+        let verts_write: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_write_bytes: Vec<u8> = verts_write.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        let vs_sample = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_sample = b"precision mediump float;\nuniform sampler2D tex;\nvoid main() { gl_FragColor = texture2D(tex, vec2(0.5, 0.5)); }\n";
+        #[rustfmt::skip]
+        let verts_sample: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_sample_bytes: Vec<u8> =
+            verts_sample.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        // RGBA16F's baseline: all-zero bytes decode to 0.0 in every
+        // channel (IEEE-754 half's zero bit pattern is all-zero), so a
+        // plain zeroed buffer is a real, meaningful initial upload, not
+        // a placeholder -- 2x2 texels x 8 bytes/texel.
+        let baseline_rgba16f = vec![0u8; 2 * 2 * 8];
+
+        let a_vs_write = 0x1000u32;
+        let a_fs_write = 0x1100u32;
+        let a_vs_sample = 0x1200u32;
+        let a_fs_sample = 0x1300u32;
+        let a_verts_write = 0x2000u32;
+        let a_verts_sample = 0x2100u32;
+        let a_tex_init = 0x2200u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs_write), vs_write);
+        mem.write(MemLoc::Aperture(a_fs_write), fs_write);
+        mem.write(MemLoc::Aperture(a_vs_sample), vs_sample);
+        mem.write(MemLoc::Aperture(a_fs_sample), fs_sample);
+        mem.write(MemLoc::Aperture(a_verts_write), &verts_write_bytes);
+        mem.write(MemLoc::Aperture(a_verts_sample), &verts_sample_bytes);
+        mem.write(MemLoc::Aperture(a_tex_init), &baseline_rgba16f);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            // --- Program A: writes a constant colour outside 0..1. ---
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[1, a_vs_write, vs_write.len() as u32],
+            ),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[2, a_fs_write, fs_write.len() as u32],
+            ),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            // The RGBA16F texture itself: created, given its zeroed
+            // baseline via TEX_IMAGE (2x2), then attached as the
+            // framebuffer's own colour attachment -- no separate
+            // renderbuffer needed, unlike the depth-texture test above.
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGBA16F, 2, 2, 16, a_tex_init, 32],
+            ),
+            cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MIN_FILTER, GL_NEAREST]),
+            cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MAG_FILTER, GL_NEAREST]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            // Bound at the combined target (not just DRAW_FRAMEBUFFER)
+            // so READ_PIXELS below -- which otherwise falls back to the
+            // draw SURFACE, never defined in this test -- reads from
+            // this same framebuffer object instead.
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER_BOTH, 1]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 0],
+            ),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    verts_write_bytes.len() as u32,
+                    0x88E4,
+                    a_verts_write,
+                    verts_write_bytes.len() as u32,
+                ],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            // Binding a framebuffer object does NOT reset VIEWPORT the
+            // way SET_DRAW_SURFACE does for the default framebuffer.
+            cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+
+        // Confirms the RGBA16F attachment itself keeps the written
+        // value outside 0..1 -- not clamped at the framebuffer, per
+        // c3d.md's "Float and half-float textures" own guarantee.
+        {
+            let tex = renderer.textures[&(Namespace::Private(0), 1)]
+                .texture
+                .clone();
+            let raw = renderer
+                .copy_texture_rect_to_cpu_aspect(&tex, 0, 0, 0, 2, 2, wgpu::TextureAspect::All, 8)
+                .unwrap();
+            let px = gpu_bytes_to_rgba_f32(wgpu::TextureFormat::Rgba16Float, &raw[0..8]);
+            assert_eq!(
+                px,
+                [2.0, 0.5, -1.0, 1.0],
+                "the RGBA16F attachment must keep the written value exactly, \
+                 outside 0..1, not clamped like an ordinary RGBA8 target would: {px:?}"
+            );
+        }
+
+        // READ_PIXELS from the still-bound RGBA16F framebuffer, as
+        // A8R8G8B8: converts and clamps to this 8-bit-channel
+        // destination, c3d.md's own documented READ_PIXELS contract.
+        {
+            let dest = 0x4000u32;
+            // op_read_pixels unconditionally resolves `state.draw_
+            // surface()` up front (used by its DEPTH/STENCIL branches),
+            // even though this test's colour branch never touches it --
+            // a throwaway surface satisfies that, with no effect on
+            // which attachment READ_PIXELS actually reads from (still
+            // framebuffer 1's colour attachment, via the READ target
+            // bound above; `SET_DRAW_SURFACE` touches no framebuffer
+            // binding).
+            let readback = vec![
+                cmd(proto::OP_SURFACE_DEFINE, &[8, 2, 2, 8, A8R8G8B8, 0, 0]),
+                cmd(proto::OP_SET_DRAW_SURFACE, &[8]),
+                cmd(
+                    proto::OP_READ_PIXELS,
+                    &[0, 0, 2, 2, A8R8G8B8, 8, 0, dest, 16],
+                ),
+            ];
+            submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &readback);
+            let pixels = mem.read(MemLoc::Aperture(dest), 16).unwrap().to_vec();
+            let expect = encode_pixel(WireSurfaceFormat::A8r8g8b8, [255, 128, 0, 255]).unwrap();
+            assert_eq!(
+                &pixels[0..4],
+                expect.as_slice(),
+                "READ_PIXELS(A8R8G8B8) from an RGBA16F attachment must clamp \
+                 (2.0 -> 255, 0.5 -> 128, -1.0 -> 0, 1.0 -> 255): {pixels:?}"
+            );
+        }
+
+        // --- Program B: samples the RGBA16F texture into a plain RGBA8
+        // surface -- the real `sampler2D` bind-group path, not just a
+        // direct CPU readback. ---
+        let commands2 = vec![
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 0]),
+            cmd(proto::OP_SURFACE_DEFINE, &[9, 2, 2, 8, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[9]),
+            cmd(proto::OP_SHADER_CREATE, &[3, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[4, GL_FRAGMENT_SHADER]),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[3, a_vs_sample, vs_sample.len() as u32],
+            ),
+            cmd(
+                proto::OP_SHADER_SOURCE,
+                &[4, a_fs_sample, fs_sample.len() as u32],
+            ),
+            cmd(proto::OP_SHADER_COMPILE, &[3]),
+            cmd(proto::OP_SHADER_COMPILE, &[4]),
+            cmd(proto::OP_PROGRAM_CREATE, &[2]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[2, 3]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[2, 4]),
+            cmd(proto::OP_PROGRAM_LINK, &[2]),
+            cmd(proto::OP_PROGRAM_INTERFACE, &[2, 0x5200, 512]),
+            cmd(proto::OP_USE_PROGRAM, &[2]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands2);
+
+        let [tex_loc, _] = program_interface_locations(&mut mem, 0x5200, &["tex", "tex"]);
+
+        let commands3 = vec![
+            cmd(proto::OP_UNIFORM_SAMPLER, &[2, tex_loc, 0]),
+            cmd(proto::OP_TEX_BIND, &[0, 1]),
+            cmd(proto::OP_BUFFER_CREATE, &[2]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    2,
+                    verts_sample_bytes.len() as u32,
+                    0x88E4,
+                    a_verts_sample,
+                    verts_sample_bytes.len() as u32,
+                ],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 2]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands3);
+
+        let (_, _, pixels) = renderer.read_surface_rgba8(9).unwrap();
+        assert_eq!(
+            &pixels[0..4],
+            &[255u8, 128, 0, 255][..],
+            "sampling the RGBA16F texture via sampler2D into a plain RGBA8 \
+             surface must clamp the same way READ_PIXELS above did -- the \
+             real float value flows through the shader untouched (`wgpu`'s \
+             filterable Rgba16Float sampling path, not a workaround like \
+             depth textures need), clamped only at this final 8-bit write: \
+             {pixels:?}"
+        );
+    }
+
+    #[test]
+    fn tex_generate_mips_on_rgba32f_averages_real_float_values() {
+        // G8: unlike depth, TEX_GENERATE_MIPS is unrestricted for
+        // float/half-float formats -- averaging real floating-point
+        // texel values (here as plain as a 32-bit format's own channel
+        // layout gets, no quantization to a byte at any point) has a
+        // well-defined answer, proven here against a value no 8-bit
+        // channel could even represent (12.0, far outside 0..1).
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const RGBA32F: u32 = 13; // TexFormat::Rgba32F's own wire value.
+
+        // Four texels, red channel 0.0/4.0/8.0/12.0, G/B/A all 0 --
+        // level 1 (1x1) must be their plain average, 6.0, in every
+        // channel R averages to, not a rounded/clamped approximation.
+        let texels: [f32; 4] = [0.0, 4.0, 8.0, 12.0];
+        let mut init = Vec::with_capacity(4 * 16);
+        for &r in &texels {
+            init.extend_from_slice(&r.to_be_bytes());
+            init.extend_from_slice(&0.0f32.to_be_bytes());
+            init.extend_from_slice(&0.0f32.to_be_bytes());
+            init.extend_from_slice(&0.0f32.to_be_bytes());
+        }
+
+        let a_init = 0x1000u32;
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_init), &init);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA32F, 2, 2, 32, a_init, 64]),
+            cmd(proto::OP_TEX_GENERATE_MIPS, &[1]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+
+        let tex = renderer.textures[&(Namespace::Private(0), 1)]
+            .texture
+            .clone();
+        let raw = renderer
+            .copy_texture_rect_to_cpu_aspect(&tex, 1, 0, 0, 1, 1, wgpu::TextureAspect::All, 16)
+            .unwrap();
+        let px = gpu_bytes_to_rgba_f32(wgpu::TextureFormat::Rgba32Float, &raw[0..16]);
+        assert_eq!(
+            px,
+            [6.0, 0.0, 0.0, 0.0],
+            "level 1's red channel must be the plain average of 0.0/4.0/8.0/12.0 \
+             (6.0), a value no 8-bit channel could even represent -- proving \
+             real float averaging, not a quantized box filter: {px:?}"
         );
     }
 }

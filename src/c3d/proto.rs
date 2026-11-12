@@ -617,6 +617,40 @@ pub enum TextureFormat {
     /// never a colour point, never a cube-map face. `TEX_COPY_IMAGE`/
     /// `TEX_PALETTE`/`TEX_GENERATE_MIPS` all refuse it with `E_BAD_ARG`.
     Depth = 12,
+    /// Optional (`TEXFMT_SUPPORTED` bit 13, G8, `GL_OES_texture_float`):
+    /// 4x`f32` `R G B A`, IEEE-754 single precision, big-endian per
+    /// component. Never a **colour** `FRAMEBUFFER_ATTACH_TEXTURE` target
+    /// (c3d.md's "Float and half-float textures"); `TEX_COPY_IMAGE`/
+    /// `TEX_COPY_SUBIMAGE`/`TEX_PALETTE` refuse it with `E_BAD_ARG`, but
+    /// `TEX_GENERATE_MIPS` does not. A device may sample it nearest-only
+    /// regardless of the bound filter.
+    Rgba32F = 13,
+    /// Optional (bit 14): 3x`f32` `R G B`, same rules as [`Self::Rgba32F`].
+    Rgb32F = 14,
+    /// Optional (bit 15): 2x`f32` `L A`, same rules as [`Self::Rgba32F`].
+    La32F = 15,
+    /// Optional (bit 16): 1x`f32` luminance, same rules as [`Self::Rgba32F`].
+    L32F = 16,
+    /// Optional (bit 17): 1x`f32` alpha, same rules as [`Self::Rgba32F`].
+    A32F = 17,
+    /// Optional (`TEXFMT_SUPPORTED` bit 18, G8,
+    /// `GL_OES_texture_half_float`): 4x`f16` `R G B A`, IEEE-754 half
+    /// precision, big-endian per component. The one float format a
+    /// device may accept at a **colour** `FRAMEBUFFER_ATTACH_TEXTURE`
+    /// point (`GL_EXT_color_buffer_half_float`); `TEX_COPY_IMAGE`/
+    /// `TEX_COPY_SUBIMAGE`/`TEX_PALETTE` still refuse it with
+    /// `E_BAD_ARG`. Sampled with whatever filter is bound, unlike the
+    /// 32-bit formats.
+    Rgba16F = 18,
+    /// Optional (bit 19): 3x`f16` `R G B`. Never colour-renderable,
+    /// unlike [`Self::Rgba16F`]; otherwise same rules.
+    Rgb16F = 19,
+    /// Optional (bit 20): 2x`f16` `L A`. Never colour-renderable.
+    La16F = 20,
+    /// Optional (bit 21): 1x`f16` luminance. Never colour-renderable.
+    L16F = 21,
+    /// Optional (bit 22): 1x`f16` alpha. Never colour-renderable.
+    A16F = 22,
 }
 
 impl TryFrom<u32> for TextureFormat {
@@ -636,6 +670,16 @@ impl TryFrom<u32> for TextureFormat {
             9 => TextureFormat::I8Indexed,
             11 => TextureFormat::Bgra8,
             12 => TextureFormat::Depth,
+            13 => TextureFormat::Rgba32F,
+            14 => TextureFormat::Rgb32F,
+            15 => TextureFormat::La32F,
+            16 => TextureFormat::L32F,
+            17 => TextureFormat::A32F,
+            18 => TextureFormat::Rgba16F,
+            19 => TextureFormat::Rgb16F,
+            20 => TextureFormat::La16F,
+            21 => TextureFormat::L16F,
+            22 => TextureFormat::A16F,
             _ => return Err(()),
         })
     }

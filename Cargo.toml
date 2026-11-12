@@ -141,7 +141,7 @@ cd32-fmv = [
 # naga's `glsl-in` front end and the standalone `glsl-lang` parser); the
 # version is pinned to the one `pixels` resolves to for that reason, and
 # moves with it (see the pixels/egui lockstep note below).
-c3d = ["dep:wgpu", "dep:pollster", "dep:naga", "dep:glsl-lang", "dep:env_logger"]
+c3d = ["dep:wgpu", "dep:pollster", "dep:naga", "dep:glsl-lang", "dep:env_logger", "dep:half"]
 display-plan-trace = []
 # Detailed host-cost counters used by native diagnostics. The browser crate
 # builds the core with `default-features = false`, so its release hot paths do
@@ -251,6 +251,12 @@ pixels = { version = "0.17", optional = true }
 # linking a second copy; `pollster` blocks on adapter and device requests
 # from the trace runner, which has no async runtime and wants none.
 wgpu = { version = "29", optional = true, features = ["naga-ir"] }
+# GL_OES_texture_half_float (G8, src/c3d/render.rs): IEEE-754 binary16
+# conversion for RGBA16F/RGB16F/LA16F/L16F/A16F texel decode -- already a
+# transitive dependency via wgpu/naga's own half-float handling, pulled
+# in directly here so render.rs can convert wire bytes to/from `f16`
+# without duplicating that logic.
+half = { version = "2", optional = true }
 # The CAP_PROGRAMMABLE tier's GLSL ES shader compile step (src/c3d/render.rs):
 # naga's GLSL front end parses the GLSL-ES-rewritten-to-core-profile source
 # into a naga::Module, which also feeds wgpu::ShaderSource::Naga directly.

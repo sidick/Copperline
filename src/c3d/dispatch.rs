@@ -1447,6 +1447,10 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                if let Err(code) = self.state.check_not_float_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 if self.state.set_tex_palette(id, entries).is_ok() {
                     out.push(RenderOp::TexPalette {
                         id,
@@ -1475,12 +1479,17 @@ impl Context {
                 // Depth textures (G8): refused whether `id` already is
                 // one, or `fmt` asks to turn it into one -- a colour
                 // framebuffer source has nothing meaningful to copy into
-                // depth storage either way.
-                if fmt == state::TexFormat::Depth {
+                // depth storage either way. Float/half-float textures
+                // (G8) are refused the same way, same reasoning.
+                if fmt == state::TexFormat::Depth || fmt.is_float() {
                     self.latch_protocol_error(ErrorCode::BadArg, start);
                     return;
                 }
                 if let Err(code) = self.state.check_not_depth_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_float_texture(id) {
                     self.latch_protocol_error(code, start);
                     return;
                 }
@@ -1529,6 +1538,10 @@ impl Context {
                     return;
                 }
                 if let Err(code) = self.state.check_not_depth_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_float_texture(id) {
                     self.latch_protocol_error(code, start);
                     return;
                 }

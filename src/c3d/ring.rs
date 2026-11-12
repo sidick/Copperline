@@ -252,8 +252,11 @@ impl Default for DeviceConfig {
                 | (1 << 10) // MIPGEN_SUPPORTED: TEX_GENERATE_MIPS itself
                 | (1 << 11) // BGRA8 (G8): same layout SURFFMT_SUPPORTED's
             // own B8G8R8A8 already names for surfaces
-                | (1 << 12), // DEPTH (G8, GL_OES_depth_texture): real
+                | (1 << 12) // DEPTH (G8, GL_OES_depth_texture): real
             // support -- see render.rs's DepthTexture.
+                | (0x3FF << 13), // RGBA32F..A16F (G8, GL_OES_texture_float/
+            // GL_OES_texture_half_float, bits 13-22): real support -- see
+            // render.rs's texture_wgpu_format.
             surffmt_supported: (1 << 1) // R5G6B5
                 | (1 << 2) // R5G6B5_LE -- mandatory floor since spec draft 0.18
                 | (1 << 3) // R5G5B5
