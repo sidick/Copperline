@@ -2682,6 +2682,42 @@ impl BlendEquationKey {
     }
 }
 
+/// Builds a `wgpu::BlendComponent`, silently substituting `One`/`One`
+/// for `Min`/`Max` regardless of the guest's own `BLEND_FUNC` factors
+/// (G10, `GL_EXT_blend_minmax`): GL's own spec is explicit that the
+/// blend factors are ignored entirely for `MIN`/`MAX` ("the particular
+/// S and D selected have no effect"), but `wgpu`'s own validator is
+/// stricter than merely *ignoring* them -- it hard-rejects any `Min`/
+/// `Max` pipeline whose factors are not literally both `One`
+/// ("Blend factor must be `one` when using min/max blend operations"),
+/// confirmed the hard way: `BLEND_FUNC`'s own GL default (`ONE, ZERO`)
+/// already violates it, so a guest enabling `GL_MAX_EXT`/`GL_MIN_EXT`
+/// without ALSO happening to set `glBlendFunc(GL_ONE, GL_ONE)` would
+/// otherwise crash pipeline creation outright. Substituting here keeps
+/// every other pipeline-building call site ignorant of this `wgpu`-
+/// specific requirement, matching the spec's own "factors have no
+/// effect" rule by forcing them to the one value that can never change
+/// the result either (`src*1 + dst*1` passed through `min`/`max`
+/// ignores the addition entirely).
+fn blend_component_for(
+    operation: wgpu::BlendOperation,
+    src_factor: wgpu::BlendFactor,
+    dst_factor: wgpu::BlendFactor,
+) -> wgpu::BlendComponent {
+    match operation {
+        wgpu::BlendOperation::Min | wgpu::BlendOperation::Max => wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation,
+        },
+        _ => wgpu::BlendComponent {
+            src_factor,
+            dst_factor,
+            operation,
+        },
+    }
+}
+
 /// `POLYGON_OFFSET`'s (factor, units), stored as bit patterns so the key
 /// stays `Eq`/`Hash` without pulling in an ordered-float dependency --
 /// these values are only ever compared for exact pipeline-cache identity,
@@ -5613,19 +5649,17 @@ impl Renderer {
             mask
         };
         let blend = if key.blend {
-            let operation = key.blend_equation.to_wgpu();
-            let operation_alpha = key.blend_equation_alpha.to_wgpu();
             Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: key.blend_src.to_wgpu(),
-                    dst_factor: key.blend_dst.to_wgpu(),
-                    operation,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: key.blend_src_alpha.to_wgpu(),
-                    dst_factor: key.blend_dst_alpha.to_wgpu(),
-                    operation: operation_alpha,
-                },
+                color: blend_component_for(
+                    key.blend_equation.to_wgpu(),
+                    key.blend_src.to_wgpu(),
+                    key.blend_dst.to_wgpu(),
+                ),
+                alpha: blend_component_for(
+                    key.blend_equation_alpha.to_wgpu(),
+                    key.blend_src_alpha.to_wgpu(),
+                    key.blend_dst_alpha.to_wgpu(),
+                ),
             })
         } else {
             None
@@ -11179,16 +11213,16 @@ impl Renderer {
 
         let blend = if state.enables.blend {
             Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: BlendFactorKey::from(state.raster.blend_src_rgb).to_wgpu(),
-                    dst_factor: BlendFactorKey::from(state.raster.blend_dst_rgb).to_wgpu(),
-                    operation: BlendEquationKey::from(state.raster.blend_equation).to_wgpu(),
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: BlendFactorKey::from(state.raster.blend_src_alpha).to_wgpu(),
-                    dst_factor: BlendFactorKey::from(state.raster.blend_dst_alpha).to_wgpu(),
-                    operation: BlendEquationKey::from(state.raster.blend_equation_alpha).to_wgpu(),
-                },
+                color: blend_component_for(
+                    BlendEquationKey::from(state.raster.blend_equation).to_wgpu(),
+                    BlendFactorKey::from(state.raster.blend_src_rgb).to_wgpu(),
+                    BlendFactorKey::from(state.raster.blend_dst_rgb).to_wgpu(),
+                ),
+                alpha: blend_component_for(
+                    BlendEquationKey::from(state.raster.blend_equation_alpha).to_wgpu(),
+                    BlendFactorKey::from(state.raster.blend_src_alpha).to_wgpu(),
+                    BlendFactorKey::from(state.raster.blend_dst_alpha).to_wgpu(),
+                ),
             })
         } else {
             None
@@ -17086,6 +17120,138 @@ mod tests {
         assert!(
             (px[0] as i32 - 150).abs() <= 2,
             "FuncSubtract with (One, One) should compute src(200) - dst(50) = 150: {px:?}"
+        );
+    }
+
+    /// G10 (`GL_EXT_blend_minmax`): `BLEND_EQUATION` `MIN`/`MAX` with the
+    /// GL *default* blend factors (`ONE, ZERO` -- deliberately NOT
+    /// overridden here, unlike every other blend test in this file) must
+    /// neither crash pipeline creation nor silently ignore the source
+    /// colour. Real regression: `wgpu`'s own validator hard-rejects any
+    /// `Min`/`Max` pipeline whose factors are not literally both `One`
+    /// ("Blend factor must be `one` when using min/max blend
+    /// operations"), confirmed the hard way via a real guest boot test
+    /// (`g10test.c`) that panicked the renderer outright before
+    /// `blend_component_for`'s factor substitution existed.
+    #[test]
+    fn blend_equation_max_with_default_factors_does_not_crash_and_computes_max() {
+        let Some(px) = draw_blended_covering_triangle(
+            (50.0 / 255.0, 0.0, 0.0, 1.0),
+            (200.0 / 255.0, 0.0, 0.0, 1.0),
+            |s| {
+                s.set_blend_equation(BlendEquation::Max);
+            },
+        ) else {
+            return; // no adapter
+        };
+        assert!(
+            (px[0] as i32 - 200).abs() <= 2,
+            "BLEND_EQUATION Max must compute max(src=200, dst=50) = 200, \
+             and must not have crashed pipeline creation getting here: \
+             {px:?}"
+        );
+    }
+
+    /// Same regression, `CAP_PROGRAMMABLE`'s own independent pipeline-
+    /// building call site -- the actual path `g10test.c` exercised when
+    /// it first caught this (a programmable draw, not a fixed-function
+    /// one). Two overlapping full-screen quads via `DRAW_ARRAYS_PROG`,
+    /// `BLEND_EQUATION` `MIN`, default factors.
+    #[test]
+    fn programmable_draw_blend_equation_min_with_default_factors_does_not_crash() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_MIN_EXT: u32 = 0x8007;
+
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"precision mediump float;\nuniform vec4 uColor;\nvoid main() { gl_FragColor = uColor; }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_verts = 0x2000u32;
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[200.0 / 255.0, 0.0, 0.0, 1.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_ENABLE, &[0x0BE2]), // GL_BLEND
+            cmd(proto::OP_BLEND_EQUATION, &[GL_MIN_EXT]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, 0x1406, 0, 0, 0, 1],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            // UNIFORM's payload is `program, location, type, count,
+            // values...` -- GL_FLOAT_VEC4 (0x8B52), count 1, then the
+            // vec4's own 4 words as f32 bit patterns (cmd()'s plain u32
+            // words and a float's `to_bits()` share the same wire
+            // representation, so no separate float-payload helper is
+            // needed here).
+            cmd(
+                proto::OP_UNIFORM,
+                &[
+                    1,
+                    0,
+                    0x8B52,
+                    1,
+                    (50.0f32 / 255.0).to_bits(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                ],
+            ),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let px = &pixels[0..4];
+        assert!(
+            (px[0] as i32 - 50).abs() <= 2,
+            "BLEND_EQUATION Min on a programmable draw must compute \
+             min(src=50, dst=200) = 50, and must not have crashed \
+             pipeline creation getting here: {px:?}"
         );
     }
 
