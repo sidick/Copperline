@@ -788,6 +788,270 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
     }
 }
 
+/// `CLIP_CONTROL` (`0x0223`, G10, `GL_EXT_clip_control`'s `GL_ZERO_TO_
+/// ONE_EXT` vs the default `GL_NEGATIVE_ONE_TO_ONE_EXT`): remaps a
+/// compiled vertex module's `gl_Position.z` output from GL's own
+/// `[-1, 1]` clip-space convention into `wgpu`'s native `[0, 1]` --
+/// `(z + w) / 2`, the identical formula [`super::render::gl_clip_z_to_
+/// wgpu`] already applies CPU-side for the fixed-function path's own
+/// GL-space vertices. A programmable draw's `gl_Position` is computed
+/// by this compiled GLSL running on the GPU, with no CPU-side vertex
+/// position for the renderer to intercept, so the remap has to be
+/// compiled in as shader instructions instead.
+///
+/// Deliberately NOT applied inside [`compile`] -- `CLIP_CONTROL` is
+/// ordinary per-context raster state that can change between two draws
+/// of the same already-linked program, so baking a choice in once at
+/// compile time (the way [`force_point_size_to_one`] bakes in a
+/// genuinely compile-time-fixed behaviour) would freeze whichever mode
+/// happened to be active at the first draw. Callers apply this to a
+/// FRESH per-draw clone of the cached compiled module instead, right
+/// before building that draw's pipeline.
+///
+/// `zero_to_one` is the extension's own `GL_ZERO_TO_ONE_EXT` mode: skips
+/// the remap entirely, since `wgpu`'s native convention already IS
+/// `[0, 1]` -- `gl_Position.z` is used exactly as the shader computed
+/// it. Not by coincidence, this is also this device's own behaviour
+/// before `CLIP_CONTROL` existed at all: an unmodified module already
+/// behaves as if `ZERO_TO_ONE` were the only mode, which is why that
+/// case has nothing left to do.
+///
+/// Like [`force_point_size_to_one`], this relies on `gl_Position` being
+/// write-only from GLSL's own perspective -- real GLSL ES source has no
+/// way to read it back -- so the one `Load` of it inside naga's
+/// synthesized entry-point wrapper (the only place that ever reads it,
+/// to build the final output struct) is the only site this needs to
+/// touch; the user's own `main()` function never loads it at all.
+pub fn apply_clip_control_remap(module: &mut naga::Module, zero_to_one: bool) {
+    if zero_to_one {
+        return;
+    }
+    let Some(gl_position_global) = module
+        .global_variables
+        .iter()
+        .find_map(|(handle, var)| (var.name.as_deref() == Some("gl_Position")).then_some(handle))
+    else {
+        return;
+    };
+    let types = &module.types;
+    let vec4_ty = module.global_variables[gl_position_global].ty;
+    for ep in module.entry_points.iter_mut() {
+        remap_gl_position_z(types, &mut ep.function, gl_position_global, vec4_ty);
+    }
+}
+
+/// naga's validator requires every expression's operands to have a
+/// SMALLER arena handle than the expression itself (confirmed directly
+/// -- an earlier version of this function instead redirected the
+/// EXISTING output-struct `Compose` to reference a newly-`append`ed
+/// vector, which `wgpu`'s shader validation rejected outright:
+/// "[N] depends on [M], which has not been processed yet"). `Arena::
+/// append` can only ever hand out handles larger than everything
+/// already present, so the existing `Compose`/`Return` can never be
+/// made to reference anything this function creates -- instead, this
+/// builds an entirely NEW output-struct `Compose` (whose own new
+/// operands are all, by construction, created before it) and points
+/// the function's `Return` statement at that one instead, leaving the
+/// original `Compose` (and the plain `gl_Position` load it still
+/// references) as unused-but-harmless dead code in the arena.
+fn remap_gl_position_z(
+    types: &naga::UniqueArena<naga::Type>,
+    func: &mut naga::Function,
+    gl_position_global: naga::Handle<naga::GlobalVariable>,
+    vec4_ty: naga::Handle<naga::Type>,
+) {
+    let Some(result) = &func.result else {
+        return;
+    };
+    let result_ty = result.ty;
+    let naga::TypeInner::Struct { members, .. } = &types[result_ty].inner else {
+        return;
+    };
+    let Some(pos_member_idx) = members.iter().position(|m| {
+        matches!(
+            m.binding,
+            Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { .. }))
+        )
+    }) else {
+        return;
+    };
+
+    let Some(ret_handle) = find_return_value(&func.body) else {
+        return;
+    };
+    let naga::Expression::Compose {
+        ty: compose_ty,
+        components,
+    } = &func.expressions[ret_handle]
+    else {
+        return;
+    };
+    if *compose_ty != result_ty {
+        return;
+    }
+    let Some(&orig_handle) = components.get(pos_member_idx) else {
+        return;
+    };
+    if !is_plain_position_load(&func.expressions, orig_handle, gl_position_global) {
+        return;
+    }
+    let mut new_components = components.clone();
+
+    let half = func
+        .expressions
+        .append(naga::Expression::Literal(naga::Literal::F32(0.5)), naga::Span::UNDEFINED);
+    let x = func.expressions.append(
+        naga::Expression::AccessIndex { base: orig_handle, index: 0 },
+        naga::Span::UNDEFINED,
+    );
+    let y = func.expressions.append(
+        naga::Expression::AccessIndex { base: orig_handle, index: 1 },
+        naga::Span::UNDEFINED,
+    );
+    let z_old = func.expressions.append(
+        naga::Expression::AccessIndex { base: orig_handle, index: 2 },
+        naga::Span::UNDEFINED,
+    );
+    let w = func.expressions.append(
+        naga::Expression::AccessIndex { base: orig_handle, index: 3 },
+        naga::Span::UNDEFINED,
+    );
+    let sum = func.expressions.append(
+        naga::Expression::Binary { op: naga::BinaryOperator::Add, left: z_old, right: w },
+        naga::Span::UNDEFINED,
+    );
+    let new_z = func.expressions.append(
+        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: sum, right: half },
+        naga::Span::UNDEFINED,
+    );
+    let new_vec = func.expressions.append(
+        naga::Expression::Compose { ty: vec4_ty, components: vec![x, y, new_z, w] },
+        naga::Span::UNDEFINED,
+    );
+    new_components[pos_member_idx] = new_vec;
+    let new_ret = func.expressions.append(
+        naga::Expression::Compose { ty: result_ty, components: new_components },
+        naga::Span::UNDEFINED,
+    );
+
+    // `half` (a `Literal`) is excluded from the `Emit` range: a `Literal`
+    // expression is always "in scope" with no `Emit` needed at all
+    // (see `drop_emits_for`'s own doc comment on this same naga
+    // behaviour) -- wrapping one in an `Emit` anyway is itself what
+    // the validator rejects as "already in scope", confirmed directly
+    // the hard way.
+    let new_range = naga::Range::new_from_bounds(x, new_ret);
+    replace_return_value(
+        &mut func.body,
+        ret_handle,
+        new_ret,
+        naga::Statement::Emit(new_range),
+    );
+}
+
+/// Confirms `orig_handle` is the plain `Load` of `gl_Position` this
+/// function expects (defensive -- naga's synthesized wrapper always
+/// produces exactly this shape in practice).
+fn is_plain_position_load(
+    expressions: &naga::Arena<naga::Expression>,
+    orig_handle: naga::Handle<naga::Expression>,
+    gl_position_global: naga::Handle<naga::GlobalVariable>,
+) -> bool {
+    matches!(
+        expressions[orig_handle],
+        naga::Expression::Load { pointer }
+            if matches!(
+                expressions[pointer],
+                naga::Expression::GlobalVariable(h) if h == gl_position_global
+            )
+    )
+}
+
+/// Finds the `Handle<Expression>` a function's (unique, in practice)
+/// `Statement::Return` returns, searching nested blocks too -- the same
+/// traversal shape [`drop_emits_for`] already uses.
+fn find_return_value(block: &naga::Block) -> Option<naga::Handle<naga::Expression>> {
+    for stmt in block.iter() {
+        match stmt {
+            naga::Statement::Return { value: Some(h) } => return Some(*h),
+            naga::Statement::Block(inner) => {
+                if let Some(h) = find_return_value(inner) {
+                    return Some(h);
+                }
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                if let Some(h) = find_return_value(accept).or_else(|| find_return_value(reject)) {
+                    return Some(h);
+                }
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases {
+                    if let Some(h) = find_return_value(&case.body) {
+                        return Some(h);
+                    }
+                }
+            }
+            naga::Statement::Loop { body, continuing, .. } => {
+                if let Some(h) = find_return_value(body).or_else(|| find_return_value(continuing))
+                {
+                    return Some(h);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Finds the (unique, in practice) `Statement::Return{value: Some(old)}`
+/// and rewrites it to return `new` instead, inserting `emit` (which
+/// makes `new`'s whole dependency chain available) immediately before
+/// it. Same nested-block traversal shape as [`find_return_value`].
+fn replace_return_value(
+    block: &mut naga::Block,
+    old: naga::Handle<naga::Expression>,
+    new: naga::Handle<naga::Expression>,
+    emit: naga::Statement,
+) -> bool {
+    for i in 0..block.len() {
+        if matches!(block[i], naga::Statement::Return { value: Some(h) } if h == old) {
+            block[i] = naga::Statement::Return { value: Some(new) };
+            block.splice(i..i, naga::Block::from_vec(vec![emit]));
+            return true;
+        }
+        match &mut block[i] {
+            naga::Statement::Block(inner) => {
+                if replace_return_value(inner, old, new, emit.clone()) {
+                    return true;
+                }
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                if replace_return_value(accept, old, new, emit.clone())
+                    || replace_return_value(reject, old, new, emit.clone())
+                {
+                    return true;
+                }
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases {
+                    if replace_return_value(&mut case.body, old, new, emit.clone()) {
+                        return true;
+                    }
+                }
+            }
+            naga::Statement::Loop { body, continuing, .. } => {
+                if replace_return_value(body, old, new, emit.clone())
+                    || replace_return_value(continuing, old, new, emit.clone())
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1424,56 @@ mod tests {
                    varying vec2 uv;\n\
                    void main() {\n    gl_FragColor = texture2D(tex, uv);\n}\n";
         assert!(compile(src, ShaderStage::Fragment).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod clip_control_remap_tests {
+    use super::*;
+
+    fn validate(module: &naga::Module) -> Result<(), String> {
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(module)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// `apply_clip_control_remap(.., false)` (the `NEGATIVE_ONE_TO_ONE`
+    /// default) must produce a module `naga`'s own validator still
+    /// accepts -- a real, independently-caught regression during this
+    /// function's development: an earlier version built the replacement
+    /// `gl_Position` vector's components in an `Emit` range that
+    /// included the `Literal(0.5)` multiplier, which the validator
+    /// rejects as "already in scope" (a `Literal` needs no `Emit` at
+    /// all, confirmed against this exact failure -- see `drop_emits_
+    /// for`'s own doc comment on the same `naga` behaviour).
+    #[test]
+    fn zero_to_one_false_produces_a_module_that_still_validates() {
+        let src = "attribute vec4 position;\nuniform mat4 mvp;\n\
+                   void main() { gl_Position = mvp * position; }\n";
+        let mut module = match compile(src, naga::ShaderStage::Vertex) {
+            CompileResult::Ok(m) => *m,
+            CompileResult::Err(e) => panic!("shader rejected: {e}"),
+        };
+        validate(&module).expect("baseline module must validate before any remap");
+        apply_clip_control_remap(&mut module, false);
+        validate(&module).expect("remapped module must still validate");
+    }
+
+    /// `zero_to_one: true` is the identity case -- nothing rewritten at
+    /// all (this device's own behaviour before `CLIP_CONTROL` existed),
+    /// so the module trivially still validates.
+    #[test]
+    fn zero_to_one_true_is_a_no_op_and_still_validates() {
+        let src = "attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let mut module = match compile(src, naga::ShaderStage::Vertex) {
+            CompileResult::Ok(m) => *m,
+            CompileResult::Err(e) => panic!("shader rejected: {e}"),
+        };
+        apply_clip_control_remap(&mut module, true);
+        validate(&module).expect("untouched module must still validate");
     }
 }

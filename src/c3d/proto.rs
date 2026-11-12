@@ -280,6 +280,19 @@ pub const OP_BLEND_EQUATION_SEPARATE: u16 = 0x021F;
 pub const OP_STENCIL_FUNC_SEPARATE: u16 = 0x0220;
 pub const OP_STENCIL_MASK_SEPARATE: u16 = 0x0221;
 pub const OP_STENCIL_OP_SEPARATE: u16 = 0x0222;
+/// `CLIP_CONTROL` (G10, `GL_EXT_clip_control`): `CAP_PROGRAMMABLE`.
+/// `depth_mode` is the raw GL enum value, same convention every other
+/// enum-carrying opcode on this wire already uses: `GL_NEGATIVE_ONE_TO_
+/// ONE_EXT` (`0x935E`, the default -- GL's own clip-space `z`
+/// convention) or `GL_ZERO_TO_ONE_EXT` (`0x935F` -- the vertex shader's
+/// `gl_Position.z` is already in `wgpu`'s native `[0, 1]` range, needing
+/// no further remap). No origin parameter --
+/// `GL_UPPER_LEFT_EXT` is a separate, much larger coordinate-flip
+/// feature, out of scope here; this opcode controls only the depth-range
+/// convention. Has no effect on `CAP_TRANSFORM`'s own GL-space draws,
+/// which always use GL's native convention via their own CPU-side
+/// remap regardless of this opcode (`c3d.md`'s `CLIP_CONTROL` row).
+pub const OP_CLIP_CONTROL: u16 = 0x0223;
 
 // Matrix (0x03xx) -- `c3d-cmd-matrix`, `CAP_TRANSFORM`.
 pub const OP_MATRIX_MODE: u16 = 0x0300;
@@ -1134,6 +1147,12 @@ pub enum Command<'a> {
         fail: u32,
         zfail: u32,
         zpass: u32,
+    },
+    /// `CLIP_CONTROL` (G10), `CAP_PROGRAMMABLE`. `depth_mode` is the raw
+    /// GL enum, `GL_NEGATIVE_ONE_TO_ONE_EXT` (default) or
+    /// `GL_ZERO_TO_ONE_EXT`.
+    ClipControl {
+        depth_mode: u32,
     },
 
     // Matrix (0x03xx) -- CAP_TRANSFORM.

@@ -248,6 +248,16 @@ gl_enum! {
 }
 
 gl_enum! {
+    /// `CLIP_CONTROL`'s depth-range convention (G10,
+    /// `GL_EXT_clip_control`). No origin variant -- `GL_UPPER_LEFT_EXT`
+    /// is out of scope, see `c3d.md`'s `CLIP_CONTROL` row.
+    ClipControl {
+        NegativeOneToOne = 0x935E,  // GL_NEGATIVE_ONE_TO_ONE_EXT
+        ZeroToOne = 0x935F,         // GL_ZERO_TO_ONE_EXT
+    }
+}
+
+gl_enum! {
     /// `DEPTH_FUNC`/`ALPHA_FUNC` comparison functions.
     CompareFunc {
         Never = 0x0200,     // GL_NEVER
@@ -1382,6 +1392,10 @@ pub struct RasterState {
     /// `0x021F`); `blend_equation` above is `mode_rgb`. `BLEND_EQUATION`
     /// (no `_SEPARATE`) sets both alike.
     pub blend_equation_alpha: BlendEquation,
+    /// `CLIP_CONTROL`'s depth-range convention (G10, opcode `0x0223`).
+    /// Only consulted by a `CAP_PROGRAMMABLE` draw -- see `glsl::apply_
+    /// clip_control_remap`'s doc comment.
+    pub clip_control: ClipControl,
 }
 
 impl Default for RasterState {
@@ -1448,6 +1462,7 @@ impl Default for RasterState {
             clear_stencil: 0,
             blend_color: [0.0, 0.0, 0.0, 0.0],
             blend_equation_alpha: BlendEquation::FuncAdd,
+            clip_control: ClipControl::NegativeOneToOne,
         }
     }
 }
@@ -2412,6 +2427,11 @@ impl State {
     pub fn set_blend_equation_separate(&mut self, mode_rgb: BlendEquation, mode_a: BlendEquation) {
         self.raster.blend_equation = mode_rgb;
         self.raster.blend_equation_alpha = mode_a;
+    }
+
+    /// `CLIP_CONTROL`, `CAP_PROGRAMMABLE` (G10, opcode `0x0223`).
+    pub fn set_clip_control(&mut self, depth: ClipControl) {
+        self.raster.clip_control = depth;
     }
 
     /// `BLEND_COLOR`, baseline (spec draft 0.19, opcode `0x021E`).

@@ -1262,6 +1262,12 @@ impl Context {
                 };
                 self.state.set_stencil_op_separate(face, fail, zfail, zpass);
             }
+            Command::ClipControl { depth_mode } => {
+                let Some(depth) = self.decode_gl(state::ClipControl::from_gl(depth_mode)) else {
+                    return;
+                };
+                self.state.set_clip_control(depth);
+            }
 
             Command::MatrixMode { mode } => {
                 let Some(m) = self.decode_gl(state::MatrixMode::from_gl(mode)) else {

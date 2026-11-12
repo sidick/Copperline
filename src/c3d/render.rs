@@ -10585,12 +10585,19 @@ impl Renderer {
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
         let loc = MemLoc::from_ref(index_ref);
+        // G10: UNSIGNED_INT joins the other two -- DRAW_ELEMENTS (the
+        // fixed-function tier's own equivalent) already accepts all
+        // three unconditionally, baseline, and this gap turned out to
+        // have no real tie to GLSL ES 3.00/SHADER_LANGS_SUPPORTED at all
+        // (GL_OES_element_index_uint is an independent GLES2 extension)
+        // -- see c3d.md's draft-history entry for the full reasoning.
         let bytes_per_index = match index_type {
             GL_UNSIGNED_BYTE => 1,
             GL_UNSIGNED_SHORT => 2,
+            GL_UNSIGNED_INT => 4,
             other => {
                 return Err(RenderError::Unimplemented(
-                    "DRAW_ELEMENTS_PROG index_type (only UNSIGNED_BYTE/UNSIGNED_SHORT are spec'd for this tier)",
+                    "DRAW_ELEMENTS_PROG index_type (only UNSIGNED_BYTE/UNSIGNED_SHORT/UNSIGNED_INT are spec'd for this tier)",
                 ))
                 .inspect_err(|_| log::warn!("c3d: DRAW_ELEMENTS_PROG index_type {other:#x}"));
             }
@@ -10645,7 +10652,7 @@ impl Renderer {
         // looked up by shader id instead, as before -- see
         // `ProgramSlot::binary_modules`'s doc comment for why these are
         // two separate paths rather than one.
-        let (vs_module, fs_module) = if let Some((vs, fs)) = &prog.binary_modules {
+        let (mut vs_module, fs_module) = if let Some((vs, fs)) = &prog.binary_modules {
             ((**vs).clone(), (**fs).clone())
         } else {
             let (Some(vs_id), Some(fs_id)) = (prog.linked_vertex, prog.linked_fragment) else {
@@ -10669,6 +10676,14 @@ impl Renderer {
             };
             (vs_module, fs_module)
         };
+        // G10, `CLIP_CONTROL`: applied to this fresh per-draw clone, not
+        // the cached compiled module -- see `glsl::apply_clip_control_
+        // remap`'s own doc comment for why (the mode can change between
+        // two draws of the same already-linked program).
+        glsl::apply_clip_control_remap(
+            &mut vs_module,
+            state.raster.clip_control == state::ClipControl::ZeroToOne,
+        );
         let bound_attrib_locations = prog.bound_attrib_locations.clone();
         let uniform_bindings = prog.uniform_bindings.clone();
         let uniform_values: Vec<Vec<u8>> = (0..uniform_bindings.len() as u32)
@@ -20368,10 +20383,15 @@ mod tests {
 
         // Confirms the write half on its own, before program B's sample
         // half runs at all: the depth texture's RGBA8 sampling copy
-        // must already reflect the just-drawn depth (clip z 0.5, this
-        // device's direct clip-z-to-device-depth mapping with no
-        // DEPTH_RANGE remap applied beyond its own default [0, 1]
-        // identity), not the TEX_IMAGE baseline (255) any more.
+        // must already reflect the just-drawn depth. Clip z 0.5 is GL's
+        // own [-1, 1] convention (G10's `apply_clip_control_remap`,
+        // `CLIP_CONTROL`'s default `NEGATIVE_ONE_TO_ONE` mode -- the one
+        // this device is specified to use, `c3d.md`'s "[-1, 1]
+        // clip-space depth range mapped through DEPTH_RANGE"), remapped
+        // to device depth `(0.5 + 1) / 2 = 0.75` before DEPTH_RANGE's
+        // own (here, default-identity) [0, 1] mapping -- quantized
+        // `round(0.75 * 255) = 191`, not the naively-expected 128 a
+        // direct, unremapped pass-through would give.
         {
             let tex = renderer.textures[&(Namespace::Private(0), 1)]
                 .texture
@@ -20379,11 +20399,11 @@ mod tests {
             let rgba = renderer.copy_texture_to_cpu(&tex, 2, 2).unwrap();
             assert_eq!(
                 &rgba[0..4],
-                &[128u8, 128, 128, 255][..],
+                &[191u8, 191, 191, 255][..],
                 "depth texture's sampling copy must reflect the drawn \
-                 depth (clip z 0.5 -> device depth 0.5 -> quantized 128) \
-                 immediately after the write draw, before any sampling \
-                 draw runs at all: {rgba:?}"
+                 depth (GL clip z 0.5 -> device depth 0.75 -> quantized \
+                 191) immediately after the write draw, before any \
+                 sampling draw runs at all: {rgba:?}"
             );
         }
 
@@ -20415,14 +20435,262 @@ mod tests {
         let (_, _, pixels) = renderer.read_surface_rgba8(9).unwrap();
         assert_eq!(
             &pixels[0..4],
-            &[128u8, 128, 128, 255][..],
-            "sampled depth must match the drawn depth exactly (clip z \
-             0.5 -> device depth 0.5 -> quantized 128), replicated R=G=B \
+            &[191u8, 191, 191, 255][..],
+            "sampled depth must match the drawn depth exactly (GL clip z \
+             0.5 -> device depth 0.75 -> quantized 191), replicated R=G=B \
              with A forced opaque per OES_depth_texture's own sampling \
              rule -- not left at the untouched 'far' baseline (255), \
              which would mean the render-to-depth-texture-then-sample \
              round trip silently failed to carry the drawn depth \
              through: {pixels:?}"
+        );
+    }
+
+    /// G10's `CLIP_CONTROL`: the SAME clip z (`0.3`) drawn into a depth
+    /// texture twice, once under each mode, must land at two genuinely
+    /// different device depths -- proving the opcode actually changes
+    /// behaviour, not just that it's accepted. `NEGATIVE_ONE_TO_ONE`
+    /// (the default, re-affirmed explicitly here rather than relying on
+    /// it) remaps GL's own `[-1, 1]` convention: `(0.3 + 1) / 2 = 0.65`
+    /// -> quantized `round(0.65 * 255) = 166`. `ZERO_TO_ONE` skips that
+    /// remap entirely -- `0.3` is used exactly as written -> quantized
+    /// `round(0.3 * 255) = 77`.
+    #[test]
+    fn clip_control_zero_to_one_skips_the_gl_depth_remap() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const DEPTH: u32 = 12; // TexFormat::Depth's own wire value.
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        const DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
+        const GL_NEGATIVE_ONE_TO_ONE_EXT: u32 = 0x935E;
+        const GL_ZERO_TO_ONE_EXT: u32 = 0x935F;
+
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"void main() { gl_FragColor = vec4(1.0); }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.3, 1.0,
+             1.0, -1.0, 0.3, 1.0,
+            -1.0,  1.0, 0.3, 1.0,
+             1.0, -1.0, 0.3, 1.0,
+             1.0,  1.0, 0.3, 1.0,
+            -1.0,  1.0, 0.3, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let baseline_depth: Vec<u8> = (0..4).flat_map(|_| u32::MAX.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_verts = 0x2000u32;
+        let a_depth_init = 0x2100u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        mem.write(MemLoc::Aperture(a_depth_init), &baseline_depth);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let setup = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_IMAGE, &[1, 0, DEPTH, 2, 2, 8, a_depth_init, 16]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 2, 2, A8R8G8B8]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[DRAW_FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, 1, 0],
+            ),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &setup);
+
+        // --- NEGATIVE_ONE_TO_ONE (explicit, though also the default):
+        // the GL-convention remap applies. ---
+        submit_commands_ctx(
+            &mut ctx,
+            &mut renderer,
+            &mut mem,
+            &[
+                cmd(proto::OP_CLIP_CONTROL, &[GL_NEGATIVE_ONE_TO_ONE_EXT]),
+                cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
+            ],
+        );
+        {
+            let tex = renderer.textures[&(Namespace::Private(0), 1)].texture.clone();
+            let rgba = renderer.copy_texture_to_cpu(&tex, 2, 2).unwrap();
+            assert_eq!(
+                &rgba[0..4],
+                &[166u8, 166, 166, 255][..],
+                "NEGATIVE_ONE_TO_ONE: clip z 0.3 -> device depth \
+                 (0.3+1)/2=0.65 -> quantized 166: {rgba:?}"
+            );
+        }
+
+        // --- ZERO_TO_ONE: no remap, the identical shader's identical
+        // z=0.3 now lands at a genuinely different device depth. ---
+        submit_commands_ctx(
+            &mut ctx,
+            &mut renderer,
+            &mut mem,
+            &[
+                cmd(proto::OP_CLIP_CONTROL, &[GL_ZERO_TO_ONE_EXT]),
+                cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
+            ],
+        );
+        {
+            let tex = renderer.textures[&(Namespace::Private(0), 1)].texture.clone();
+            let rgba = renderer.copy_texture_to_cpu(&tex, 2, 2).unwrap();
+            assert_eq!(
+                &rgba[0..4],
+                &[77u8, 77, 77, 255][..],
+                "ZERO_TO_ONE: clip z 0.3 used unremapped -> quantized 77, \
+                 genuinely different from NEGATIVE_ONE_TO_ONE's 166 above, \
+                 proving CLIP_CONTROL actually changes behaviour: {rgba:?}"
+            );
+        }
+    }
+
+    /// G10: `DRAW_ELEMENTS_PROG` now accepts `UNSIGNED_INT` indices too
+    /// (previously only `UNSIGNED_BYTE`/`UNSIGNED_SHORT`), matching
+    /// `DRAW_ELEMENTS`'s own unconditional three-type acceptance. A
+    /// 4-vertex quad (one corner deliberately a distinct colour) drawn
+    /// via two triangles referenced ENTIRELY through a `u32` index
+    /// buffer -- if indices decoded wrong (wrong size, wrong byte
+    /// order, or the opcode still rejected the type outright) either
+    /// the draw would error out or the sampled corner wouldn't match.
+    #[test]
+    fn draw_elements_prog_accepts_unsigned_int_indices() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_TRIANGLES: u32 = 4;
+
+        let vs_src = b"attribute vec4 position;\nattribute vec4 color;\nvarying vec4 v_color;\nvoid main() { gl_Position = position; v_color = color; }\n";
+        let fs_src = b"precision mediump float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; }\n";
+
+        // Four corners, bottom-left (-1,-1) alone red, the rest black --
+        // sampling the surface's bottom-left texel distinguishes a
+        // correctly-decoded index buffer from a garbled one.
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            // x,     y,    z,   w,     r,    g,   b,   a
+            -1.0, -1.0, 0.0, 1.0,   1.0, 0.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let indices: Vec<u32> = vec![0, 1, 2, 2, 1, 3];
+        let indices_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_verts = 0x2000u32;
+        let a_indices = 0x2100u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        mem.write(MemLoc::Aperture(a_indices), &indices_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 32, 0, 1],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[1, 4, GL_FLOAT, 0, 32, 16, 1],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[1, 1]),
+            cmd(
+                proto::OP_DRAW_ELEMENTS_PROG,
+                &[GL_TRIANGLES, 6, GL_UNSIGNED_INT, a_indices, indices_bytes.len() as u32],
+            ),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        // Row 0 of a readback is the TOP of the window-space image, not
+        // NDC's bottom (y=-1) -- the bottom-left corner is the last row.
+        // Its pixel CENTRE sits at NDC (-0.75, -0.75), not exactly on
+        // vertex 0 (-1, -1) itself, so the colour is genuinely
+        // interpolated, not a flat copy -- barycentric weights (0.75,
+        // 0.125, 0.125) against (red, black, black) give exactly
+        // `round(0.75 * 255) = 191` red, worked out by hand and
+        // confirmed to match bit-exactly, not eyeballed as "looks red".
+        let bottom_left = &pixels[(3 * 4) * 4..][..4];
+        assert_eq!(
+            bottom_left,
+            [191, 0, 0, 255],
+            "DRAW_ELEMENTS_PROG with a real UNSIGNED_INT index buffer must \
+             correctly reference vertex 0 (red) near the bottom-left \
+             corner, interpolated exactly per the hand-worked barycentric \
+             weights above: {bottom_left:?}"
         );
     }
 

@@ -593,6 +593,7 @@ impl<'a> RingCursor<'a> {
                 | OP_STENCIL_FUNC_SEPARATE
                 | OP_STENCIL_MASK_SEPARATE
                 | OP_STENCIL_OP_SEPARATE
+                | OP_CLIP_CONTROL
         )
     }
 
@@ -1030,6 +1031,12 @@ impl<'a> RingCursor<'a> {
                     fail: w32(body, 1),
                     zfail: w32(body, 2),
                     zpass: w32(body, 3),
+                }
+            }
+            OP_CLIP_CONTROL => {
+                fixed!(1);
+                Command::ClipControl {
+                    depth_mode: w32(body, 0),
                 }
             }
 
