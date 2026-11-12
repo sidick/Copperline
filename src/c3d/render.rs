@@ -5390,15 +5390,18 @@ impl Renderer {
     /// Returns the underlying `wgpu::Texture` (not a view): the
     /// zero-copy GPU-to-GPU path in [`Self::op_tex_copy_image`] needs the
     /// real texture object, not a view of it, to call
-    /// `copy_texture_to_texture`. `TextureFace` (a cube-map render
-    /// target) is not supported here yet -- no caller has exercised
-    /// reading back a cube-map face through `READ_PIXELS`/`TEX_COPY_*`
-    /// yet, and doing so correctly needs a `z`/array-layer origin this
-    /// function's `(width, height, texture, level)` shape doesn't carry.
+    /// `copy_texture_to_texture`. The final `u32` is the array-layer
+    /// (`z`) origin every caller must read/copy at: always `0` except
+    /// for `TextureFace`, whose cube face IS that array layer -- a plain
+    /// `Texture`/`Renderbuffer` attachment is a non-array texture, where
+    /// any `z` but `0` is meaningless.
     ///
     /// Also returns the attachment's real `wgpu::TextureFormat` (G8):
     /// `Rgba16Float` for a render-to-float-texture colour attachment,
-    /// else always [`INTERNAL_COLOR_FORMAT`]. Only [`Self::op_read_pixels`]
+    /// else always [`INTERNAL_COLOR_FORMAT`] (always the latter for
+    /// `TextureFace`: `state.rs`'s `framebuffer_attach_texture_face`
+    /// already refuses every float/half-float format at that attachment
+    /// point unconditionally). Only [`Self::op_read_pixels`]
     /// reads that format back correctly today ("Float and half-float
     /// textures"'s own `READ_PIXELS` guarantee); `TEX_COPY_IMAGE`/
     /// `TEX_COPY_SUBIMAGE` sourcing from an `RGBA16F` read-framebuffer
@@ -5411,7 +5414,7 @@ impl Renderer {
     fn resolve_read_source(
         &mut self,
         state: &State,
-    ) -> Result<Option<(u32, u32, wgpu::Texture, u32, wgpu::TextureFormat)>, RenderError> {
+    ) -> Result<Option<(u32, u32, wgpu::Texture, u32, wgpu::TextureFormat, u32)>, RenderError> {
         let fb_id = state.read_framebuffer();
         if fb_id == 0 {
             let surf_id = state.draw_surface();
@@ -5428,6 +5431,7 @@ impl Renderer {
                 color,
                 0,
                 INTERNAL_COLOR_FORMAT,
+                0,
             )));
         }
         if state.framebuffer_status(state::FramebufferTarget::Read)
@@ -5468,7 +5472,7 @@ impl Renderer {
                     .expect("just ensured")
                     .0
                     .clone();
-                Ok(Some((width, height, texture, 0, INTERNAL_COLOR_FORMAT)))
+                Ok(Some((width, height, texture, 0, INTERNAL_COLOR_FORMAT, 0)))
             }
             state::FramebufferAttachment::Texture { id, level } => {
                 let tex = self
@@ -5483,11 +5487,33 @@ impl Renderer {
                     tex.texture.clone(),
                     level,
                     tex.format,
+                    0,
                 )))
             }
-            state::FramebufferAttachment::TextureFace { .. } => Err(RenderError::Unimplemented(
-                "READ_PIXELS/TEX_COPY_* sourcing from a cube-map-face framebuffer attachment",
-            )),
+            state::FramebufferAttachment::TextureFace { id, face, level } => {
+                let tex = self
+                    .textures
+                    .get(&(state.namespace(), id))
+                    .ok_or(RenderError::UnknownObject("texture", id))?;
+                let width = mip_extent(tex.width, level);
+                let height = mip_extent(tex.height, level);
+                // G8's float/half-float formats are refused at this
+                // attachment point unconditionally (`state.rs`'s
+                // `framebuffer_attach_texture_face`), so `tex.format`
+                // here is always `INTERNAL_COLOR_FORMAT` -- asserted,
+                // not just assumed, mirroring `resolve_color_attachment_
+                // texture`'s own `debug_assert_eq!` for the identical
+                // draw-side case.
+                debug_assert_eq!(tex.format, INTERNAL_COLOR_FORMAT);
+                Ok(Some((
+                    width,
+                    height,
+                    tex.texture.clone(),
+                    level,
+                    INTERNAL_COLOR_FORMAT,
+                    face,
+                )))
+            }
         }
     }
 
@@ -6742,7 +6768,7 @@ impl Renderer {
         // here means only "READ_BUFFER is NONE/an empty slot", unchanged
         // from before. The draw side's incompleteness follows the same
         // rule every other draw-shaped op does.
-        let Some((src_w, src_h, src_tex, src_level, _src_format)) =
+        let Some((src_w, src_h, src_tex, src_level, _src_format, src_z)) =
             self.resolve_read_source(state)?
         else {
             return Ok(());
@@ -6777,7 +6803,7 @@ impl Renderer {
             if src_samples > 1 {
                 if dst_tex.sample_count() == src_samples {
                     self.copy_texture_region(
-                        &src_tex, src_level, sx, sy, dst_tex, 0, dx, dy, sw, sh,
+                        &src_tex, src_level, sx, sy, src_z, dst_tex, 0, dx, dy, sw, sh,
                     );
                 } else {
                     // Dispatch-time validation already guarantees this is
@@ -6787,8 +6813,8 @@ impl Renderer {
                 }
             } else {
                 self.cpu_blit_color(
-                    &src_tex, src_level, sx, sy, sw, sh, dst_tex, dx, dy, dst_w, dst_h, flip_x,
-                    flip_y, filter,
+                    &src_tex, src_level, src_z, sx, sy, sw, sh, dst_tex, dx, dy, dst_w, dst_h,
+                    flip_x, flip_y, filter,
                 )?;
             }
         }
@@ -6800,9 +6826,9 @@ impl Renderer {
     /// `DRAW_BUFFERS` currently names (the single draw surface, for the
     /// default framebuffer) -- renderbuffer/surface-backed only. A
     /// texture or cube-face colour attachment as a blit destination is
-    /// out of scope for this draft (`Err(Unimplemented)`), the same
-    /// boundary [`Self::resolve_read_source`] already draws for a
-    /// cube-face *source*. `Ok(None)` for an incomplete bound draw
+    /// out of scope for this draft (`Err(Unimplemented)`) -- unlike a
+    /// cube-face *source*, which [`Self::resolve_read_source`] does
+    /// support. `Ok(None)` for an incomplete bound draw
     /// framebuffer; an empty `Vec` (not `None`) when there is simply
     /// nowhere to write (every `DRAW_BUFFERS` slot `NONE`).
     fn resolve_blit_color_destinations(
@@ -6962,6 +6988,7 @@ impl Renderer {
         src_level: u32,
         sx: u32,
         sy: u32,
+        src_z: u32,
         dst: &wgpu::Texture,
         dst_level: u32,
         dx: u32,
@@ -6978,7 +7005,11 @@ impl Renderer {
             wgpu::TexelCopyTextureInfo {
                 texture: src,
                 mip_level: src_level,
-                origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                origin: wgpu::Origin3d {
+                    x: sx,
+                    y: sy,
+                    z: src_z,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyTextureInfo {
@@ -7052,6 +7083,7 @@ impl Renderer {
         &mut self,
         src: &wgpu::Texture,
         src_level: u32,
+        src_z: u32,
         sx: u32,
         sy: u32,
         sw: u32,
@@ -7065,7 +7097,11 @@ impl Renderer {
         flip_y: bool,
         filter: u32,
     ) -> Result<(), RenderError> {
-        let src_rgba = self.copy_texture_rect_to_cpu(src, src_level, sx, sy, sw, sh)?;
+        // `src_z` is the cube-face array layer when the blit source is a
+        // `TextureFace` colour attachment (`resolve_read_source`), `0`
+        // otherwise -- `copy_texture_rect_to_cpu_face` is just `copy_
+        // texture_rect_to_cpu` with that layer named explicitly.
+        let src_rgba = self.copy_texture_rect_to_cpu_face(src, src_z, src_level, sx, sy, sw, sh, 4)?;
         let mut out = vec![0u8; (dw * dh * 4) as usize];
         let bilinear = filter == proto::BLIT_FILTER_LINEAR;
         for oy in 0..dh {
@@ -7213,7 +7249,7 @@ impl Renderer {
             // rather than attempting an incorrect copy.
             return Ok(());
         }
-        self.copy_texture_region(&src_tex, 0, sx, sy, &dst_tex, 0, dx, dy, w, h);
+        self.copy_texture_region(&src_tex, 0, sx, sy, 0, &dst_tex, 0, dx, dy, w, h);
         Ok(())
     }
 
@@ -9487,8 +9523,11 @@ impl Renderer {
         // With `CAP_PROGRAMMABLE` and a non-default read framebuffer
         // bound, sources from its `READ_BUFFER`-selected colour
         // attachment instead of the draw surface -- see
-        // `Self::resolve_read_source`'s doc comment.
-        let Some((_, _, color, src_level, _src_format)) = self.resolve_read_source(state)? else {
+        // `Self::resolve_read_source`'s doc comment. `src_z` is the
+        // cube-face array layer for a `TextureFace` source, else `0`.
+        let Some((_, _, color, src_level, _src_format, src_z)) =
+            self.resolve_read_source(state)?
+        else {
             // `READ_BUFFER` == `NONE` (or an empty slot): not a protocol
             // error, no effect. An incomplete read framebuffer is instead
             // `Err(GlError(InvalidFramebufferOperation))`, already
@@ -9524,7 +9563,7 @@ impl Renderer {
                 wgpu::TexelCopyTextureInfo {
                     texture: &color,
                     mip_level: src_level,
-                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    origin: wgpu::Origin3d { x, y, z: src_z },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyTextureInfo {
@@ -9553,7 +9592,7 @@ impl Renderer {
             return Ok(());
         }
 
-        let rgba = self.copy_texture_rect_to_cpu(&color, src_level, x, y, width, height)?;
+        let rgba = self.copy_texture_rect_to_cpu_face(&color, src_z, src_level, x, y, width, height, 4)?;
         self.define_texture_level(state.namespace(), id, level, width, height, &rgba)
     }
 
@@ -9598,8 +9637,11 @@ impl Renderer {
         // `CAP_PROGRAMMABLE`, the draw surface otherwise. `None` here
         // means only `READ_BUFFER` == `NONE`/an empty slot -- an
         // incomplete read framebuffer is `Err` from `resolve_read_source`
-        // itself, already propagated by `?` above.
-        let Some((_, _, color, src_level, _src_format)) = self.resolve_read_source(state)? else {
+        // itself, already propagated by `?` above. `src_z` is the
+        // cube-face array layer for a `TextureFace` source, else `0`.
+        let Some((_, _, color, src_level, _src_format, src_z)) =
+            self.resolve_read_source(state)?
+        else {
             return Ok(());
         };
         let dest = &self.textures[&(state.namespace(), id)].texture;
@@ -9613,7 +9655,7 @@ impl Renderer {
             wgpu::TexelCopyTextureInfo {
                 texture: &color,
                 mip_level: src_level,
-                origin: wgpu::Origin3d { x, y, z: 0 },
+                origin: wgpu::Origin3d { x, y, z: src_z },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyTextureInfo {
@@ -9851,8 +9893,9 @@ impl Renderer {
                 // framebuffer bound, sources from its `READ_BUFFER`-
                 // selected colour attachment instead of the draw
                 // surface -- the same source `TEX_COPY_IMAGE` resolves
-                // to, by the same rule.
-                let Some((src_width, src_height, color, level, src_format)) =
+                // to, by the same rule. `src_z` is the cube-face array
+                // layer for a `TextureFace` source, else `0`.
+                let Some((src_width, src_height, color, level, src_format, src_z)) =
                     self.resolve_read_source(state)?
                 else {
                     // `READ_BUFFER` == `NONE` (or an empty slot): not a
@@ -9874,12 +9917,17 @@ impl Renderer {
                     // same tightly-packed 4-byte-per-texel `u8` RGBA
                     // layout every other source already produces, so
                     // `encode_at` below needs no float-aware branch of
-                    // its own.
-                    let raw = self.copy_texture_rect_to_cpu_aspect(
+                    // its own. (`src_z` is always `0` here in practice --
+                    // a `TextureFace` attachment is never `Rgba16Float`,
+                    // `resolve_read_source`'s own `debug_assert_eq!` --
+                    // but threaded through anyway for the same reason
+                    // `copy_texture_rect_to_cpu_aspect_z` exists at all.)
+                    let raw = self.copy_texture_rect_to_cpu_aspect_z(
                         &color,
                         level,
                         0,
                         0,
+                        src_z,
                         src_width,
                         src_height,
                         wgpu::TextureAspect::All,
@@ -9899,7 +9947,9 @@ impl Renderer {
                     }
                     out
                 } else {
-                    self.copy_texture_rect_to_cpu(&color, level, 0, 0, src_width, src_height)?
+                    self.copy_texture_rect_to_cpu_face(
+                        &color, src_z, level, 0, 0, src_width, src_height, 4,
+                    )?
                 };
                 (bytes, src_width, src_height)
             }
@@ -11513,6 +11563,40 @@ impl Renderer {
         aspect: wgpu::TextureAspect,
         bytes_per_texel: u32,
     ) -> Result<Vec<u8>, RenderError> {
+        self.copy_texture_rect_to_cpu_aspect_z(
+            texture,
+            mip_level,
+            x,
+            y,
+            0,
+            width,
+            height,
+            aspect,
+            bytes_per_texel,
+        )
+    }
+
+    /// [`Self::copy_texture_rect_to_cpu_aspect`], plus an explicit `z`
+    /// (array layer) origin -- [`Self::copy_texture_rect_to_cpu_aspect`]
+    /// itself is just this with `z` pinned to `0`, kept as its own
+    /// wrapper rather than adding a `z` parameter to every one of its
+    /// many existing (always-layer-`0`) call sites. [`Self::
+    /// copy_texture_rect_to_cpu_face`] is the colour-only,
+    /// always-`TextureAspect::All` convenience wrapper over this same
+    /// function, for a cube face specifically.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_texture_rect_to_cpu_aspect_z(
+        &self,
+        texture: &wgpu::Texture,
+        mip_level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        width: u32,
+        height: u32,
+        aspect: wgpu::TextureAspect,
+        bytes_per_texel: u32,
+    ) -> Result<Vec<u8>, RenderError> {
         let bytes_per_row_unaligned = width * bytes_per_texel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = bytes_per_row_unaligned.div_ceil(align) * align;
@@ -11534,7 +11618,7 @@ impl Renderer {
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level,
-                origin: wgpu::Origin3d { x, y, z: 0 },
+                origin: wgpu::Origin3d { x, y, z },
                 aspect,
             },
             wgpu::TexelCopyBufferInfo {
@@ -11601,70 +11685,17 @@ impl Renderer {
         height: u32,
         bytes_per_texel: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        let bytes_per_row_unaligned = width * bytes_per_texel;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = bytes_per_row_unaligned.div_ceil(align) * align;
-
-        let buffer_size = (padded_bytes_per_row * height) as wgpu::BufferAddress;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("c3d cube-face readback buffer"),
-            size: buffer_size.max(4),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("c3d cube-face readback encoder"),
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level,
-                origin: wgpu::Origin3d { x, y, z: face },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| RenderError::Gpu(e.to_string()))?;
-        rx.recv()
-            .map_err(|e| RenderError::Gpu(e.to_string()))?
-            .map_err(|e| RenderError::Gpu(e.to_string()))?;
-
-        let data = slice.get_mapped_range();
-        let row_bytes = (width * bytes_per_texel) as usize;
-        let mut out = vec![0u8; row_bytes * height as usize];
-        for row in 0..height as usize {
-            let src_start = row * padded_bytes_per_row as usize;
-            let dst_start = row * row_bytes;
-            out[dst_start..dst_start + row_bytes]
-                .copy_from_slice(&data[src_start..src_start + row_bytes]);
-        }
-        drop(data);
-        buffer.unmap();
-        Ok(out)
+        self.copy_texture_rect_to_cpu_aspect_z(
+            texture,
+            mip_level,
+            x,
+            y,
+            face,
+            width,
+            height,
+            wgpu::TextureAspect::All,
+            bytes_per_texel,
+        )
     }
 
     /// [`copy_texture_rect_to_cpu_face`]'s BC-compressed sibling (G9):
@@ -18737,6 +18768,127 @@ mod tests {
             &red[..],
             "face 0 must be untouched by a face-2 render target: {face0:?}"
         );
+    }
+
+    /// `READ_PIXELS`/`TEX_COPY_IMAGE`/`TEX_COPY_SUBIMAGE` sourcing from a
+    /// `FRAMEBUFFER_ATTACH_TEXTURE_FACE`-attached read framebuffer: the
+    /// gap `resolve_read_source` used to refuse outright
+    /// (`RenderError::Unimplemented`). Reads back two different,
+    /// deliberately non-zero faces (2, +Y, green; 5, -Z, yellow) through
+    /// all three paths -- a regression that silently dropped the array-
+    /// layer origin back to `0` would read face 0 (red) for both and
+    /// this would catch it, where reading the SAME face for both would
+    /// not.
+    #[test]
+    fn read_pixels_and_tex_copy_source_from_a_cube_face_attached_read_framebuffer() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let red = [255, 0, 0, 255];
+        let cyan = [0, 255, 255, 255];
+        let green = [0, 255, 0, 255];
+        let magenta = [255, 0, 255, 255];
+        let blue = [0, 0, 255, 255];
+        let yellow = [255, 255, 0, 255];
+        let colors = [red, cyan, green, magenta, blue, yellow];
+
+        const A8R8G8B8: u32 = 5;
+        const RGBA8: u32 = 0;
+        const READ_FRAMEBUFFER: u32 = 0x8CA8;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        let mut mem = TestMemory::new(65536);
+        let mut commands = cube_commands(&mut mem, 1, 0x1000, colors);
+        // A draw surface is still required (`E_NO_SURFACE` is checked
+        // independently of the bound read framebuffer, same rule
+        // `framebuffer_attach_texture_face_renders_into_only_that_face`
+        // documents above), even though nothing here actually draws
+        // into it.
+        commands.push(cmd(proto::OP_SURFACE_DEFINE, &[2, 2, 2, 8, A8R8G8B8, 0, 0]));
+        commands.push(cmd(proto::OP_SET_DRAW_SURFACE, &[2]));
+        commands.push(cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]));
+        commands.push(cmd(proto::OP_BIND_FRAMEBUFFER, &[READ_FRAMEBUFFER, 1]));
+        // Face 2 (+Y), uploaded green.
+        commands.push(cmd(
+            proto::OP_FRAMEBUFFER_ATTACH_TEXTURE_FACE,
+            &[READ_FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 2, 0],
+        ));
+        commands.push(cmd(proto::OP_READ_BUFFER, &[COLOR_ATTACHMENT0]));
+
+        let dest = 0x4000u32;
+        commands.push(cmd(
+            proto::OP_READ_PIXELS,
+            &[0, 0, 1, 1, A8R8G8B8, 4, 0, dest, 4],
+        ));
+        // `TEX_COPY_IMAGE` never implicitly creates the destination
+        // object (`State::define_tex_level_face` raises `GL_INVALID_
+        // OPERATION` against an id with no object at all) -- unlike the
+        // in-process `RenderOp::TexCopyImage` tests elsewhere in this
+        // file, which call `Renderer::execute` directly and skip that
+        // `State`-layer check entirely.
+        commands.push(cmd(proto::OP_TEX_CREATE, &[3]));
+        commands.push(cmd(
+            proto::OP_TEX_COPY_IMAGE,
+            &[3, 0, RGBA8, 0, 0, 2, 2],
+        ));
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        assert_eq!(
+            ctx.error_code, 0,
+            "unexpected GL error after READ_PIXELS/TEX_COPY_IMAGE from face 2"
+        );
+
+        let got = mem.read(MemLoc::Aperture(dest), 4).unwrap().to_vec();
+        let green_argb = encode_pixel(WireSurfaceFormat::A8r8g8b8, green).unwrap();
+        assert_eq!(
+            got, green_argb,
+            "READ_PIXELS must read face 2 (green), not face 0 or the draw surface: {got:?}"
+        );
+        let tex3 = renderer.textures[&(Namespace::Private(0), 3)].texture.clone();
+        let tex3_pixels = renderer.copy_texture_to_cpu(&tex3, 2, 2).unwrap();
+        for (i, px) in tex3_pixels.chunks(4).enumerate() {
+            assert_eq!(
+                px, green,
+                "TEX_COPY_IMAGE texel {i} must be face 2's green, not face 0's red: {px:?}"
+            );
+        }
+
+        // Re-point the read framebuffer at a DIFFERENT, also non-zero
+        // face (5, -Z, yellow), and overwrite texture 3 in place via
+        // TEX_COPY_SUBIMAGE -- if the array-layer origin silently
+        // reverted to 0 for this op specifically (the bug a copy-paste
+        // of `op_tex_copy_image`'s fix could introduce), this would
+        // still read face 2's green instead of face 5's yellow.
+        let more_commands = vec![
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE_FACE,
+                &[READ_FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 5, 0],
+            ),
+            cmd(proto::OP_READ_BUFFER, &[COLOR_ATTACHMENT0]),
+            cmd(
+                proto::OP_TEX_COPY_SUBIMAGE,
+                &[3, 0, 0, 0, 0, 0, 2, 2],
+            ),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &more_commands);
+        assert_eq!(
+            ctx.error_code, 0,
+            "unexpected GL error after TEX_COPY_SUBIMAGE from face 5"
+        );
+
+        let tex3 = renderer.textures[&(Namespace::Private(0), 3)].texture.clone();
+        let tex3_pixels = renderer.copy_texture_to_cpu(&tex3, 2, 2).unwrap();
+        for (i, px) in tex3_pixels.chunks(4).enumerate() {
+            assert_eq!(
+                px, yellow,
+                "TEX_COPY_SUBIMAGE texel {i} must be overwritten with face 5's yellow, not left as face 2's green: {px:?}"
+            );
+        }
     }
 
     /// A `samplerCube` uniform reading a unit bound to a *2D* texture is
