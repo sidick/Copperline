@@ -618,6 +618,14 @@ pub enum TexFormat {
     La16F,
     L16F,
     A16F,
+    /// Optional (`TEXFMT_SUPPORTED` bits 23-25, G9) -- see
+    /// `proto::TextureFormat::Bc1`/`Bc2`/`Bc3`'s doc comments. Kept
+    /// GPU-natively compressed, unlike `ETC1` (G9's other half, which
+    /// never reaches this enum at all -- it is decoded guest-side to
+    /// `Rgb8` before ever touching the wire).
+    Bc1,
+    Bc2,
+    Bc3,
 }
 
 impl TexFormat {
@@ -644,8 +652,24 @@ impl TexFormat {
             20 => TexFormat::La16F,
             21 => TexFormat::L16F,
             22 => TexFormat::A16F,
+            23 => TexFormat::Bc1,
+            24 => TexFormat::Bc2,
+            25 => TexFormat::Bc3,
             _ => return None,
         })
+    }
+
+    /// True for any of the three `S3TC`/`DXT` block-compressed formats
+    /// (G9) -- `TEX_GENERATE_MIPS`/`TEX_COPY_IMAGE`/`TEX_COPY_SUBIMAGE`/
+    /// `TEX_PALETTE` all refuse them with `E_BAD_ARG` ("Compressed
+    /// textures"), and none is ever colour-renderable (unlike `RGBA16F`
+    /// among the float formats) -- unlike [`Self::is_float`],
+    /// `TEX_GENERATE_MIPS` DOES call this: there is no device-side `BC`
+    /// encoder, so a generated level has no coherent meaning, the same
+    /// reasoning depth textures already established, not float's "box-
+    /// filter averaging is well-defined" exemption.
+    pub fn is_compressed(self) -> bool {
+        matches!(self, TexFormat::Bc1 | TexFormat::Bc2 | TexFormat::Bc3)
     }
 
     /// True for any of the ten `GL_OES_texture_float`/
@@ -2897,6 +2921,24 @@ impl State {
         }
     }
 
+    /// `TEX_COPY_IMAGE`/`TEX_COPY_SUBIMAGE`/`TEX_PALETTE`/`TEX_GENERATE_
+    /// MIPS` all refuse any of the three `BC1`/`BC2`/`BC3` formats (G9,
+    /// "Compressed textures") -- unlike [`Self::check_not_float_texture`],
+    /// called at `TEX_GENERATE_MIPS` too (there is no device-side `BC`
+    /// encoder, so a generated level has no coherent meaning, the same
+    /// reasoning `check_not_depth_texture` already established there).
+    pub fn check_not_compressed_texture(&self, id: u32) -> Result<(), ErrorCode> {
+        let is_compressed = self
+            .texture(id)
+            .and_then(|t| t.levels.get(&(0, 0)).copied())
+            .is_some_and(|l| l.format.is_compressed());
+        if is_compressed {
+            Err(ErrorCode::BadArg)
+        } else {
+            Ok(())
+        }
+    }
+
     /// `TEX_DESTROY`: releases the object and unbinds it from every unit.
     /// `TEX_DESTROY`: unbinds it from every unit, and -- matching
     /// `RENDERBUFFER_DESTROY`'s identical rule, and real GL's "deleting
@@ -3612,7 +3654,9 @@ impl State {
     /// `FRAMEBUFFER_ATTACH_TEXTURE`. A colour attachment point accepts
     /// any (2D) texture except a non-`Rgba16F` float/half-float one (G8,
     /// "Float and half-float textures" -- only `Rgba16F` is colour-
-    /// renderable, `GL_EXT_color_buffer_half_float`'s guarantee);
+    /// renderable, `GL_EXT_color_buffer_half_float`'s guarantee) and
+    /// except any `BC1`/`BC2`/`BC3` compressed one (G9, "Compressed
+    /// textures" -- never colour-renderable, no exception);
     /// `DEPTH_STENCIL_ATTACHMENT` additionally accepts a `DEPTH`-format
     /// one (G8, depth textures -- `c3d-cmd-framebuffers`'s own "Depth
     /// textures" paragraph), any other attachment point or texture
@@ -3637,12 +3681,17 @@ impl State {
         let is_depth = format == Some(TexFormat::Depth);
         let is_non_renderable_float =
             format.is_some_and(|f| f.is_float() && !f.is_colour_renderable_float());
+        // G9: none of BC1/BC2/BC3 is ever colour-renderable -- no
+        // exception analogous to RGBA16F exists for a compressed
+        // format, on this device or on real hardware.
+        let is_compressed = format.is_some_and(|f| f.is_compressed());
         let i = match attachment {
             FramebufferAttachmentPoint::Color(i) => {
-                // A DEPTH-format texture, or a float/half-float format
-                // other than `Rgba16F`, at a colour attachment point is
-                // `E_BAD_ARG` -- see this function's doc comment.
-                if is_depth || is_non_renderable_float {
+                // A DEPTH-format texture, a float/half-float format
+                // other than `Rgba16F`, or any compressed format, at a
+                // colour attachment point is `E_BAD_ARG` -- see this
+                // function's doc comment.
+                if is_depth || is_non_renderable_float || is_compressed {
                     return Err(ErrorCode::BadArg);
                 }
                 Some(i)
@@ -3699,7 +3748,7 @@ impl State {
             && self
                 .texture(texture)
                 .and_then(|t| t.levels.get(&(0, 0)).copied())
-                .is_some_and(|l| l.format.is_float())
+                .is_some_and(|l| l.format.is_float() || l.format.is_compressed())
         {
             return Err(ErrorCode::BadArg);
         }
@@ -5920,6 +5969,69 @@ mod tests {
                 FramebufferTarget::Draw,
                 FramebufferAttachmentPoint::DepthStencil,
                 1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn check_not_compressed_texture_rejects_bc1_bc2_bc3_and_accepts_everything_else() {
+        let mut s = state();
+        let compressed_formats = [TexFormat::Bc1, TexFormat::Bc2, TexFormat::Bc3];
+        for (i, fmt) in compressed_formats.iter().enumerate() {
+            let id = i as u32 + 1;
+            s.tex_create(id);
+            s.define_tex_level(id, 0, *fmt, 4, 4).unwrap();
+            assert_eq!(s.check_not_compressed_texture(id), Err(ErrorCode::BadArg));
+        }
+        let rgba8_id = compressed_formats.len() as u32 + 1;
+        s.tex_create(rgba8_id);
+        s.define_tex_level(rgba8_id, 0, TexFormat::Rgba8, 4, 4)
+            .unwrap();
+        assert_eq!(s.check_not_compressed_texture(rgba8_id), Ok(()));
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_rejects_bc1_at_a_colour_point() {
+        // BC1/BC2/BC3 are never colour-renderable, no exception (G9,
+        // "Compressed textures") -- unlike RGBA16F, there is no colour
+        // point that accepts a compressed texture at all.
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::Bc1, 32, 32).unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_face_rejects_bc1_even_though_it_was_never_created() {
+        // There is no compressed cube-map texture in version 1 at all
+        // (TEX_IMAGE_FACE already refuses BC1/BC2/BC3 outright), but
+        // framebuffer_attach_texture_face's own compressed check is
+        // exercised directly here for defense-in-depth parity with the
+        // float-format test above.
+        let mut s = state();
+        s.tex_create_cube(1);
+        s.define_tex_level_face(1, 0, 0, TexFormat::Bc1, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture_face(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
                 0,
             ),
             Err(ErrorCode::BadArg)

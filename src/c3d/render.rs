@@ -1067,6 +1067,11 @@ pub fn convert_texel_to_rgba8(fmt: TexFormat, src: &[u8]) -> Option<[u8; 4]> {
              always-RGBA8 colour pipeline -- op_tex_image/op_tex_subimage route it to \
              decode_wire_rgba_float instead"
         ),
+        TexFormat::Bc1 | TexFormat::Bc2 | TexFormat::Bc3 => unreachable!(
+            "a BC1/BC2/BC3-format texture (G9) is never decoded at all -- it stays \
+             GPU-natively compressed end to end, op_tex_image/op_tex_subimage route it \
+             to their own raw block-copy path instead of any per-texel decode"
+        ),
     })
 }
 
@@ -1119,6 +1124,25 @@ pub fn tex_format_bytes_per_pixel(fmt: TexFormat) -> usize {
         TexFormat::Rgb16F => 6,
         TexFormat::L32F | TexFormat::A32F | TexFormat::La16F => 4,
         TexFormat::L16F | TexFormat::A16F => 2,
+        TexFormat::Bc1 | TexFormat::Bc2 | TexFormat::Bc3 => unreachable!(
+            "BC1/BC2/BC3 (G9) have no per-texel byte size at all -- the wire unit is a \
+             4x4 block (see tex_format_block_bytes), not a texel; callers must branch on \
+             TexFormat::is_compressed before ever reaching this function"
+        ),
+    }
+}
+
+/// Bytes per 4x4 block of `fmt` -- `BC1`'s 8 bytes, or `BC2`/`BC3`'s 16
+/// (G9, "Compressed textures"). The wire's own unit for these three
+/// formats, parallel to [`tex_format_bytes_per_pixel`]'s per-texel one
+/// for every other format; `TEX_IMAGE`/`TEX_SUBIMAGE`'s `row_bytes` is
+/// `ceil(width/4) * tex_format_block_bytes(fmt)` for a compressed
+/// format (c3d.md's own "Compressed textures" paragraph).
+pub fn tex_format_block_bytes(fmt: TexFormat) -> usize {
+    match fmt {
+        TexFormat::Bc1 => 8,
+        TexFormat::Bc2 | TexFormat::Bc3 => 16,
+        _ => unreachable!("tex_format_block_bytes called with a non-compressed format"),
     }
 }
 
@@ -1145,6 +1169,9 @@ pub fn texture_wgpu_format(fmt: TexFormat) -> wgpu::TextureFormat {
         | TexFormat::La16F
         | TexFormat::L16F
         | TexFormat::A16F => wgpu::TextureFormat::Rgba16Float,
+        TexFormat::Bc1 => wgpu::TextureFormat::Bc1RgbaUnorm,
+        TexFormat::Bc2 => wgpu::TextureFormat::Bc2RgbaUnorm,
+        TexFormat::Bc3 => wgpu::TextureFormat::Bc3RgbaUnorm,
         TexFormat::Depth => unreachable!(
             "a DEPTH-format texture never reaches texture_wgpu_format -- it has its own \
              separate storage, texture_depth, outside this always-RGBA colour-texture path"
@@ -3329,6 +3356,47 @@ fn decode_wire_rgba8(
     Ok(rgba)
 }
 
+/// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `BC1`/`BC2`/`BC3`-format texture
+/// (G9): unlike every other wire format, there is no per-texel decode at
+/// all -- the payload is already the exact GPU-native compressed bytes,
+/// `c3d.md`'s "Compressed textures" having defined the wire layout to be
+/// that format's own block layout directly. The only work this does is
+/// strip `row_bytes`' optional block-row padding (the same "rows may
+/// carry padding" latitude the uncompressed formats have, just in block
+/// units: `row_bytes` is at least `ceil(width/4) * block_bytes`) down to
+/// the tightly-packed buffer [`define_bc_texture_level_generic`]/
+/// [`write_blocks_face`] expect.
+fn decode_wire_compressed(
+    fmt: TexFormat,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    data: Ref,
+    mem: &mut dyn Memory,
+    op_name: &'static str,
+) -> Result<Vec<u8>, RenderError> {
+    let block_bytes = tex_format_block_bytes(fmt) as u32;
+    let blocks_w = width.div_ceil(4);
+    let blocks_h = height.div_ceil(4);
+    let tight_row = blocks_w * block_bytes;
+    let row_bytes = row_bytes.max(tight_row);
+    let needed = (row_bytes as usize) * blocks_h as usize;
+    let loc = MemLoc::from_ref(data);
+    let src = mem
+        .read(loc, needed)
+        .ok_or_else(|| RenderError::BadMemory(format!("{op_name} ref at {loc:?}")))?;
+
+    if row_bytes == tight_row {
+        return Ok(src[..needed].to_vec());
+    }
+    let mut out = Vec::with_capacity((tight_row * blocks_h) as usize);
+    for row in 0..blocks_h {
+        let start = (row * row_bytes) as usize;
+        out.extend_from_slice(&src[start..start + tight_row as usize]);
+    }
+    Ok(out)
+}
+
 /// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8): the
 /// wire's `DEPTH` layout is 32-bit unsigned big-endian, `0` = near,
 /// `0xFFFF_FFFF` = far -- identical to `READ_PIXELS`'s own `DEPTH`
@@ -3433,6 +3501,78 @@ fn write_level_rect_face(
     );
 }
 
+/// [`write_level_rect_face`]'s BC-compressed sibling (G9): block-row
+/// granularity instead of texel-row, since a block covers a 4x4 texel
+/// area, not one texel -- `bytes_per_row`/`rows_per_image` are in
+/// block units for a compressed destination format (`wgpu`'s own
+/// contract for `Queue::write_texture`, which, unlike `CommandEncoder`'s
+/// copy methods, has no `COPY_BYTES_PER_ROW_ALIGNMENT` requirement on
+/// `bytes_per_row` either -- confirmed directly against `wgpu`'s own
+/// docs, not assumed). `data` is tightly packed at `w`'s own block-row
+/// stride (`w.div_ceil(4) * block_bytes`); cropped the same way
+/// `write_level_rect_face` crops texel rows, just one block-row at a
+/// time, for the same "this texture shrank since `data` was captured"
+/// defensive case (never actually exercised by this module's own call
+/// sites, which always write back exactly what they just read).
+///
+/// `x`/`y` place the write within the level (`TEX_IMAGE`/carry-forward
+/// always pass `0, 0` -- a whole-level write; `TEX_SUBIMAGE`'s
+/// sub-rectangle passes its own offset). Both are texel coordinates, not
+/// block ones -- `wgpu`'s own `origin` field for a compressed texture is
+/// still texel-addressed, just required to land on a block boundary,
+/// which `dispatch.rs`'s alignment validation (`x`/`y` a multiple of `4`)
+/// has already guaranteed by the time this runs.
+#[allow(clippy::too_many_arguments)]
+fn write_blocks_face(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    face: u32,
+    level: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    data: &[u8],
+    block_bytes: u32,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let out_w = w.min(mip_extent(texture.width(), level).saturating_sub(x));
+    let out_h = h.min(mip_extent(texture.height(), level).saturating_sub(y));
+    if out_w == 0 || out_h == 0 {
+        return;
+    }
+    let src_row = w.div_ceil(4) * block_bytes;
+    let out_blocks_h = out_h.div_ceil(4);
+    let out_row = out_w.div_ceil(4) * block_bytes;
+    let mut packed = vec![0u8; (out_row * out_blocks_h) as usize];
+    for row in 0..out_blocks_h {
+        let src = (row * src_row) as usize;
+        let dst = (row * out_row) as usize;
+        packed[dst..dst + out_row as usize].copy_from_slice(&data[src..src + out_row as usize]);
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: wgpu::Origin3d { x, y, z: face },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &packed,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(out_row),
+            rows_per_image: Some(out_blocks_h),
+        },
+        wgpu::Extent3d {
+            width: out_w,
+            height: out_h,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 /// The wgpu renderer. Owns its own headless device -- never a window's.
 pub struct Renderer {
     _instance: wgpu::Instance,
@@ -3511,6 +3651,12 @@ pub struct Renderer {
     /// -- see `Renderer::new`'s feature-detection and `draw_prog`'s
     /// sampler-array handling.
     texture_binding_array_supported: bool,
+    /// Whether this adapter supports `wgpu::Features::
+    /// TEXTURE_COMPRESSION_BC` (G9) -- see `Renderer::new`'s feature
+    /// detection and `board.rs`'s `probe_bc_compression_supported`,
+    /// which answers the same question eagerly, before this `Renderer`
+    /// itself may even exist yet, so `TEXFMT_SUPPORTED` stays honest.
+    bc_compression_supported: bool,
     /// `CAP_PROGRAMMABLE`'s compiled shader state, by shader id -- the
     /// renderer-side counterpart to `state::ShaderObject`'s metadata-only
     /// record, exactly as `textures` holds pixel data `state::
@@ -4198,6 +4344,47 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Picks the same adapter [`Renderer::new`] would (hardware preferred,
+/// software fallback accepted, never a failure on its own) without
+/// creating a `Device`/`Queue` -- used both by [`Renderer::new`] itself
+/// and by [`probe_bc_compression_supported`], which only needs
+/// `adapter.features()` and would otherwise pay for a full device/
+/// pipeline-cache construction just to answer one capability bit.
+fn select_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), RenderError> {
+    let instance = wgpu::Instance::default();
+    let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    adapters.sort_by_key(|a| adapter_rank(&a.get_info()));
+    if let Some(a) = adapters.into_iter().next() {
+        return Ok((instance, a));
+    }
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::None,
+        force_fallback_adapter: true,
+        compatible_surface: None,
+    }))
+    .map_err(|_| RenderError::NoAdapter)?;
+    Ok((instance, adapter))
+}
+
+/// G9: whether this host's real adapter supports `wgpu::Features::
+/// TEXTURE_COMPRESSION_BC` -- `board.rs`'s `C3dBoard::with_masked_caps`
+/// calls this once, eagerly, at construction time (not deferred to the
+/// first doorbell the way the full `Renderer` is), so `TEXFMT_SUPPORTED`
+/// reflects this adapter's real capability from the very first register
+/// read a guest makes, the same honesty every other `TEXFMT_SUPPORTED`
+/// bit already has -- unlike every format before it, BC compression is
+/// the first one genuinely gated on optional *hardware* support rather
+/// than "a software path always exists". Any failure to find an
+/// adapter at all degrades to `false` (BC unsupported), matching
+/// `Renderer::new`'s own "no renderer available" degrade-gracefully
+/// path -- a board with no GPU at all obviously has no BC-capable GPU
+/// either.
+pub fn probe_bc_compression_supported() -> bool {
+    select_adapter()
+        .map(|(_, a)| a.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC))
+        .unwrap_or(false)
+}
+
 impl Renderer {
     /// Creates a headless renderer: no window, no surface. Prefers a
     /// hardware adapter, falls back to software (lavapipe on Linux, WARP
@@ -4205,21 +4392,7 @@ impl Renderer {
     /// Only [`RenderError::NoAdapter`]/[`RenderError::DeviceRequest`] fail
     /// this, never a panic.
     pub fn new() -> Result<Renderer, RenderError> {
-        let instance = wgpu::Instance::default();
-
-        let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-        adapters.sort_by_key(|a| adapter_rank(&a.get_info()));
-        let adapter = if let Some(a) = adapters.into_iter().next() {
-            a
-        } else {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::None,
-                force_fallback_adapter: true,
-                compatible_surface: None,
-            }))
-            .map_err(|_| RenderError::NoAdapter)?
-        };
-
+        let (instance, adapter) = select_adapter()?;
         let adapter_info = adapter.get_info();
 
         // POLYGON_MODE_LINE/_POINT are optional wgpu features (not every
@@ -4239,10 +4412,18 @@ impl Renderer {
         // every backend tested so far (including the plain WebGPU
         // software fallback) advertises, but is requested the same
         // optional, degrade-if-absent way as every other feature here.
+        // G9: BC1/BC2/BC3 (`TEXTURE_COMPRESSION_BC`) -- `board.rs`'s
+        // `probe_bc_compression_supported` already decided whether
+        // `TEXFMT_SUPPORTED` advertises these bits at all, using this
+        // exact same adapter-selection path; requesting the feature
+        // here too (when present) is what actually lets this renderer
+        // create a `Bc1RgbaUnorm`/`Bc2RgbaUnorm`/`Bc3RgbaUnorm`
+        // texture later, not just answer the register honestly.
         let wanted_features = wanted_polygon_mode_features
             | wgpu::Features::DEPTH32FLOAT_STENCIL8
             | wgpu::Features::TEXTURE_BINDING_ARRAY
-            | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+            | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            | wgpu::Features::TEXTURE_COMPRESSION_BC;
         let requested_features = adapter.features() & wanted_features;
 
         // `downlevel_defaults()` leaves every binding-array element limit
@@ -4417,6 +4598,9 @@ impl Renderer {
                 .limits()
                 .max_binding_array_sampler_elements_per_shader_stage
                 > 0;
+        let bc_compression_supported = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
 
         let bind_group_layout_textured =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4585,6 +4769,7 @@ impl Renderer {
             polygon_mode_point_supported,
             depth_format,
             texture_binding_array_supported,
+            bc_compression_supported,
             shaders: HashMap::new(),
             programs: HashMap::new(),
             buffers: HashMap::new(),
@@ -8000,6 +8185,22 @@ impl Renderer {
                 texture_wgpu_format(format),
             );
         }
+        if format.is_compressed() {
+            // G9, BC1/BC2/BC3: no palette, no per-texel decode at all --
+            // see `decode_wire_compressed`'s own doc comment.
+            let blocks = decode_wire_compressed(format, width, height, row_bytes, data, mem, "TEX_IMAGE")?;
+            return self.define_bc_texture_level_generic(
+                namespace,
+                id,
+                TexKind::Flat,
+                0,
+                level,
+                width,
+                height,
+                &blocks,
+                format,
+            );
+        }
         let palette = self
             .palettes
             .get(&(namespace, id))
@@ -8290,6 +8491,31 @@ impl Renderer {
             return Ok(());
         }
 
+        if format.is_compressed() {
+            // G9, BC1/BC2/BC3: `dispatch.rs`'s own alignment validation
+            // (x/y a multiple of 4, width/height a multiple of 4 or
+            // reaching the level's own edge) has already run by the time
+            // this is reached, so `write_blocks_face` -- which crops
+            // against the level's real remaining extent the same way it
+            // does for `TEX_IMAGE` -- can write the rectangle directly,
+            // no CPU read-back/splice needed.
+            let blocks = decode_wire_compressed(
+                format,
+                width,
+                height,
+                row_bytes,
+                data,
+                mem,
+                "TEX_SUBIMAGE",
+            )?;
+            let block_bytes = tex_format_block_bytes(format) as u32;
+            let texture = &self.textures[&key].texture;
+            write_blocks_face(
+                &self.queue, texture, 0, level, x, y, width, height, &blocks, block_bytes,
+            );
+            return Ok(());
+        }
+
         let palette = self.palettes.get(&key).map_or(&[][..], Vec::as_slice);
         let rgba = decode_wire_rgba8(
             format,
@@ -8443,6 +8669,29 @@ impl Renderer {
                     height,
                     depth_or_array_layers: 1,
                 },
+            );
+            return Ok(());
+        }
+
+        if format.is_compressed() {
+            // G9: unreachable in practice -- `TexImageFace`'s dispatch
+            // already refuses BC1/BC2/BC3 outright, so a cube object can
+            // never carry this format to begin with -- but handled for
+            // defense-in-depth consistency with every other format this
+            // function supports.
+            let blocks = decode_wire_compressed(
+                format,
+                width,
+                height,
+                row_bytes,
+                data,
+                mem,
+                "TEX_SUBIMAGE_FACE",
+            )?;
+            let block_bytes = tex_format_block_bytes(format) as u32;
+            let texture = &self.textures[&key].texture;
+            write_blocks_face(
+                &self.queue, texture, face, level, x, y, width, height, &blocks, block_bytes,
             );
             return Ok(());
         }
@@ -9015,6 +9264,141 @@ impl Renderer {
             height,
             rgba,
             bytes_per_texel,
+        );
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(match kind {
+                TexKind::Flat => wgpu::TextureViewDimension::D2,
+                TexKind::Cube => wgpu::TextureViewDimension::Cube,
+            }),
+            ..Default::default()
+        });
+        self.textures.insert(
+            key,
+            GpuTexture {
+                texture,
+                view,
+                kind,
+                width: base_w,
+                height: base_h,
+                mip_level_count,
+                format: gpu_format,
+            },
+        );
+        Ok(())
+    }
+
+    /// [`Self::define_texture_level_generic`]'s BC-compressed sibling
+    /// (G9): `data` is already tightly-packed compressed block bytes
+    /// (`TEX_IMAGE`/`TEX_IMAGE_FACE`'s dispatch has already stripped any
+    /// wire row padding via [`decode_wire_compressed`] by the time it
+    /// reaches here), not RGBA texels, so every read/write against the
+    /// GPU texture goes through [`Self::copy_blocks_to_cpu_face`]/
+    /// [`write_blocks_face`] instead of their texel-granularity
+    /// counterparts. `width`/`height` are still texel extents -- a
+    /// compressed level need not be a multiple of `4` (G9's "Compressed
+    /// textures": "data corresponding to texels outside the image are
+    /// irrelevant and undefined") -- block count is derived with
+    /// `ceil(dim/4)` exactly where [`write_blocks_face`]/
+    /// [`copy_blocks_to_cpu_face`] already do it.
+    ///
+    /// Deliberately omits `wgpu::TextureUsages::RENDER_ATTACHMENT` from
+    /// the created texture's usage flags, unlike the ordinary path above
+    /// -- a `BC1`/`BC2`/`BC3` texture is never colour-renderable
+    /// (`state.rs`'s `framebuffer_attach_texture`/`_face` already refuse
+    /// it before this function could ever be reached for that purpose),
+    /// and `wgpu` is free to reject `RENDER_ATTACHMENT` on a compressed
+    /// format outright since it can never honour it.
+    ///
+    /// Guarded on [`Self::bc_compression_supported`] -- a compliant guest
+    /// only ever sends `BC1`/`BC2`/`BC3` after observing the matching
+    /// `TEXFMT_SUPPORTED` bit (`board.rs`'s `probe_bc_compression_
+    /// supported` keeps that bit honest against this very same adapter
+    /// query), so reaching here with the feature absent is already a
+    /// guest bug -- turned into a clean [`RenderError::Unimplemented`]
+    /// here rather than let `wgpu` panic deeper in texture creation for
+    /// requesting a format its enabled features don't cover.
+    fn define_bc_texture_level_generic(
+        &mut self,
+        namespace: Namespace,
+        id: u32,
+        kind: TexKind,
+        face: u32,
+        level: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        fmt: TexFormat,
+    ) -> Result<(), RenderError> {
+        if !self.bc_compression_supported {
+            return Err(RenderError::Unimplemented(
+                "BC1/BC2/BC3 texture on an adapter without TEXTURE_COMPRESSION_BC",
+            ));
+        }
+        let key = (namespace, id);
+        let gpu_format = texture_wgpu_format(fmt);
+        let block_bytes = tex_format_block_bytes(fmt) as u32;
+        let existing = self
+            .textures
+            .get(&key)
+            .filter(|tex| tex.kind == kind && tex.format == gpu_format);
+        let face_count = kind.face_count();
+        let (base_w, base_h) = match existing {
+            Some(tex) if level != 0 => (tex.width, tex.height),
+            _ => (width, height),
+        };
+        let size = wgpu::Extent3d {
+            width: base_w.max(1),
+            height: base_h.max(1),
+            depth_or_array_layers: face_count,
+        };
+        let existing_mip_count = existing.map_or(0, |tex| tex.mip_level_count);
+        let mip_level_count = existing_mip_count
+            .max(level + 1)
+            .min(size.max_mips(wgpu::TextureDimension::D2));
+        let write_level = level.min(mip_level_count - 1);
+
+        let mut carried = Vec::new();
+        if let Some(tex) = existing {
+            for lvl in 0..tex.mip_level_count.min(mip_level_count) {
+                for f in 0..face_count {
+                    if f == face && lvl == write_level {
+                        continue;
+                    }
+                    let w = mip_extent(tex.width, lvl);
+                    let h = mip_extent(tex.height, lvl);
+                    let data = self.copy_blocks_to_cpu_face(&tex.texture, f, lvl, w, h, block_bytes)?;
+                    carried.push((f, lvl, w, h, data));
+                }
+            }
+        }
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("c3d compressed texture"),
+            size,
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: gpu_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        for (f, lvl, w, h, blocks) in &carried {
+            write_blocks_face(&self.queue, &texture, *f, *lvl, 0, 0, *w, *h, blocks, block_bytes);
+        }
+        write_blocks_face(
+            &self.queue,
+            &texture,
+            face,
+            write_level,
+            0,
+            0,
+            width,
+            height,
+            data,
+            block_bytes,
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -11224,6 +11608,94 @@ impl Renderer {
         let row_bytes = (width * bytes_per_texel) as usize;
         let mut out = vec![0u8; row_bytes * height as usize];
         for row in 0..height as usize {
+            let src_start = row * padded_bytes_per_row as usize;
+            let dst_start = row * row_bytes;
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&data[src_start..src_start + row_bytes]);
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(out)
+    }
+
+    /// [`copy_texture_rect_to_cpu_face`]'s BC-compressed sibling (G9):
+    /// `width`/`height` are texel extents (as the level itself reports
+    /// them, possibly not a multiple of `4`), but the copy and the
+    /// returned buffer are addressed in whole 4x4 blocks -- the same
+    /// `ceil(dim/4)` rounding [`write_blocks_face`] and the wire format
+    /// both use. `bytes_per_row`/`rows_per_image` for
+    /// `copy_texture_to_buffer` are still in bytes here (unlike
+    /// `write_texture`, `CommandEncoder`'s copy methods have no
+    /// block-unit special case), so the row stride still needs the usual
+    /// `COPY_BYTES_PER_ROW_ALIGNMENT` padding, just computed from the
+    /// block-row byte count rather than a texel-row one.
+    fn copy_blocks_to_cpu_face(
+        &self,
+        texture: &wgpu::Texture,
+        face: u32,
+        mip_level: u32,
+        width: u32,
+        height: u32,
+        block_bytes: u32,
+    ) -> Result<Vec<u8>, RenderError> {
+        let blocks_w = width.div_ceil(4);
+        let blocks_h = height.div_ceil(4);
+        let bytes_per_row_unaligned = blocks_w * block_bytes;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = bytes_per_row_unaligned.div_ceil(align) * align;
+
+        let buffer_size = (padded_bytes_per_row * blocks_h) as wgpu::BufferAddress;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("c3d compressed cube-face readback buffer"),
+            size: buffer_size.max(4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("c3d compressed cube-face readback encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: face },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(blocks_h),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| RenderError::Gpu(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| RenderError::Gpu(e.to_string()))?
+            .map_err(|e| RenderError::Gpu(e.to_string()))?;
+
+        let data = slice.get_mapped_range();
+        let row_bytes = (blocks_w * block_bytes) as usize;
+        let mut out = vec![0u8; row_bytes * blocks_h as usize];
+        for row in 0..blocks_h as usize {
             let src_start = row * padded_bytes_per_row as usize;
             let dst_start = row * row_bytes;
             out[dst_start..dst_start + row_bytes]
@@ -20266,6 +20738,151 @@ mod tests {
             "level 1's red channel must be the plain average of 0.0/4.0/8.0/12.0 \
              (6.0), a value no 8-bit channel could even represent -- proving \
              real float averaging, not a quantized box filter: {px:?}"
+        );
+    }
+
+    /// A single real `BC1`/`DXT1` block (G9), hand-derived against the
+    /// Khronos `EXT_texture_compression_s3tc` layout: `color0` (RGB565 LE)
+    /// `0xF800` = pure red, `color1` LE `0x0000` = black. Since `color0`'s
+    /// `u16` value is strictly greater than `color1`'s, this is the
+    /// ordinary 4-colour interpolation mode (not DXT1's alpha/3-colour
+    /// mode, which only triggers when `color0 <= color1`), so every
+    /// 2-bit index selects among `{color0, color1, 2/3 c0 + 1/3 c1, 1/3
+    /// c0 + 2/3 c1}` with no transparency involved. All 16 indices are
+    /// `0` (every pixel picks `color0`), making the whole 4x4 block a
+    /// solid expand(5-bit 31)=255 red: `(255, 0, 0)`.
+    const BC1_SOLID_RED_BLOCK: [u8; 8] = [0x00, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+    /// `TEX_IMAGE`/`draw_prog` end-to-end for `BC1` (G9): uploads the
+    /// hand-derived solid-red block above as a 4x4 texture, samples it at
+    /// the quad's centre, and confirms the GPU's own BC1 decoder (not
+    /// this module's -- there is no decode step at all, see
+    /// `decode_wire_compressed`'s doc comment) reproduces the same solid
+    /// red `write_level_rect_face`'s uncompressed path would have. Skips
+    /// gracefully if this adapter lacks `TEXTURE_COMPRESSION_BC`, the
+    /// same latitude `TEXFMT_SUPPORTED`'s own eager adapter probe
+    /// (`board.rs`'s `probe_bc_compression_supported`) already grants a
+    /// real guest.
+    #[test]
+    fn draw_prog_samples_a_bc1_texture_and_reproduces_its_decoded_colour() {
+        let renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        if !renderer.bc_compression_supported {
+            eprintln!("skipping: this adapter lacks TEXTURE_COMPRESSION_BC");
+            return;
+        }
+        let mut renderer = renderer;
+
+        const BC1: u32 = 23; // TexFormat::Bc1's own wire value.
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_NEAREST: u32 = 0x2600;
+        const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+        const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"precision mediump float;\nuniform sampler2D tex;\nvoid main() { gl_FragColor = texture2D(tex, vec2(0.5, 0.5)); }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_tex = 0x1200u32;
+        let a_verts = 0x2000u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_tex), &BC1_SOLID_RED_BLOCK);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, BC1, 4, 4, 8, a_tex, BC1_SOLID_RED_BLOCK.len() as u32],
+            ),
+            cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MIN_FILTER, GL_NEAREST]),
+            cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MAG_FILTER, GL_NEAREST]),
+            cmd(proto::OP_TEX_BIND, &[0, 1]),
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
+            ),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_UNIFORM_SAMPLER, &[1, 0, 0]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
+        ];
+        // `TEXFMT_SUPPORTED` bit 23 (BC1) is conditional on the real
+        // adapter's `TEXTURE_COMPRESSION_BC` feature (`board.rs`'s
+        // `probe_bc_compression_supported`), not set in `ring::
+        // DeviceConfig::default()` -- unlike `submit_commands_ctx`'s
+        // other callers, this test must build its own config with the
+        // bit set, exactly as a real device would once the adapter
+        // probe confirms support (already checked above).
+        let mut config = super::super::ring::DeviceConfig::default();
+        config.texfmt_supported |= 1 << BC1;
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &config, &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        assert_eq!(
+            ctx.state.gl_error(),
+            state::GL_NO_ERROR,
+            "unexpected GL error"
+        );
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let centre = &pixels[(2 * 4 + 2) * 4..][..4];
+        assert_eq!(
+            centre,
+            [255, 0, 0, 255],
+            "sampling a solid-red BC1 block must reproduce (255, 0, 0): {centre:?}"
         );
     }
 }

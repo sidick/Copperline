@@ -651,6 +651,25 @@ pub enum TextureFormat {
     L16F = 21,
     /// Optional (bit 22): 1x`f16` alpha. Never colour-renderable.
     A16F = 22,
+    /// Optional (`TEXFMT_SUPPORTED` bit 23, G9, `S3TC`/`DXT1`): 4x4
+    /// texel blocks, 8 bytes/block, kept GPU-natively compressed and
+    /// sampled directly by the TMU -- unlike `ETC1` (G9's other half,
+    /// decoded guest-side, no wire format of its own at all), this
+    /// genuinely needs a real device-side compressed-format storage
+    /// kind, the reason this half of G9 was the expensive one.
+    /// `GL_COMPRESSED_RGB_S3TC_DXT1_EXT` and `GL_COMPRESSED_RGBA_
+    /// S3TC_DXT1_EXT` are the identical wire bytes. Never colour-
+    /// renderable, never a `TEX_GENERATE_MIPS`/`TEX_COPY_IMAGE`/
+    /// `TEX_COPY_SUBIMAGE`/`TEX_PALETTE` target, never a cube-map face.
+    Bc1 = 23,
+    /// Optional (bit 24, `S3TC`/`DXT3`): 4x4 blocks, 16 bytes/block (64
+    /// bits uncompressed alpha, then 64 bits compressed colour). Same
+    /// restrictions as [`Self::Bc1`].
+    Bc2 = 24,
+    /// Optional (bit 25, `S3TC`/`DXT5`): 4x4 blocks, 16 bytes/block (64
+    /// bits compressed alpha, then 64 bits compressed colour). Same
+    /// restrictions as [`Self::Bc1`].
+    Bc3 = 25,
 }
 
 impl TryFrom<u32> for TextureFormat {
@@ -680,6 +699,9 @@ impl TryFrom<u32> for TextureFormat {
             20 => TextureFormat::La16F,
             21 => TextureFormat::L16F,
             22 => TextureFormat::A16F,
+            23 => TextureFormat::Bc1,
+            24 => TextureFormat::Bc2,
+            25 => TextureFormat::Bc3,
             _ => return Err(()),
         })
     }

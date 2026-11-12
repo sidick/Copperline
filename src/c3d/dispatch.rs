@@ -1398,11 +1398,32 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
-                let matches_existing_level = self
+                let existing_level = self
                     .state
                     .texture(id)
-                    .and_then(|t| t.levels.get(&(0, level)).copied())
-                    .is_some_and(|existing| existing.format == fmt);
+                    .and_then(|t| t.levels.get(&(0, level)).copied());
+                // G9: a BC-format sub-rectangle must start on a 4x4
+                // block boundary, and each dimension must either be a
+                // block multiple or reach exactly to that edge of the
+                // level (c3d.md's "Compressed textures" -- the same
+                // partial-edge-block exception TEX_IMAGE itself relies
+                // on, now also bounding where a sub-rectangle may
+                // start and stop). Checked against the EXISTING level's
+                // own stored dimensions, not `width`/`height` here.
+                if fmt.is_compressed() {
+                    if let Some(existing) = existing_level {
+                        let x_ok = x % 4 == 0;
+                        let y_ok = y % 4 == 0;
+                        let w_ok = width % 4 == 0 || x + width == existing.width;
+                        let h_ok = height % 4 == 0 || y + height == existing.height;
+                        if !(x_ok && y_ok && w_ok && h_ok) {
+                            self.latch_protocol_error(ErrorCode::BadArg, start);
+                            return;
+                        }
+                    }
+                }
+                let matches_existing_level =
+                    existing_level.is_some_and(|existing| existing.format == fmt);
                 if matches_existing_level {
                     out.push(RenderOp::TexSubImage {
                         id,
@@ -1451,6 +1472,10 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                if let Err(code) = self.state.check_not_compressed_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 if self.state.set_tex_palette(id, entries).is_ok() {
                     out.push(RenderOp::TexPalette {
                         id,
@@ -1480,8 +1505,9 @@ impl Context {
                 // one, or `fmt` asks to turn it into one -- a colour
                 // framebuffer source has nothing meaningful to copy into
                 // depth storage either way. Float/half-float textures
-                // (G8) are refused the same way, same reasoning.
-                if fmt == state::TexFormat::Depth || fmt.is_float() {
+                // (G8) and compressed textures (G9) are refused the
+                // same way, same reasoning.
+                if fmt == state::TexFormat::Depth || fmt.is_float() || fmt.is_compressed() {
                     self.latch_protocol_error(ErrorCode::BadArg, start);
                     return;
                 }
@@ -1490,6 +1516,10 @@ impl Context {
                     return;
                 }
                 if let Err(code) = self.state.check_not_float_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_compressed_texture(id) {
                     self.latch_protocol_error(code, start);
                     return;
                 }
@@ -1545,6 +1575,10 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                if let Err(code) = self.state.check_not_compressed_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 // Source rectangle off the draw surface or the bound read
                 // framebuffer, as above.
                 if let Err(code) = self
@@ -1587,6 +1621,14 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                // G9: unlike float/half-float (check_not_float_texture
+                // is deliberately NOT called here), compressed formats
+                // ARE refused -- there is no device-side BC encoder, so
+                // a generated level has no coherent meaning.
+                if let Err(code) = self.state.check_not_compressed_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 if self.state.texture(id).is_some() {
                     out.push(RenderOp::TexGenerateMips {
                         id,
@@ -1610,8 +1652,10 @@ impl Context {
                 let Some(fmt) = self.decode_gl(state::TexFormat::from_wire(format)) else {
                     return;
                 };
-                // Depth textures (G8) are never a cube-map face.
-                if fmt == state::TexFormat::Depth {
+                // Depth textures (G8) and compressed textures (G9,
+                // "Compressed textures": no compressed cube-map texture
+                // in version 1) are never a cube-map face.
+                if fmt == state::TexFormat::Depth || fmt.is_compressed() {
                     self.latch_protocol_error(ErrorCode::BadArg, start);
                     return;
                 }
@@ -1656,11 +1700,29 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
-                let matches_existing_level = self
+                let existing_level = self
                     .state
                     .texture(id)
-                    .and_then(|t| t.levels.get(&(face, level)).copied())
-                    .is_some_and(|existing| existing.format == fmt);
+                    .and_then(|t| t.levels.get(&(face, level)).copied());
+                // G9: same block-alignment rule as Command::TexSubImage
+                // -- unreachable in practice (TexImageFace already
+                // refuses to create a BC-format cube face at all), but
+                // checked here too rather than assumed, same defense-
+                // in-depth this driver already applies elsewhere.
+                if fmt.is_compressed() {
+                    if let Some(existing) = existing_level {
+                        let x_ok = x % 4 == 0;
+                        let y_ok = y % 4 == 0;
+                        let w_ok = width % 4 == 0 || x + width == existing.width;
+                        let h_ok = height % 4 == 0 || y + height == existing.height;
+                        if !(x_ok && y_ok && w_ok && h_ok) {
+                            self.latch_protocol_error(ErrorCode::BadArg, start);
+                            return;
+                        }
+                    }
+                }
+                let matches_existing_level =
+                    existing_level.is_some_and(|existing| existing.format == fmt);
                 if matches_existing_level {
                     out.push(RenderOp::TexSubImageFace {
                         id,

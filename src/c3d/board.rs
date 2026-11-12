@@ -130,7 +130,7 @@
 
 use super::dispatch::{Context, RenderOp};
 use super::proto;
-use super::render::{MemLoc, Memory, RenderError, Renderer};
+use super::render::{probe_bc_compression_supported, MemLoc, Memory, RenderError, Renderer};
 use super::ring::DeviceConfig;
 use super::state;
 use super::trace::TraceWriter;
@@ -500,6 +500,27 @@ pub struct C3dBoard {
     #[serde(skip)]
     renderer_failed: bool,
 
+    /// G9: whether this host's real adapter supports `wgpu::Features::
+    /// TEXTURE_COMPRESSION_BC` (`BC1`/`BC2`/`BC3`'s `TEXFMT_SUPPORTED`
+    /// bits) -- unlike `renderer` above, this is probed EAGERLY at
+    /// construction time (`render::probe_bc_compression_supported`,
+    /// adapter-only, no `Device`/`Queue`), a deliberate, narrow
+    /// exception to this struct's usual "nothing GPU-related until the
+    /// first doorbell" discipline: `TEXFMT_SUPPORTED` is a register a
+    /// guest may read before ever issuing a doorbell at all, and
+    /// `device_config` (this board's one "the register and the decoder
+    /// must never say different things" source of truth) has no path
+    /// to consult the lazily-created `renderer`'s own equivalent field
+    /// even if it existed yet. The probe cannot fail construction (any
+    /// adapter-enumeration problem degrades to `false`, same as
+    /// `renderer_failed`'s own "no adapter" case), only cost it a small
+    /// amount of adapter-enumeration work up front. Recomputed after a
+    /// save-state restore rather than serialized, for the same reason
+    /// `renderer`/`renderer_failed` are not serialized: a different
+    /// host's adapter may answer differently.
+    #[serde(skip, default = "probe_bc_compression_supported")]
+    bc_compression_supported: bool,
+
     /// A live `c3d.trace_start`/`trace_stop` capture, when armed -- see
     /// [`TraceCapture`]'s own doc comment for the file this produces and
     /// why it cannot survive a save state the same way `renderer` cannot:
@@ -860,6 +881,8 @@ impl C3dBoard {
             pending_dma: Vec::new(),
             renderer: None,
             renderer_failed: false,
+            // G9: eager, not lazy -- see this field's own doc comment.
+            bc_compression_supported: probe_bc_compression_supported(),
             capture: None,
             configured_trace_path: None,
             pending_trigger: None,
@@ -895,6 +918,20 @@ impl C3dBoard {
             } else {
                 DeviceConfig::default().max_texture_units
             },
+            // G9: BC1/BC2/BC3 (bits 23-25) are the first `TEXFMT_
+            // SUPPORTED` bits genuinely gated on real adapter hardware
+            // support rather than "a software path always exists" --
+            // `self.bc_compression_supported` was already probed
+            // eagerly at construction (this field's own doc comment),
+            // so this register answer is honest from the very first
+            // read, never "advertised, then rejected at TEX_IMAGE
+            // time".
+            texfmt_supported: DeviceConfig::default().texfmt_supported
+                | if self.bc_compression_supported {
+                    0x7 << 23
+                } else {
+                    0
+                },
             ..DeviceConfig::default()
         }
     }
