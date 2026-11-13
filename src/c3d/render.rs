@@ -4010,10 +4010,12 @@ struct ProgramSlot {
     /// a program binary is independent of any shader object's lifetime
     /// (real GL's `glProgramBinary` does not require, or even consult,
     /// attached shaders). `draw_prog` prefers this over `linked_vertex`/
-    /// `linked_fragment` when present. Always `None` for a normally
-    /// linked program, and cleared by `PROGRAM_LINK` -- "a future
-    /// PROGRAM_LINK re-links from [attached shaders], discarding the
-    /// loaded binary's effect", per the spec.
+    /// `linked_fragment` when present. Also set by every successful
+    /// `PROGRAM_LINK` (a snapshot, so a later delete-and-reuse of a shader
+    /// id cannot change what the program draws with), and replaced by
+    /// each `PROGRAM_LINK` -- "a future PROGRAM_LINK re-links from
+    /// [attached shaders], discarding the loaded binary's effect", per
+    /// the spec.
     binary_modules: Option<(Box<naga::Module>, Box<naga::Module>)>,
     /// The exact bytes `PROGRAM_GET_BINARY` writes for this program right
     /// now: `Some` iff `link_status` and the device supports program
@@ -11003,7 +11005,14 @@ impl Renderer {
         slot.linked_fragment = if link_status { fragment } else { None };
         // A fresh PROGRAM_LINK always re-links from attached shaders,
         // discarding any earlier PROGRAM_BINARY load's effect, per spec.
-        slot.binary_modules = None;
+        // The compiled modules are snapshotted into the program here: GL
+        // keeps a linked program's code independent of its shaders, so a
+        // guest that deletes a shader after linking and later reuses that
+        // id for another one (ogles2 apps do) must not change what the
+        // program draws with.
+        slot.binary_modules = linked_modules
+            .as_ref()
+            .map(|(v, f)| (Box::new(v.clone()), Box::new(f.clone())));
         slot.interface = interface;
         slot.attrib_count = attrib_count;
         slot.uniform_bindings = uniform_bindings;
@@ -14194,6 +14203,77 @@ mod tests {
             outside, [0, 0, 255, 255],
             "outside the triangle should still be the draw surface's own blue background: {outside:?}"
         );
+    }
+
+    /// A linked program keeps drawing with the code it was linked with
+    /// after a guest deletes a shader and reuses that id for a different
+    /// one (ogles2 apps build several programs this way). The draw must
+    /// be the first program's red, not the reused id's green.
+    #[test]
+    fn a_linked_program_survives_its_shader_id_being_reused() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let red = b"precision mediump float;\nuniform float u_k;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        let green = b"precision mediump float;\nuniform vec3 u_other;\nvoid main() { gl_FragColor = vec4(0.0, u_other.y + 1.0, 0.0, 1.0); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_red, a_green, a_verts) = (0x1000u32, 0x1100u32, 0x1300u32, 0x2100u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_red), red);
+        mem.write(MemLoc::Aperture(a_green), green);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+
+        let commands = [
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_red, red.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_SHADER_DESTROY, &[2]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_green, green.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        assert_eq!(&pixels[(8 * 16 + 8) * 4..][..4], [255, 0, 0, 255]);
     }
 
     /// `VIEWPORT` must be honoured by a programmable draw on a device
@@ -24029,3 +24109,5 @@ mod tests {
         );
     }
 }
+
+
