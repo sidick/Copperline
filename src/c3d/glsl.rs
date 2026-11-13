@@ -138,7 +138,8 @@ use naga::ShaderStage;
 /// token is a GLSL ES reserved word or built-in name a shader cannot
 /// otherwise use as an identifier.
 pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
-    let mut out = strip_precision_statements(source);
+    let mut out = strip_es_version_directive(source);
+    out = strip_precision_statements(&out);
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_calls(&out, "texture2D", "sampler2D");
     out = rewrite_sampler_calls(&out, "textureCube", "samplerCube");
@@ -459,6 +460,77 @@ fn inject_uniform_bindings(source: &str, stage: ShaderStage) -> String {
             next_binding += 1;
             rest = after_uniform;
         }
+    }
+    out
+}
+
+/// Removes a `#version 100` directive, the correct and explicit way for
+/// a GLSL ES 1.00 shader to declare its own language version.
+///
+/// `naga::front::glsl` takes the version from its `Options`/stage rather
+/// than from the source, and rejects the directive outright
+/// (`InvalidVersion(100)`) -- so before this strip, the single most
+/// standard line a conforming ES 1.00 shader can open with made the
+/// whole shader fail to compile, while the identical shader *without*
+/// it compiled fine. That is the same class of "naga's GLSL frontend
+/// does not speak the ES dialect's own spelling" problem
+/// [`strip_precision_statements`] already exists for, and is fixed the
+/// same way. Confirmed empirically against the pinned `naga`, not
+/// inferred: `#version 100` rejected, the same source bare accepted.
+///
+/// This mattered in practice as well as in principle. The guest driver
+/// explicitly *permits* `#version 100` and forwards such source
+/// verbatim (`amiga-ogles-c3d`'s `O2VersionAcceptable`, which accepts
+/// exactly version `100`), so guest and device disagreed about the same
+/// shader: the guest said "legal ES 1.00", the device then failed it
+/// with an `internal:` diagnostic blaming its own translation step.
+/// Hand-written shaders often omit the directive (hence this going
+/// unnoticed), but generated ones and conformance suites emit it as a
+/// matter of course.
+///
+/// Deliberately strips ONLY version `100`. Any other version -- say
+/// `#version 300 es`, a genuinely different language this tier does not
+/// implement -- is left in place for `naga` to reject, so an
+/// unsupported shading language still fails honestly instead of being
+/// silently miscompiled as ES 1.00.
+///
+/// The directive's line is blanked rather than deleted, keeping every
+/// following line at its original number so a compile error's reported
+/// line still matches the source the guest actually sent.
+fn strip_es_version_directive(source: &str) -> String {
+    // GLSL requires `#version` to be the first thing in the file bar
+    // comments and whitespace, so there is at most one, and finding it
+    // by line scan is enough -- no need to track comment nesting: a
+    // `#version` inside a block comment would not be at line start
+    // after a `/*` on an earlier line, and stripping it would be
+    // harmless anyway since it is not code.
+    let mut out = String::with_capacity(source.len());
+    let mut stripped = false;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if !stripped && trimmed.starts_with('#') {
+            let after_hash = trimmed[1..].trim_start();
+            if let Some(rest) = after_hash.strip_prefix("version") {
+                // `#version100` is not a directive; require a separator.
+                let sep = rest.starts_with(|c: char| c.is_whitespace());
+                let number = rest.trim_start();
+                let digits: String =
+                    number.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let tail = number[digits.len()..].trim();
+                // Bare `100` only: a profile suffix (`100 es`, and so on)
+                // is not something this tier claims to understand.
+                if sep && digits == "100" && tail.is_empty() {
+                    stripped = true;
+                    // Preserve the line's own terminator, so line
+                    // numbers downstream are untouched.
+                    if line.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
     }
     out
 }
@@ -2037,5 +2109,81 @@ mod lod_bias_tests {
         apply_lod_bias(&mut module, &[(binding, 1.0)]);
         assert!(has_bias_sample(&module));
         validate(&module).expect("biased cube-sampling module must still validate");
+    }
+}
+
+
+#[cfg(test)]
+mod version_directive_tests {
+    use super::*;
+
+    const VS_BODY: &str = "attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+
+    /// The regression this strip exists for: `#version 100` is the
+    /// correct, explicit declaration for GLSL ES 1.00 -- the language
+    /// this tier implements -- and used to fail to compile at all,
+    /// while the identical shader without the line compiled fine.
+    #[test]
+    fn an_explicit_version_100_compiles_the_same_as_omitting_it() {
+        let with = format!("#version 100\n{VS_BODY}");
+        assert!(
+            compile(&with, ShaderStage::Vertex).is_ok(),
+            "#version 100 is the correct directive for the very language \
+             this tier compiles; it must not be a compile error"
+        );
+        assert!(
+            compile(VS_BODY, ShaderStage::Vertex).is_ok(),
+            "the same source without the directive must still compile"
+        );
+    }
+
+    /// Leading comments and whitespace are legal before the directive.
+    #[test]
+    fn a_version_100_after_comments_and_blank_lines_also_compiles() {
+        let src = format!("// a leading comment\n\n   #version 100\n{VS_BODY}");
+        assert!(compile(&src, ShaderStage::Vertex).is_ok());
+    }
+
+    /// Line numbers must survive the strip, so a compile error still
+    /// points at the line the guest actually sent. The directive's line
+    /// is blanked, never deleted.
+    #[test]
+    fn stripping_the_directive_preserves_line_numbering() {
+        let src = "#version 100\nattribute vec4 position;\n";
+        let out = strip_es_version_directive(src);
+        assert_eq!(
+            out.lines().count(),
+            src.lines().count(),
+            "the stripped source must keep its line count"
+        );
+        assert!(!out.contains("version"), "the directive must be gone");
+        assert!(
+            out.starts_with('\n'),
+            "the directive's own line must be blanked, not removed: {out:?}"
+        );
+        assert!(out.contains("attribute vec4 position;"));
+    }
+
+    /// Only version 100 is stripped. A different shading language must
+    /// still fail honestly rather than be silently miscompiled as ES
+    /// 1.00 -- so the directive is left for `naga` to reject.
+    #[test]
+    fn a_non_es100_version_is_left_in_place_to_be_rejected() {
+        for directive in ["#version 300 es", "#version 110", "#version 330 core"] {
+            let src = format!("{directive}\n{VS_BODY}");
+            assert!(
+                strip_es_version_directive(&src).contains("version"),
+                "{directive} must NOT be stripped -- it is not the language \
+                 this tier implements, and silently compiling it as ES 1.00 \
+                 would be worse than refusing it"
+            );
+        }
+    }
+
+    /// `#version100` (no separator) is not a version directive.
+    #[test]
+    fn a_version_token_without_a_separator_is_not_a_directive() {
+        let src = "#version100\n";
+        assert_eq!(strip_es_version_directive(src), src);
     }
 }
