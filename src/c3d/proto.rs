@@ -693,9 +693,12 @@ pub enum TextureFormat {
     /// layout. Follows `Depth`'s rules in every respect except one: both
     /// aspects are live, so the stencil test runs against the texture's
     /// stencil when it is attached at `DEPTH_STENCIL_ATTACHMENT`.
-    /// Unlike every other optional format, bit 26 depends on the host
-    /// ADAPTER (a stencil aspect is absent on hardware with no combined
-    /// depth/stencil format) rather than on the implementation alone.
+    /// Software-only like [`Self::Depth`], NOT adapter-gated like the
+    /// compressed formats: every host has a combined depth/stencil format
+    /// to back it (`Depth24PlusStencil8` is core in wgpu, the 32-bit float
+    /// variant merely optional), so a stencil aspect always exists. Depth
+    /// precision is therefore the device's own -- 24 bits on the narrower
+    /// format.
     DepthStencil = 26,
 }
 

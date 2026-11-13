@@ -745,20 +745,35 @@ pub fn tex_filter_mipmap_mode(filter: TexFilter) -> Option<wgpu::MipmapFilterMod
 /// readback/upload time ([`convert_from_rgba8`]/[`convert_to_rgba8`]),
 /// not by trying to render directly into a 16-bit target.
 pub const INTERNAL_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// The fallback depth-only format, used when this adapter doesn't
-/// support [`INTERNAL_DEPTH_STENCIL_FORMAT`] (see `Renderer::new`'s
-/// feature-detection, the same "request only what this adapter actually
-/// advertises" pattern `POLYGON_MODE_LINE`/`_POINT` already use) -- on
-/// such an adapter the stencil test (`CAP_PROGRAMMABLE`) silently has no
-/// effect, exactly like an unsupported polygon mode silently falls back
-/// to `Fill`.
-pub const INTERNAL_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The portable depth/stencil format, used when this adapter lacks
+/// [`INTERNAL_DEPTH_STENCIL_FORMAT`]'s optional `DEPTH32FLOAT_STENCIL8`
+/// feature. `Depth24PlusStencil8` is core in `wgpu` -- no feature needed --
+/// so EVERY adapter has a combined depth/stencil format and therefore a
+/// stencil aspect.
+///
+/// This used to be a depth-only `Depth32Float`, which silently dropped
+/// stencil on such an adapter. That was the documented behaviour, but not
+/// the real one: `stencil_ops` was passed unconditionally on every draw and
+/// clear pass, so a depth-only attachment was a `wgpu` validation error
+/// rather than "stencil silently has no effect". Falling back to a combined
+/// format instead makes stencil universal and removes that whole class of
+/// problem, rather than documenting around it.
+///
+/// What it costs: the depth aspect of `Depth24PlusStencil8` cannot be
+/// copied out (`wgpu` forbids it, and its layout is backend-defined). That
+/// is handled in one place -- [`Renderer::copy_texture_rect_to_cpu_aspect_z`]
+/// reads such a depth aspect with a small shader pass into `R32Float`
+/// ([`DEPTH_READ_WGSL`]) and returns the same little-endian `f32` bytes a
+/// direct copy of `Depth32Float` would, so no caller is format-dependent.
+/// Depth precision is 24 bits here against 32 on the preferred format.
+pub const INTERNAL_DEPTH_STENCIL_PORTABLE_FORMAT: wgpu::TextureFormat =
+    wgpu::TextureFormat::Depth24PlusStencil8;
 /// The preferred depth/stencil format: combined storage for both, with a
-/// `DepthOnly`-aspect copy still yielding the same well-defined 32-bit
-/// float layout [`INTERNAL_DEPTH_FORMAT`] alone does (unlike
-/// `Depth24PlusStencil8`, whose depth aspect layout is backend-defined
-/// and not safely readable), so `READ_PIXELS(DEPTH)` needs no format-
-/// dependent decoding beyond picking the right copy aspect.
+/// `DepthOnly`-aspect copy yielding a well-defined 32-bit float layout
+/// directly (unlike `Depth24PlusStencil8`, whose depth aspect layout is
+/// backend-defined and not copyable -- see
+/// [`INTERNAL_DEPTH_STENCIL_PORTABLE_FORMAT`] for how that is handled).
+/// Needs the optional `DEPTH32FLOAT_STENCIL8` feature.
 pub const INTERNAL_DEPTH_STENCIL_FORMAT: wgpu::TextureFormat =
     wgpu::TextureFormat::Depth32FloatStencil8;
 
@@ -2983,6 +2998,34 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
 }
 "#;
 
+/// Reads a depth aspect that `wgpu` will not copy out directly
+/// (`Depth24PlusStencil8`'s) into an ordinary `R32Float` colour target,
+/// which can be: a full-screen triangle whose fragment shader `textureLoad`s
+/// the depth at `origin + fragment position` and writes it as red. `origin`
+/// is a uniform so a sub-rectangle readback needs no second pipeline; the
+/// render target is sized to the rectangle, so `pos.xy` is already
+/// rectangle-relative. See [`Renderer::read_depth_aspect_via_shader`].
+const DEPTH_READ_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_depth_2d;
+@group(0) @binding(1) var<uniform> origin: vec4<u32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(corners[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(i32(pos.x), i32(pos.y)) + vec2<i32>(i32(origin.x), i32(origin.y));
+    return vec4<f32>(textureLoad(src, coord, 0), 0.0, 0.0, 1.0);
+}
+"#;
+
 /// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8): a
 /// full-screen-triangle pass writing `@builtin(frag_depth)` from an
 /// ordinary (non-depth-format) `R32Float` source texture -- see
@@ -3491,7 +3534,7 @@ fn decode_wire_compressed(
 /// `0xFFFF_FFFF` = far -- identical to `READ_PIXELS`'s own `DEPTH`
 /// destination format (`op_read_pixels`'s `encode_at` closure does the
 /// exact inverse of the scaling below). Normalized to `[0.0, 1.0]` `f32`
-/// here, the layout [`INTERNAL_DEPTH_FORMAT`] (`Depth32Float`) itself
+/// here, the layout `Depth32Float` itself
 /// expects, so the result writes straight into a depth texture with no
 /// further conversion. Deliberately NOT routed through
 /// `convert_texel_to_rgba8`/the always-RGBA8 colour pipeline every other
@@ -3737,6 +3780,10 @@ pub struct Renderer {
     /// [`Renderer::resolve_multisample_depth`].
     bind_group_layout_depth_resolve: wgpu::BindGroupLayout,
     depth_resolve_pipeline: wgpu::RenderPipeline,
+    /// [`DEPTH_READ_WGSL`]'s layout and pipeline -- the portable depth
+    /// readback for a depth aspect `wgpu` will not copy out directly.
+    bind_group_layout_depth_read: wgpu::BindGroupLayout,
+    depth_read_pipeline: wgpu::RenderPipeline,
     /// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8)
     /// -- see [`DEPTH_UPLOAD_WGSL`]'s doc comment and [`Renderer::
     /// write_depth_texture_level`].
@@ -3775,7 +3822,8 @@ pub struct Renderer {
     polygon_mode_line_supported: bool,
     polygon_mode_point_supported: bool,
     /// [`INTERNAL_DEPTH_STENCIL_FORMAT`] if this adapter supports it,
-    /// else the depth-only [`INTERNAL_DEPTH_FORMAT`] fallback -- computed
+    /// else the core [`INTERNAL_DEPTH_STENCIL_PORTABLE_FORMAT`] -- always a
+    /// COMBINED depth/stencil format, never depth-only -- computed
     /// once, the same way as `polygon_mode_line_supported` above. Every
     /// internal depth/depth-stencil texture and every pipeline's
     /// `DepthStencilState::format` must agree with this exact value.
@@ -3821,7 +3869,7 @@ pub struct Renderer {
     /// [`GpuTexture`] needs for its mip chain.
     renderbuffers: HashMap<PartKey, (wgpu::Texture, wgpu::TextureView, u32, u32, u32)>,
     /// `CAP_PROGRAMMABLE`'s depth/stencil renderbuffers, by id: the same
-    /// shape as `renderbuffers` above, but [`INTERNAL_DEPTH_FORMAT`]
+    /// shape as `renderbuffers` above, but [`Renderer::depth_format`]
     /// instead of [`INTERNAL_COLOR_FORMAT`]. Only ever populated for a
     /// framebuffer that actually has a `DEPTH_STENCIL_ATTACHMENT`
     /// renderbuffer bound -- see [`Renderer::resolve_draw_target`] for
@@ -4518,27 +4566,6 @@ pub fn probe_bc_compression_supported() -> bool {
         .unwrap_or(false)
 }
 
-/// `GL_OES_packed_depth_stencil`'s texture half: whether this host's real
-/// adapter supports `wgpu::Features::DEPTH32FLOAT_STENCIL8`, i.e. has a
-/// combined depth/stencil format with a stencil aspect at all.
-/// `board.rs` calls this once, eagerly, for the same reason
-/// [`probe_bc_compression_supported`] is -- `TEXFMT_SUPPORTED` bit 26 must
-/// be honest from a guest's very first register read.
-///
-/// Like BC, and unlike every other optional texture format, this depends
-/// on the host ADAPTER rather than on this implementation: where the
-/// feature is missing [`Renderer::new`] falls back to a depth-only format
-/// (`depth_format`), which has no stencil aspect for a `DEPTH_STENCIL`
-/// texture to carry. Advertising the format there would be a promise the
-/// device cannot keep, so the bit is simply not set and the guest never
-/// advertises the extension. Any failure to find an adapter degrades to
-/// `false`, matching [`probe_bc_compression_supported`].
-pub fn probe_depth_stencil_supported() -> bool {
-    select_adapter()
-        .map(|(_, a)| a.features().contains(wgpu::Features::DEPTH32FLOAT_STENCIL8))
-        .unwrap_or(false)
-}
-
 impl Renderer {
     /// Creates a headless renderer: no window, no surface. Prefers a
     /// hardware adapter, falls back to software (lavapipe on Linux, WARP
@@ -4546,6 +4573,24 @@ impl Renderer {
     /// Only [`RenderError::NoAdapter`]/[`RenderError::DeviceRequest`] fail
     /// this, never a panic.
     pub fn new() -> Result<Renderer, RenderError> {
+        // A debugging/testing knob, not a feature: forces the portable
+        // depth/stencil format even on an adapter that has the preferred
+        // one, so a developer on a capable GPU can run the whole suite
+        // against the fallback every other adapter would take
+        // (`COPPERLINE_C3D_PORTABLE_DEPTH=1 cargo test --lib depth`).
+        // Without it that path would be reachable only on hardware nobody
+        // here owns, which is how the previous depth-only fallback shipped
+        // untested.
+        let force_portable = std::env::var_os("COPPERLINE_C3D_PORTABLE_DEPTH")
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        Self::new_with_depth_format(force_portable)
+    }
+
+    /// [`Self::new`], optionally forcing [`INTERNAL_DEPTH_STENCIL_PORTABLE_FORMAT`]
+    /// regardless of what the adapter supports -- for tests that must
+    /// exercise the fallback deterministically rather than via the
+    /// environment.
+    pub fn new_with_depth_format(force_portable_depth: bool) -> Result<Renderer, RenderError> {
         let (instance, adapter) = select_adapter()?;
         let adapter_info = adapter.get_info();
 
@@ -4610,13 +4655,14 @@ impl Renderer {
         let polygon_mode_point_supported = device
             .features()
             .contains(wgpu::Features::POLYGON_MODE_POINT);
-        let depth_format = if device
-            .features()
-            .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
+        let depth_format = if !force_portable_depth
+            && device
+                .features()
+                .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
         {
             INTERNAL_DEPTH_STENCIL_FORMAT
         } else {
-            INTERNAL_DEPTH_FORMAT
+            INTERNAL_DEPTH_STENCIL_PORTABLE_FORMAT
         };
 
         // `BLIT_FRAMEBUFFER`'s multisample depth resolve ([`Renderer::
@@ -4675,6 +4721,69 @@ impl Renderer {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        // The portable depth readback -- see [`DEPTH_READ_WGSL`].
+        let bind_group_layout_depth_read =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("c3d depth-read bind group layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let depth_read_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("c3d depth-read pipeline layout"),
+                bind_group_layouts: &[Some(&bind_group_layout_depth_read)],
+                immediate_size: 0,
+            });
+        let depth_read_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("c3d depth-read shader"),
+            source: wgpu::ShaderSource::Wgsl(DEPTH_READ_WGSL.into()),
+        });
+        let depth_read_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("c3d depth-read pipeline"),
+                layout: Some(&depth_read_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &depth_read_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_read_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -4912,6 +5021,8 @@ impl Renderer {
             bind_group_layout_clear_rect,
             bind_group_layout_depth_resolve,
             depth_resolve_pipeline,
+            bind_group_layout_depth_read,
+            depth_read_pipeline,
             bind_group_layout_depth_upload,
             depth_upload_pipeline,
             surfaces: HashMap::new(),
@@ -4999,8 +5110,13 @@ impl Renderer {
                 format: self.depth_format,
                 // COPY_SRC: READ_PIXELS(DEPTH) reads this back via
                 // copy_texture_to_cpu, exactly like the colour texture's
-                // own COPY_SRC above.
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                // own COPY_SRC above. TEXTURE_BINDING: on the portable
+                // `Depth24PlusStencil8` format a direct depth-aspect copy
+                // is forbidden, so that same readback samples this texture
+                // in a shader instead (`read_depth_aspect_via_shader`).
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
@@ -8575,16 +8691,6 @@ impl Renderer {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        // A combined format is required for a stencil aspect to exist at
-        // all. On an adapter that fell back to a depth-only format the
-        // texel cannot hold stencil, and TEXFMT_SUPPORTED bit 26 is not
-        // advertised there, so the guest never asks -- this is the
-        // defensive end of that contract rather than a reachable path.
-        if self.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
-            return Err(RenderError::Unimplemented(
-                "DEPTH_STENCIL texture upload on an adapter without combined depth/stencil storage",
-            ));
-        }
         let (texture, full_w, full_h) = {
             let (t, w, h) = self
                 .texture_depth
@@ -10187,11 +10293,10 @@ impl Renderer {
                     .get(&(Namespace::Private(state.context_index()), id))
                     .ok_or(RenderError::UnknownObject("surface", id))?;
                 let depth = gpu.depth.clone();
-                // `INTERNAL_DEPTH_STENCIL_FORMAT` has no single "all
-                // aspects" copy; `INTERNAL_DEPTH_FORMAT` has only the one
-                // aspect, for which `DepthOnly` and `All` are equivalent,
-                // so always asking for `DepthOnly` here is correct either
-                // way.
+                // A combined depth/stencil format has no single "all
+                // aspects" copy, so always ask for `DepthOnly`.
+                // `copy_texture_rect_to_cpu_aspect_z` makes that work on
+                // either format this adapter may have ended up with.
                 let bytes = self.copy_texture_rect_to_cpu_aspect(
                     &depth,
                     0,
@@ -10205,16 +10310,10 @@ impl Renderer {
                 (bytes, def.width, def.height)
             }
             WireSurfaceFormat::Stencil => {
-                // Unlike DEPTH, STENCIL has nothing to read at all on an
-                // adapter that fell back to the depth-only format (no
-                // adapter support for `DEPTH32FLOAT_STENCIL8` -- see
-                // `Renderer::new`'s `depth_format` fallback) -- there is
-                // no stencil aspect on that texture for `wgpu` to copy.
-                if self.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
-                    return Err(RenderError::Unimplemented(
-                        "READ_PIXELS(STENCIL) on an adapter without combined depth/stencil storage",
-                    ));
-                }
+                // Every adapter has a stencil aspect now: the depth format is
+                // always combined (`Renderer::new`'s `depth_format` falls
+                // back to `Depth24PlusStencil8`, never a depth-only one),
+                // and a `StencilOnly` copy is permitted on both.
                 let gpu = self
                     .surfaces
                     .get(&(Namespace::Private(state.context_index()), id))
@@ -11996,6 +12095,117 @@ impl Renderer {
     /// copy_texture_rect_to_cpu_face`] is the colour-only,
     /// always-`TextureAspect::All` convenience wrapper over this same
     /// function, for a cube face specifically.
+    /// [`DEPTH_READ_WGSL`]'s driver: reads the depth aspect of a texture
+    /// `wgpu` will not copy it out of (`Depth24PlusStencil8`) by sampling it
+    /// into an `R32Float` target sized to the rectangle, then copying THAT
+    /// out -- an ordinary colour copy, no aspect restriction. Returns the
+    /// rectangle as little-endian `f32` bytes, 4 per texel, `width` texels
+    /// per row, exactly the layout a direct `DepthOnly` copy of
+    /// `Depth32Float` yields.
+    ///
+    /// `z` selects an array layer for symmetry with the direct path; every
+    /// depth texture in practice is single-layer so it is `0`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_depth_aspect_via_shader(
+        &self,
+        texture: &wgpu::Texture,
+        mip_level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, RenderError> {
+        if width == 0 || height == 0 {
+            return Ok(Vec::new());
+        }
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("c3d depth-read target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let src_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::DepthOnly,
+            base_mip_level: mip_level,
+            mip_level_count: Some(1),
+            base_array_layer: z,
+            array_layer_count: Some(1),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+        let origin = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("c3d depth-read origin"),
+                contents: &[x.to_le_bytes(), y.to_le_bytes(), [0; 4], [0; 4]].concat(),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("c3d depth-read bind group"),
+            layout: &self.bind_group_layout_depth_read,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: origin.as_entire_binding(),
+                },
+            ],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("c3d depth-read encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("c3d depth-read pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.depth_read_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        // The target is an ordinary R32Float colour texture, so the plain
+        // copy path applies -- aspect `All`, 4 bytes per texel.
+        self.copy_texture_rect_to_cpu_aspect_z(
+            &target,
+            0,
+            0,
+            0,
+            0,
+            width,
+            height,
+            wgpu::TextureAspect::All,
+            4,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn copy_texture_rect_to_cpu_aspect_z(
         &self,
@@ -12009,6 +12219,32 @@ impl Renderer {
         aspect: wgpu::TextureAspect,
         bytes_per_texel: u32,
     ) -> Result<Vec<u8>, RenderError> {
+        // The one place that makes depth readback format-independent. A
+        // direct `DepthOnly` copy is only possible for a 32-bit-float depth
+        // format AND only for a WHOLE subresource: `wgpu` forbids it
+        // outright for `Depth24Plus`/`Depth24PlusStencil8` (backend-defined
+        // layout), and forbids a PARTIAL copy out of any depth/stencil
+        // format ("Partial copy of 3..7 on X dimension ... is not supported
+        // for the Source texture format Depth32FloatStencil8" -- found
+        // writing the test for this, since no earlier caller happened to
+        // ask for one). Everything else goes through a shader pass instead
+        // and returns the SAME bytes a direct copy would (little-endian
+        // `f32`, 4 per texel), so no caller (`READ_PIXELS(DEPTH)`, the
+        // depth-texture sample copy, the sub-rectangle read-modify-write)
+        // needs to know which format this adapter ended up with.
+        if aspect == wgpu::TextureAspect::DepthOnly {
+            let mip_w = (texture.width() >> mip_level).max(1);
+            let mip_h = (texture.height() >> mip_level).max(1);
+            let whole = x == 0 && y == 0 && width == mip_w && height == mip_h;
+            let directly_copyable = matches!(
+                texture.format(),
+                wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8
+            );
+            if !(directly_copyable && whole) {
+                return self
+                    .read_depth_aspect_via_shader(texture, mip_level, x, y, z, width, height);
+            }
+        }
         let bytes_per_row_unaligned = width * bytes_per_texel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = bytes_per_row_unaligned.div_ceil(align) * align;
@@ -13218,11 +13454,13 @@ mod tests {
 
     /// [`submit_commands_ctx`] with extra `TEXFMT_SUPPORTED` bits set in
     /// the device config -- the way a real device would report an
-    /// adapter-gated optional format (`BC1`..`BC3`, `DEPTH_STENCIL`) once
-    /// its probe confirms support. `DeviceConfig::default()` deliberately
-    /// leaves those bits clear (a default config must not promise what
-    /// only a real adapter can), so a test exercising one has to set it
-    /// itself, exactly as the BC1 test does inline.
+    /// adapter-gated optional format (`BC1`..`BC3`) once its probe confirms
+    /// support. `DeviceConfig::default()` deliberately leaves those bits
+    /// clear (a default config must not promise what only a real adapter
+    /// can), so a test exercising one has to set it itself, exactly as the
+    /// BC1 test does inline. (`DEPTH_STENCIL`, bit 26, is NOT one of them:
+    /// it is in the default config, so passing it here is redundant but
+    /// harmless.)
     fn submit_commands_ctx_with_texfmt(
         ctx: &mut super::super::dispatch::Context,
         renderer: &mut Renderer,
@@ -14648,12 +14886,10 @@ mod tests {
     /// pixel" is exact. `CLEAR_STENCIL`+`CLEAR`'s stencil bit is the
     /// simplest way to put a known value in the buffer, mirroring
     /// `read_pixels_of_depth_reads_the_depth_buffer_as_a_scaled_u32`
-    /// above. Skips cleanly (not a failure) on an adapter that fell back
-    /// to depth-only storage -- see `Renderer::new`'s `depth_format`
-    /// feature-detection fallback -- since there is then no stencil
-    /// buffer to read at all, the same reasoning `op_read_pixels` itself
-    /// uses to turn that case into an `Unimplemented` error rather than
-    /// reading garbage.
+    /// above. Runs on every adapter: the depth format is always combined
+    /// (`Renderer::new`'s `depth_format` falls back to the core
+    /// `Depth24PlusStencil8`, never a depth-only format), so a stencil
+    /// buffer always exists to read.
     #[test]
     fn read_pixels_of_stencil_reads_the_stencil_buffer_as_a_raw_byte() {
         let mut renderer = match Renderer::new() {
@@ -14664,10 +14900,6 @@ mod tests {
             }
             Err(e) => panic!("unexpected renderer error: {e}"),
         };
-        if renderer.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
-            eprintln!("skipping: this adapter has no combined depth/stencil storage");
-            return;
-        }
 
         let mut state = State::new(state::Limits::default());
         state.surface_define(
@@ -21766,6 +21998,107 @@ mod tests {
         );
     }
 
+    /// The portable fallback is a COMBINED format -- never depth-only, which
+    /// is what used to make stencil a `wgpu` validation error on an adapter
+    /// lacking `DEPTH32FLOAT_STENCIL8`.
+    #[test]
+    fn the_portable_depth_format_is_combined_depth_and_stencil() {
+        let renderer = match Renderer::new_with_depth_format(true) {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        assert_eq!(
+            renderer.depth_format, INTERNAL_DEPTH_STENCIL_PORTABLE_FORMAT,
+            "forcing the portable format must actually select it"
+        );
+        assert!(
+            renderer.depth_format.has_stencil_aspect() && renderer.depth_format.has_depth_aspect(),
+            "the fallback must carry BOTH aspects, or stencil_ops (passed on every pass) \
+             is a validation error again"
+        );
+    }
+
+    /// Depth uploaded to a `DEPTH` texture must read back the same on either
+    /// format. On `Depth24PlusStencil8` a direct depth-aspect copy is
+    /// forbidden, so the readback goes through `DEPTH_READ_WGSL`; this
+    /// proves that path returns the same little-endian `f32` bytes the
+    /// direct copy of `Depth32Float` does, to within 24-bit precision, for
+    /// both a whole-texture read and a sub-rectangle read (the shader's
+    /// `origin` uniform, which a whole-texture read never exercises).
+    ///
+    /// The pattern is a distinct value per texel so a stride, row-order or
+    /// origin error would show as a wrong value rather than coincidentally
+    /// matching a constant.
+    #[test]
+    fn depth_readback_agrees_across_both_depth_formats() {
+        for force_portable in [false, true] {
+            let mut renderer = match Renderer::new_with_depth_format(force_portable) {
+                Ok(r) => r,
+                Err(RenderError::NoAdapter) => {
+                    eprintln!("skipping: no wgpu adapter available");
+                    return;
+                }
+                Err(e) => panic!("unexpected renderer error: {e}"),
+            };
+            const W: u32 = 8;
+            const H: u32 = 6;
+            let depths: Vec<f32> = (0..W * H).map(|i| i as f32 / (W * H) as f32).collect();
+            let ns = Namespace::Private(0);
+            renderer
+                .write_depth_texture_level(ns, 1, 0, 0, W, H, &depths)
+                .unwrap();
+            let (tex, _, _) = renderer.texture_depth.get(&(ns, 1)).cloned().unwrap();
+
+            let read = |renderer: &Renderer, x: u32, y: u32, w: u32, h: u32| -> Vec<f32> {
+                let raw = renderer
+                    .copy_texture_rect_to_cpu_aspect(
+                        &tex,
+                        0,
+                        x,
+                        y,
+                        w,
+                        h,
+                        wgpu::TextureAspect::DepthOnly,
+                        4,
+                    )
+                    .unwrap();
+                raw.chunks(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect()
+            };
+
+            // 24-bit depth: one unit in the last place is 2^-24; allow a
+            // few so the test states the real precision rather than hiding
+            // behind a loose epsilon.
+            let tolerance = 4.0 / 16_777_216.0;
+            let whole = read(&renderer, 0, 0, W, H);
+            for (i, (got, want)) in whole.iter().zip(&depths).enumerate() {
+                assert!(
+                    (got - want).abs() <= tolerance,
+                    "portable={force_portable}: whole read texel {i}: got {got}, want {want}"
+                );
+            }
+            // A sub-rectangle that does not start at the origin, so a
+            // dropped or mis-applied `origin` uniform cannot pass.
+            let (sx, sy, sw, sh) = (3u32, 2u32, 4u32, 3u32);
+            let sub = read(&renderer, sx, sy, sw, sh);
+            for row in 0..sh {
+                for col in 0..sw {
+                    let want = depths[((sy + row) * W + sx + col) as usize];
+                    let got = sub[(row * sw + col) as usize];
+                    assert!(
+                        (got - want).abs() <= tolerance,
+                        "portable={force_portable}: sub-rect ({col},{row}): got {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The de-risking experiment for packed depth/stencil texture upload:
     /// can a combined depth/stencil texture's STENCIL aspect be written
     /// with a plain `Queue::write_texture` (aspect `StencilOnly`)?
@@ -21785,7 +22118,13 @@ mod tests {
     /// stride or row-order error would show) through write then readback.
     #[test]
     fn a_stencil_only_write_texture_round_trips_on_a_combined_format() {
-        let renderer = match Renderer::new() {
+        for force_portable in [false, true] {
+            stencil_only_round_trip_case(force_portable);
+        }
+    }
+
+    fn stencil_only_round_trip_case(force_portable: bool) {
+        let renderer = match Renderer::new_with_depth_format(force_portable) {
             Ok(r) => r,
             Err(RenderError::NoAdapter) => {
                 eprintln!("skipping: no wgpu adapter available");
@@ -21793,14 +22132,6 @@ mod tests {
             }
             Err(e) => panic!("unexpected renderer error: {e}"),
         };
-        if renderer.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
-            eprintln!(
-                "skipping: this adapter has no combined depth/stencil format \
-                 (fell back to {:?}), so there is no stencil aspect to write",
-                renderer.depth_format
-            );
-            return;
-        }
 
         const W: u32 = 8;
         const H: u32 = 4;
@@ -21896,8 +22227,11 @@ mod tests {
         ((depth24 << 8) | stencil as u32).to_be_bytes()
     }
 
-    fn packed_fixture(stencil_at: impl Fn(u32, u32) -> u8) -> Option<PackedFixture> {
-        let mut renderer = match Renderer::new() {
+    fn packed_fixture(
+        force_portable_depth: bool,
+        stencil_at: impl Fn(u32, u32) -> u8,
+    ) -> Option<PackedFixture> {
+        let mut renderer = match Renderer::new_with_depth_format(force_portable_depth) {
             Ok(r) => r,
             Err(RenderError::NoAdapter) => {
                 eprintln!("skipping: no wgpu adapter available");
@@ -21905,13 +22239,6 @@ mod tests {
             }
             Err(e) => panic!("unexpected renderer error: {e}"),
         };
-        if renderer.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
-            eprintln!(
-                "skipping: this adapter has no combined depth/stencil format, so \
-                 TEXFMT_SUPPORTED bit 26 would not be advertised here"
-            );
-            return None;
-        }
         const GL_VERTEX_SHADER: u32 = 0x8B31;
         const GL_FRAGMENT_SHADER: u32 = 0x8B30;
 
@@ -22046,7 +22373,18 @@ mod tests {
     /// constant could not satisfy both halves.
     #[test]
     fn a_depth_stencil_texture_stencil_test_honours_uploaded_stencil_values() {
-        let Some(mut f) = packed_fixture(|col, _row| if col < 2 { 1 } else { 2 }) else {
+        // Both depth formats an adapter may end up with: the preferred
+        // `Depth32FloatStencil8`, and the portable core `Depth24PlusStencil8`
+        // every other adapter takes -- which this must not merely tolerate
+        // but behave identically on.
+        for force_portable in [false, true] {
+            packed_stencil_values_case(force_portable);
+        }
+    }
+
+    fn packed_stencil_values_case(force_portable: bool) {
+        let Some(mut f) = packed_fixture(force_portable, |col, _row| if col < 2 { 1 } else { 2 })
+        else {
             return;
         };
 
@@ -22091,7 +22429,13 @@ mod tests {
     /// and EQUAL 1 must light exactly its complement.
     #[test]
     fn a_depth_stencil_subimage_writes_only_its_rectangle_and_preserves_the_rest() {
-        let Some(mut f) = packed_fixture(|_, _| 1) else {
+        for force_portable in [false, true] {
+            packed_subimage_case(force_portable);
+        }
+    }
+
+    fn packed_subimage_case(force_portable: bool) {
+        let Some(mut f) = packed_fixture(force_portable, |_, _| 1) else {
             return;
         };
 

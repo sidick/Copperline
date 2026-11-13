@@ -131,8 +131,7 @@
 use super::dispatch::{Context, RenderOp};
 use super::proto;
 use super::render::{
-    probe_bc_compression_supported, probe_depth_stencil_supported, MemLoc, Memory, RenderError,
-    Renderer,
+    probe_bc_compression_supported, MemLoc, Memory, RenderError, Renderer,
 };
 use super::ring::DeviceConfig;
 use super::state;
@@ -524,15 +523,6 @@ pub struct C3dBoard {
     #[serde(skip, default = "probe_bc_compression_supported")]
     bc_compression_supported: bool,
 
-    /// `GL_OES_packed_depth_stencil`'s texture half: whether this host's
-    /// real adapter has a combined depth/stencil format
-    /// (`wgpu::Features::DEPTH32FLOAT_STENCIL8`), which `TEXFMT_SUPPORTED`
-    /// bit 26 (`DEPTH_STENCIL`) reports. Probed eagerly and recomputed
-    /// after a restore, for exactly the reasons `bc_compression_supported`
-    /// above is -- see its doc comment.
-    #[serde(skip, default = "probe_depth_stencil_supported")]
-    depth_stencil_supported: bool,
-
     /// A live `c3d.trace_start`/`trace_stop` capture, when armed -- see
     /// [`TraceCapture`]'s own doc comment for the file this produces and
     /// why it cannot survive a save state the same way `renderer` cannot:
@@ -895,7 +885,6 @@ impl C3dBoard {
             renderer_failed: false,
             // G9: eager, not lazy -- see this field's own doc comment.
             bc_compression_supported: probe_bc_compression_supported(),
-            depth_stencil_supported: probe_depth_stencil_supported(),
             capture: None,
             configured_trace_path: None,
             pending_trigger: None,
@@ -942,16 +931,6 @@ impl C3dBoard {
             texfmt_supported: DeviceConfig::default().texfmt_supported
                 | if self.bc_compression_supported {
                     0x7 << 23
-                } else {
-                    0
-                }
-                // Bit 26, `DEPTH_STENCIL`: gated on the adapter having a
-                // stencil aspect at all, so a device whose host fell
-                // back to a depth-only format never advertises a
-                // format it could not hold -- see
-                // `render::probe_depth_stencil_supported`.
-                | if self.depth_stencil_supported {
-                    1 << 26
                 } else {
                     0
                 },
@@ -2307,34 +2286,21 @@ mod tests {
         );
     }
 
-    /// `TEXFMT_SUPPORTED` bit 26 (`DEPTH_STENCIL`) is ADAPTER-gated: it
-    /// must read set exactly when this host's adapter has a combined
-    /// depth/stencil format, and clear otherwise -- never unconditionally
-    /// set the way the software-only optional formats are. Advertising it
-    /// on an adapter that fell back to a depth-only format would promise a
-    /// stencil aspect the device cannot hold.
-    ///
-    /// Checked against the probe itself, so this holds on whichever host
-    /// runs it (a combined-format GPU and a depth-only software rasteriser
-    /// are both legitimate) rather than assuming one. The adjacent
-    /// assertion that the always-available formats stay set proves the
-    /// gating adds to the register rather than replacing it.
+    /// `TEXFMT_SUPPORTED` bit 26 (`DEPTH_STENCIL`) reads set on every
+    /// board, whatever its adapter: it is software-only, like `DEPTH`.
+    /// It used to be adapter-gated (a depth-only fallback format had no
+    /// stencil aspect to hold), but the fallback is now the core
+    /// `Depth24PlusStencil8`, so every adapter has stencil -- which is what
+    /// makes the format safe to advertise unconditionally. BC1..BC3 remain
+    /// the only adapter-gated bits, asserted untouched here.
     #[test]
-    fn texfmt_supported_bit_26_follows_the_adapter_probe() {
+    fn texfmt_supported_bit_26_is_set_regardless_of_the_adapter() {
         let mut b = board();
         let mut mem = dummy_mem();
         let mut h = host(&mut mem);
         let reg = b.read(greg::TEXFMT_SUPPORTED, 4, &mut h);
-        assert_eq!(
-            reg & (1 << 26) != 0,
-            probe_depth_stencil_supported(),
-            "bit 26 must mirror whether the adapter has a stencil aspect: {reg:#x}"
-        );
-        assert_ne!(
-            reg & (1 << 12),
-            0,
-            "the software-only DEPTH format (bit 12) must still be advertised"
-        );
+        assert_ne!(reg & (1 << 26), 0, "DEPTH_STENCIL must be advertised: {reg:#x}");
+        assert_ne!(reg & (1 << 12), 0, "DEPTH must still be advertised: {reg:#x}");
     }
 
     /// `[c3d] mask_caps`'s contract: a masked bit reads clear in `CAPS0`,

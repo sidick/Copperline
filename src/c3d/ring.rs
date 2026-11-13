@@ -254,9 +254,14 @@ impl Default for DeviceConfig {
             // own B8G8R8A8 already names for surfaces
                 | (1 << 12) // DEPTH (G8, GL_OES_depth_texture): real
             // support -- see render.rs's DepthTexture.
-                | (0x3FF << 13), // RGBA32F..A16F (G8, GL_OES_texture_float/
+                | (0x3FF << 13) // RGBA32F..A16F (G8, GL_OES_texture_float/
             // GL_OES_texture_half_float, bits 13-22): real support -- see
             // render.rs's texture_wgpu_format.
+                | (1 << 26), // DEPTH_STENCIL (GL_OES_packed_depth_stencil's
+            // texture half): software-only like DEPTH, because every adapter
+            // has a combined depth/stencil format -- `Depth24PlusStencil8`
+            // is core in wgpu, the preferred `Depth32FloatStencil8` merely
+            // optional. Unlike BC1..BC3 this is NOT adapter-gated.
             surffmt_supported: (1 << 1) // R5G6B5
                 | (1 << 2) // R5G6B5_LE -- mandatory floor since spec draft 0.18
                 | (1 << 3) // R5G5B5
@@ -3880,11 +3885,8 @@ mod tests {
 
     #[test]
     fn tex_image_accepts_depth_stencil_when_texfmt_supported_bit_26_is_set() {
-        // The default config deliberately leaves bit 26 clear (like the
-        // BC bits it is an ADAPTER-gated format, which only a real
-        // device's probe can promise), so set it the way one would.
-        let mut c = config(true);
-        c.texfmt_supported |= 1 << proto::TextureFormat::DepthStencil as u32;
+        // Bit 26 is in the default config: DEPTH_STENCIL is software-only
+        // (every adapter has a combined depth/stencil format).
         let words = [
             header(OP_TEX_IMAGE, 9),
             1,
@@ -3897,17 +3899,19 @@ mod tests {
             0,
         ];
         let ring = ring_with(4096, 0, &words);
-        let step = decode_one_with(&ring, 0, 36, c);
+        let step = decode_one_with(&ring, 0, 36, config(true));
         assert!(matches!(step, Step::Command(Command::TexImage { .. })));
     }
 
     #[test]
     fn tex_image_rejects_depth_stencil_without_texfmt_supported_bit_26() {
+        let mut c = config(true);
+        c.texfmt_supported &= !(1 << proto::TextureFormat::DepthStencil as u32);
         let words = [
             header(OP_TEX_IMAGE, 9),
             1,
             0,
-            26, // format: DEPTH_STENCIL, never advertised by the default config
+            26, // format: DEPTH_STENCIL, with its bit cleared
             8,
             8,
             8 * 4,
@@ -3915,7 +3919,7 @@ mod tests {
             0,
         ];
         let ring = ring_with(4096, 0, &words);
-        let step = decode_one_with(&ring, 0, 36, config(true));
+        let step = decode_one_with(&ring, 0, 36, c);
         assert_eq!(step, err(ErrorCode::UnsupportedFormat, 0, false));
     }
 
