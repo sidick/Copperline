@@ -1516,7 +1516,7 @@ impl Context {
                 // depth storage either way. Float/half-float textures
                 // (G8) and compressed textures (G9) are refused the
                 // same way, same reasoning.
-                if fmt == state::TexFormat::Depth || fmt.is_float() || fmt.is_compressed() {
+                if fmt.is_depth_like() || fmt.is_float() || fmt.is_compressed() {
                     self.latch_protocol_error(ErrorCode::BadArg, start);
                     return;
                 }
@@ -1664,7 +1664,7 @@ impl Context {
                 // Depth textures (G8) and compressed textures (G9,
                 // "Compressed textures": no compressed cube-map texture
                 // in version 1) are never a cube-map face.
-                if fmt == state::TexFormat::Depth || fmt.is_compressed() {
+                if fmt.is_depth_like() || fmt.is_compressed() {
                     self.latch_protocol_error(ErrorCode::BadArg, start);
                     return;
                 }

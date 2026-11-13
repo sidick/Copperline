@@ -3879,6 +3879,47 @@ mod tests {
     }
 
     #[test]
+    fn tex_image_accepts_depth_stencil_when_texfmt_supported_bit_26_is_set() {
+        // The default config deliberately leaves bit 26 clear (like the
+        // BC bits it is an ADAPTER-gated format, which only a real
+        // device's probe can promise), so set it the way one would.
+        let mut c = config(true);
+        c.texfmt_supported |= 1 << proto::TextureFormat::DepthStencil as u32;
+        let words = [
+            header(OP_TEX_IMAGE, 9),
+            1,
+            0,
+            26, // format: DEPTH_STENCIL
+            8,
+            8,
+            8 * 4,
+            0x0010_0000,
+            0,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one_with(&ring, 0, 36, c);
+        assert!(matches!(step, Step::Command(Command::TexImage { .. })));
+    }
+
+    #[test]
+    fn tex_image_rejects_depth_stencil_without_texfmt_supported_bit_26() {
+        let words = [
+            header(OP_TEX_IMAGE, 9),
+            1,
+            0,
+            26, // format: DEPTH_STENCIL, never advertised by the default config
+            8,
+            8,
+            8 * 4,
+            0x0010_0000,
+            0,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one_with(&ring, 0, 36, config(true));
+        assert_eq!(step, err(ErrorCode::UnsupportedFormat, 0, false));
+    }
+
+    #[test]
     fn tex_image_rejects_bgra8_without_texfmt_supported_bit_11() {
         let mut c = config(true);
         c.texfmt_supported &= !(1 << proto::TextureFormat::Bgra8 as u32);

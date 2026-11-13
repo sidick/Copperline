@@ -636,6 +636,9 @@ pub enum TexFormat {
     Bc1,
     Bc2,
     Bc3,
+    /// Optional (`TEXFMT_SUPPORTED` bit 26, `GL_OES_packed_depth_stencil`'s
+    /// texture half) -- see `proto::TextureFormat::DepthStencil`.
+    DepthStencil,
 }
 
 impl TexFormat {
@@ -665,8 +668,30 @@ impl TexFormat {
             23 => TexFormat::Bc1,
             24 => TexFormat::Bc2,
             25 => TexFormat::Bc3,
+            26 => TexFormat::DepthStencil,
             _ => return None,
         })
+    }
+
+    /// True for both depth-bearing texture formats: [`Self::Depth`] and
+    /// [`Self::DepthStencil`]. They share storage (the device's combined
+    /// depth/stencil shape), the attachment point they may occupy, and
+    /// every refused operation -- so this is the one predicate each
+    /// "is this a depth texture" guard asks, rather than each guard
+    /// naming `Depth` and silently missing the second format. The only
+    /// place the two are told apart is the one place they genuinely
+    /// differ: whether a stencil aspect is live (see
+    /// [`Self::has_stencil`]).
+    pub fn is_depth_like(self) -> bool {
+        matches!(self, TexFormat::Depth | TexFormat::DepthStencil)
+    }
+
+    /// True only for [`Self::DepthStencil`]: the one depth-bearing format
+    /// whose stencil aspect carries guest-supplied data and is exposed to
+    /// the stencil test. A [`Self::Depth`] texture is backed by the same
+    /// combined storage but never exposes it.
+    pub fn has_stencil(self) -> bool {
+        matches!(self, TexFormat::DepthStencil)
     }
 
     /// True for any of the three `S3TC`/`DXT` block-compressed formats
@@ -2918,7 +2943,7 @@ impl State {
         let is_depth = self
             .texture(id)
             .and_then(|t| t.levels.get(&(0, 0)).copied())
-            .is_some_and(|l| l.format == TexFormat::Depth);
+            .is_some_and(|l| l.format.is_depth_like());
         if is_depth {
             Err(ErrorCode::BadArg)
         } else {
@@ -3705,7 +3730,7 @@ impl State {
             .flatten()
             .and_then(|t| t.levels.get(&(0, 0)).copied())
             .map(|l| l.format);
-        let is_depth = format == Some(TexFormat::Depth);
+        let is_depth = format.is_some_and(TexFormat::is_depth_like);
         let is_non_renderable_float =
             format.is_some_and(|f| f.is_float() && !f.is_colour_renderable_float());
         // G9: none of BC1/BC2/BC3 is ever colour-renderable -- no
@@ -5854,6 +5879,99 @@ mod tests {
         // No level 0 defined yet at all: nothing to refuse.
         s.tex_create(3);
         assert_eq!(s.check_not_depth_texture(3), Ok(()));
+    }
+
+    // -- DEPTH_STENCIL (GL_OES_packed_depth_stencil's texture half) -----
+
+    #[test]
+    fn depth_stencil_decodes_from_wire_value_26_and_depth_like_covers_both() {
+        assert_eq!(TexFormat::from_wire(26), Some(TexFormat::DepthStencil));
+        // The one predicate every "is this a depth texture" guard asks.
+        assert!(TexFormat::Depth.is_depth_like());
+        assert!(TexFormat::DepthStencil.is_depth_like());
+        assert!(!TexFormat::Rgba8.is_depth_like());
+        assert!(!TexFormat::Rgba16F.is_depth_like());
+        assert!(!TexFormat::Bc1.is_depth_like());
+        // Only the packed format exposes a stencil aspect -- the single
+        // place the two depth-bearing formats genuinely differ.
+        assert!(TexFormat::DepthStencil.has_stencil());
+        assert!(!TexFormat::Depth.has_stencil());
+        // 27 is reserved, not silently aliased onto the new format.
+        assert_eq!(TexFormat::from_wire(27), None);
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_accepts_a_depth_stencil_texture_at_depth_stencil() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::DepthStencil, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::DepthStencil,
+                1,
+                0,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            s.framebuffers.get(&1).unwrap().depth_stencil,
+            Some(FramebufferAttachment::Texture { id: 1, level: 0 })
+        );
+    }
+
+    #[test]
+    fn framebuffer_attach_texture_rejects_a_depth_stencil_texture_at_a_colour_point() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::DepthStencil, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        assert_eq!(
+            s.framebuffer_attach_texture(
+                FramebufferTarget::Draw,
+                FramebufferAttachmentPoint::Color(0),
+                1,
+                0,
+            ),
+            Err(ErrorCode::BadArg)
+        );
+    }
+
+    #[test]
+    fn check_not_depth_texture_also_rejects_a_depth_stencil_texture() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::DepthStencil, 32, 32)
+            .unwrap();
+        // This single guard is what refuses TEX_PALETTE, TEX_COPY_IMAGE,
+        // TEX_COPY_SUBIMAGE and TEX_GENERATE_MIPS against the format --
+        // widening it to `is_depth_like` is the whole mechanism, so a
+        // regression to `== Depth` would silently reopen all four.
+        assert_eq!(s.check_not_depth_texture(1), Err(ErrorCode::BadArg));
+    }
+
+    #[test]
+    fn tex_destroy_detaches_a_depth_stencil_texture_from_depth_stencil() {
+        let mut s = state();
+        s.tex_create(1);
+        s.define_tex_level(1, 0, TexFormat::DepthStencil, 32, 32)
+            .unwrap();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.framebuffer_attach_texture(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::DepthStencil,
+            1,
+            0,
+        )
+        .unwrap();
+        s.tex_destroy(1);
+        assert_eq!(s.framebuffers.get(&1).unwrap().depth_stencil, None);
     }
 
     #[test]

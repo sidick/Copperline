@@ -684,6 +684,19 @@ pub enum TextureFormat {
     /// bits compressed alpha, then 64 bits compressed colour). Same
     /// restrictions as [`Self::Bc1`].
     Bc3 = 25,
+    /// Optional (`TEXFMT_SUPPORTED` bit 26, `GL_OES_packed_depth_stencil`'s
+    /// texture half): 24-bit unsigned depth in the high three bytes, then
+    /// an 8-bit stencil value in the low byte, as one big-endian 32-bit
+    /// word -- `GL_UNSIGNED_INT_24_8_OES`'s own packing, so a guest passes
+    /// a client buffer through unconverted. Depth is `0` = near,
+    /// `0xFF_FFFF` = far, and deliberately NOT [`Self::Depth`]'s 32-bit
+    /// layout. Follows `Depth`'s rules in every respect except one: both
+    /// aspects are live, so the stencil test runs against the texture's
+    /// stencil when it is attached at `DEPTH_STENCIL_ATTACHMENT`.
+    /// Unlike every other optional format, bit 26 depends on the host
+    /// ADAPTER (a stencil aspect is absent on hardware with no combined
+    /// depth/stencil format) rather than on the implementation alone.
+    DepthStencil = 26,
 }
 
 impl TryFrom<u32> for TextureFormat {
@@ -716,6 +729,7 @@ impl TryFrom<u32> for TextureFormat {
             23 => TextureFormat::Bc1,
             24 => TextureFormat::Bc2,
             25 => TextureFormat::Bc3,
+            26 => TextureFormat::DepthStencil,
             _ => return Err(()),
         })
     }

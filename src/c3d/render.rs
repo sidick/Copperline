@@ -1048,8 +1048,8 @@ pub fn convert_texel_to_rgba8(fmt: TexFormat, src: &[u8]) -> Option<[u8; 4]> {
             }
             [src[2], src[1], src[0], src[3]] // B,G,R,A -> R,G,B,A
         }
-        TexFormat::Depth => unreachable!(
-            "a DEPTH-format texture is never normalized through the \
+        TexFormat::Depth | TexFormat::DepthStencil => unreachable!(
+            "a DEPTH/DEPTH_STENCIL-format texture is never normalized through the \
              always-RGBA8 colour pipeline -- op_tex_image/op_tex_subimage \
              route it to their own depth-specific upload path instead"
         ),
@@ -1114,7 +1114,7 @@ fn expand4(v: u16) -> u8 {
 /// [`gpu_bytes_per_texel`] for that).
 pub fn tex_format_bytes_per_pixel(fmt: TexFormat) -> usize {
     match fmt {
-        TexFormat::Rgba8 | TexFormat::Bgra8 | TexFormat::Depth => 4,
+        TexFormat::Rgba8 | TexFormat::Bgra8 | TexFormat::Depth | TexFormat::DepthStencil => 4,
         TexFormat::Rgb8 => 3,
         TexFormat::Rgb565 | TexFormat::Rgba4444 | TexFormat::Rgba5551 | TexFormat::La8 => 2,
         TexFormat::L8 | TexFormat::A8 | TexFormat::I8 => 1,
@@ -1172,9 +1172,10 @@ pub fn texture_wgpu_format(fmt: TexFormat) -> wgpu::TextureFormat {
         TexFormat::Bc1 => wgpu::TextureFormat::Bc1RgbaUnorm,
         TexFormat::Bc2 => wgpu::TextureFormat::Bc2RgbaUnorm,
         TexFormat::Bc3 => wgpu::TextureFormat::Bc3RgbaUnorm,
-        TexFormat::Depth => unreachable!(
-            "a DEPTH-format texture never reaches texture_wgpu_format -- it has its own \
-             separate storage, texture_depth, outside this always-RGBA colour-texture path"
+        TexFormat::Depth | TexFormat::DepthStencil => unreachable!(
+            "a DEPTH/DEPTH_STENCIL-format texture never reaches texture_wgpu_format -- it has \
+             its own separate storage, texture_depth, outside this always-RGBA colour-texture \
+             path"
         ),
         _ => INTERNAL_COLOR_FORMAT,
     }
@@ -3526,6 +3527,50 @@ fn decode_wire_depth(
     Ok(out)
 }
 
+/// [`decode_wire_depth`]'s sibling for `DEPTH_STENCIL` (`TEXFMT_SUPPORTED`
+/// bit 26): splits each big-endian 32-bit texel word into its 24-bit depth
+/// and 8-bit stencil, `DDDDDDDD DDDDDDDD DDDDDDDD SSSSSSSS` --
+/// `GL_UNSIGNED_INT_24_8_OES`'s own packing, so a guest's client buffer
+/// arrives unconverted.
+///
+/// Returns `(depths, stencils)`, both `width * height` long and in the
+/// same row-major order. Depth is normalised by `0xFF_FFFF` (the largest
+/// 24-bit value), not `u32::MAX`: dividing by the 32-bit maximum would
+/// leave a full-scale depth at 1/256th short of far.
+fn decode_wire_depth_stencil(
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    data: Ref,
+    mem: &mut dyn Memory,
+    op_name: &'static str,
+) -> Result<(Vec<f32>, Vec<u8>), RenderError> {
+    let bpp = 4u32;
+    let needed = (row_bytes.max(bpp * width) as usize) * height as usize;
+    let loc = MemLoc::from_ref(data);
+    let src = mem
+        .read(loc, needed)
+        .ok_or_else(|| RenderError::BadMemory(format!("{op_name} ref at {loc:?}")))?;
+
+    let texels = (width * height) as usize;
+    let mut depths = vec![0f32; texels];
+    let mut stencils = vec![0u8; texels];
+    for row in 0..height {
+        let row_start = row as usize * row_bytes as usize;
+        for col in 0..width {
+            let texel_start = row_start + col as usize * bpp as usize;
+            let word = src
+                .get(texel_start..texel_start + 4)
+                .map(|s| u32::from_be_bytes(*<&[u8; 4]>::try_from(s).expect("4-byte slice")))
+                .ok_or(RenderError::ShortPayload(op_name))?;
+            let at = (row * width + col) as usize;
+            depths[at] = ((word >> 8) as f64 / 16_777_215.0) as f32;
+            stencils[at] = (word & 0xFF) as u8;
+        }
+    }
+    Ok((depths, stencils))
+}
+
 /// Writes `data` (tightly packed at `bytes_per_texel` -- `4` for
 /// `Rgba8Unorm`, `8`/`16` for a G8 float/half-float texture, see
 /// [`gpu_bytes_per_texel`] -- `w`x`h`) into `texture` at `level`, array
@@ -4470,6 +4515,27 @@ fn select_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), RenderError> {
 pub fn probe_bc_compression_supported() -> bool {
     select_adapter()
         .map(|(_, a)| a.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC))
+        .unwrap_or(false)
+}
+
+/// `GL_OES_packed_depth_stencil`'s texture half: whether this host's real
+/// adapter supports `wgpu::Features::DEPTH32FLOAT_STENCIL8`, i.e. has a
+/// combined depth/stencil format with a stencil aspect at all.
+/// `board.rs` calls this once, eagerly, for the same reason
+/// [`probe_bc_compression_supported`] is -- `TEXFMT_SUPPORTED` bit 26 must
+/// be honest from a guest's very first register read.
+///
+/// Like BC, and unlike every other optional texture format, this depends
+/// on the host ADAPTER rather than on this implementation: where the
+/// feature is missing [`Renderer::new`] falls back to a depth-only format
+/// (`depth_format`), which has no stencil aspect for a `DEPTH_STENCIL`
+/// texture to carry. Advertising the format there would be a promise the
+/// device cannot keep, so the bit is simply not set and the guest never
+/// advertises the extension. Any failure to find an adapter degrades to
+/// `false`, matching [`probe_bc_compression_supported`].
+pub fn probe_depth_stencil_supported() -> bool {
+    select_adapter()
+        .map(|(_, a)| a.features().contains(wgpu::Features::DEPTH32FLOAT_STENCIL8))
         .unwrap_or(false)
 }
 
@@ -8328,6 +8394,18 @@ impl Renderer {
             let depths = decode_wire_depth(width, height, row_bytes, data, mem, "TEX_IMAGE")?;
             return self.write_depth_texture_level(namespace, id, 0, 0, width, height, &depths);
         }
+        if format == TexFormat::DepthStencil {
+            // `GL_OES_packed_depth_stencil`'s texture half: same combined
+            // storage a `DEPTH` texture already uses, with the stencil
+            // aspect now carrying the guest's own values. dispatch.rs
+            // validates exactly as it does for `DEPTH` (not a cube
+            // object, level 0).
+            let (depths, stencils) =
+                decode_wire_depth_stencil(width, height, row_bytes, data, mem, "TEX_IMAGE")?;
+            return self.write_depth_stencil_texture_level(
+                namespace, id, 0, 0, width, height, &depths, &stencils,
+            );
+        }
         if format.is_float() {
             // G8, float/half-float textures: straight to the GPU's own
             // native byte layout, no palette involved (never indexed --
@@ -8447,6 +8525,117 @@ impl Renderer {
         };
         self.upload_depth_texture_full(namespace, id, full_w, full_h, &full_depths)?;
         self.refresh_depth_sample_copy(namespace, id)
+    }
+
+    /// [`Self::write_depth_texture_level`]'s counterpart for a
+    /// `DEPTH_STENCIL`-format texture: writes `depths` through the same
+    /// path, then `stencils` into the stencil aspect.
+    ///
+    /// The two halves need different TECHNIQUES, but the same SHAPE. `wgpu`
+    /// forbids a copy-to on the depth aspect of every depth format in
+    /// play here, hence [`DEPTH_UPLOAD_WGSL`]'s `@builtin(frag_depth)`
+    /// pass -- and WGSL has NO builtin that writes stencil, so that trick
+    /// cannot generalise. It does not need to: a plain
+    /// `Queue::write_texture` with aspect `StencilOnly` is permitted on a
+    /// combined format (`a_stencil_only_write_texture_round_trips_on_a_
+    /// combined_format`), including for a row that is not 256-byte
+    /// aligned -- legal for `write_texture`, which pads internally, unlike
+    /// an encoder copy. No shader needed.
+    ///
+    /// What that does NOT buy is a sub-rectangle write. `wgpu` validates
+    /// "Partial copy ... is not supported for the Destination texture
+    /// format Depth32FloatStencil8": a copy into ANY depth/stencil format
+    /// must cover the whole subresource. That is the same restriction that
+    /// makes the depth half read-modify-write, and it was missed by this
+    /// function's first version, whose experiment happened to write a whole
+    /// texture. So a sub-rectangle stencil write reads the existing full
+    /// stencil back, splices the patch in on the CPU, and writes the whole
+    /// aspect again -- the identical trade [`Self::write_depth_texture_level`]
+    /// already makes (more CPU work, simpler GPU-side code).
+    ///
+    /// Depth first, then stencil, deliberately. The depth upload is what
+    /// creates (or, on a size change, recreates and so zeroes) the combined
+    /// texture, so the stencil must land after it or a recreate would
+    /// wipe it. The upload pass runs with `stencil_ops: None`, which leaves
+    /// an existing stencil aspect untouched, so a depth-only update of an
+    /// already-populated texture does not disturb its stencil either.
+    #[allow(clippy::too_many_arguments)]
+    fn write_depth_stencil_texture_level(
+        &mut self,
+        namespace: Namespace,
+        id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        depths: &[f32],
+        stencils: &[u8],
+    ) -> Result<(), RenderError> {
+        self.write_depth_texture_level(namespace, id, x, y, width, height, depths)?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        // A combined format is required for a stencil aspect to exist at
+        // all. On an adapter that fell back to a depth-only format the
+        // texel cannot hold stencil, and TEXFMT_SUPPORTED bit 26 is not
+        // advertised there, so the guest never asks -- this is the
+        // defensive end of that contract rather than a reachable path.
+        if self.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
+            return Err(RenderError::Unimplemented(
+                "DEPTH_STENCIL texture upload on an adapter without combined depth/stencil storage",
+            ));
+        }
+        let (texture, full_w, full_h) = {
+            let (t, w, h) = self
+                .texture_depth
+                .get(&(namespace, id))
+                .ok_or(RenderError::UnknownObject("texture", id))?;
+            (t, *w, *h)
+        };
+
+        let whole = x == 0 && y == 0 && width == full_w && height == full_h;
+        let full_stencil: Vec<u8> = if whole {
+            stencils.to_vec()
+        } else {
+            let mut full = self.copy_texture_rect_to_cpu_aspect(
+                texture,
+                0,
+                0,
+                0,
+                full_w,
+                full_h,
+                wgpu::TextureAspect::StencilOnly,
+                1,
+            )?;
+            for row in 0..height {
+                let dst = ((y + row) * full_w + x) as usize;
+                let src = (row * width) as usize;
+                full[dst..dst + width as usize]
+                    .copy_from_slice(&stencils[src..src + width as usize]);
+            }
+            full
+        };
+
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::StencilOnly,
+            },
+            &full_stencil,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(full_w),
+                rows_per_image: Some(full_h),
+            },
+            wgpu::Extent3d {
+                width: full_w,
+                height: full_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
     }
 
     /// The read half of [`Self::write_depth_texture_level`]'s sub-
@@ -8610,6 +8799,13 @@ impl Renderer {
         if format == TexFormat::Depth {
             let depths = decode_wire_depth(width, height, row_bytes, data, mem, "TEX_SUBIMAGE")?;
             return self.write_depth_texture_level(namespace, id, x, y, width, height, &depths);
+        }
+        if format == TexFormat::DepthStencil {
+            let (depths, stencils) =
+                decode_wire_depth_stencil(width, height, row_bytes, data, mem, "TEX_SUBIMAGE")?;
+            return self.write_depth_stencil_texture_level(
+                namespace, id, x, y, width, height, &depths, &stencils,
+            );
         }
 
         if format.is_float() {
@@ -13010,6 +13206,38 @@ mod tests {
             &super::super::ring::DeviceConfig::default(),
             &mut out,
         );
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        assert_eq!(
+            ctx.state.gl_error(),
+            state::GL_NO_ERROR,
+            "unexpected GL error"
+        );
+        let errs = renderer.execute(&out, mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+    }
+
+    /// [`submit_commands_ctx`] with extra `TEXFMT_SUPPORTED` bits set in
+    /// the device config -- the way a real device would report an
+    /// adapter-gated optional format (`BC1`..`BC3`, `DEPTH_STENCIL`) once
+    /// its probe confirms support. `DeviceConfig::default()` deliberately
+    /// leaves those bits clear (a default config must not promise what
+    /// only a real adapter can), so a test exercising one has to set it
+    /// itself, exactly as the BC1 test does inline.
+    fn submit_commands_ctx_with_texfmt(
+        ctx: &mut super::super::dispatch::Context,
+        renderer: &mut Renderer,
+        mem: &mut TestMemory,
+        commands: &[Vec<u8>],
+        extra_texfmt_bits: u32,
+    ) {
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        ctx.ring_head = 0;
+        let mut out = Vec::new();
+        let mut config = super::super::ring::DeviceConfig::default();
+        config.texfmt_supported |= extra_texfmt_bits;
+        ctx.submit(&ring, total, &config, &mut out);
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         assert_eq!(
             ctx.state.gl_error(),
@@ -21536,6 +21764,377 @@ mod tests {
             "the refused draw must leave the cleared blue surface \
              untouched: {pixels:?}"
         );
+    }
+
+    /// The de-risking experiment for packed depth/stencil texture upload:
+    /// can a combined depth/stencil texture's STENCIL aspect be written
+    /// with a plain `Queue::write_texture` (aspect `StencilOnly`)?
+    ///
+    /// This matters because the depth half genuinely cannot -- wgpu
+    /// forbids copy-to on the depth aspect of every depth format here,
+    /// which is why `upload_depth_texture_full` needs a fullscreen-
+    /// triangle pass writing `@builtin(frag_depth)`. There is NO
+    /// equivalent builtin for stencil (nothing in WGSL writes it), so
+    /// if `StencilOnly` write_texture failed in practice there would be
+    /// no fallback technique at all. wgpu's validation permits it, but
+    /// the depth path's own doc comment records that its restriction was
+    /// "confirmed empirically", so this is confirmed the same way rather
+    /// than trusted from reading validation code.
+    ///
+    /// Round-trips a distinctive per-texel pattern (not a constant, so a
+    /// stride or row-order error would show) through write then readback.
+    #[test]
+    fn a_stencil_only_write_texture_round_trips_on_a_combined_format() {
+        let renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        if renderer.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
+            eprintln!(
+                "skipping: this adapter has no combined depth/stencil format \
+                 (fell back to {:?}), so there is no stencil aspect to write",
+                renderer.depth_format
+            );
+            return;
+        }
+
+        const W: u32 = 8;
+        const H: u32 = 4;
+        let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stencil write experiment"),
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: renderer.depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        // 8 texels * 1 byte = 8 bytes/row, which is NOT a multiple of
+        // wgpu's 256-byte COPY_BYTES_PER_ROW_ALIGNMENT -- legal for
+        // `Queue::write_texture` (which pads internally), unlike a
+        // command-encoder copy, and worth proving rather than assuming.
+        let pattern: Vec<u8> = (0..W * H).map(|i| (i * 7 + 3) as u8).collect();
+        renderer.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::StencilOnly,
+            },
+            &pattern,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W),
+                rows_per_image: Some(H),
+            },
+            wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let back = renderer
+            .copy_texture_rect_to_cpu_aspect(
+                &texture,
+                0,
+                0,
+                0,
+                W,
+                H,
+                wgpu::TextureAspect::StencilOnly,
+                1,
+            )
+            .expect("stencil readback must work on a combined format");
+        assert_eq!(
+            back, pattern,
+            "a StencilOnly write_texture must round-trip exactly through \
+             a StencilOnly readback"
+        );
+    }
+
+    // ---- DEPTH_STENCIL (GL_OES_packed_depth_stencil's texture half) ----
+
+    /// Shared setup for the two `DEPTH_STENCIL` tests: a 4x4 packed
+    /// depth/stencil texture uploaded from `stencil_at(col, row)` with
+    /// depth `far` everywhere, attached at `DEPTH_STENCIL_ATTACHMENT` of a
+    /// framebuffer with a 4x4 colour renderbuffer, and a program that fills
+    /// the whole target solid red.
+    ///
+    /// Returns the live pieces plus the fully-covering quad's ref, so each
+    /// test then drives the stencil test with whatever reference values it
+    /// wants and reads the colour back.
+    struct PackedFixture {
+        renderer: Renderer,
+        ctx: super::super::dispatch::Context,
+        mem: TestMemory,
+    }
+
+    const PACKED_A8R8G8B8: u32 = 5;
+    const PACKED_DEPTH_STENCIL: u32 = 26; // TexFormat::DepthStencil's wire value.
+    const PACKED_FRAMEBUFFER_BOTH: u32 = 0x8D40;
+    const PACKED_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+    const PACKED_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+    const PACKED_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
+    const PACKED_GL_EQUAL: u32 = 0x0202;
+    const PACKED_GL_STENCIL_TEST: u32 = 0x0B90;
+
+    fn packed_word(depth24: u32, stencil: u8) -> [u8; 4] {
+        ((depth24 << 8) | stencil as u32).to_be_bytes()
+    }
+
+    fn packed_fixture(stencil_at: impl Fn(u32, u32) -> u8) -> Option<PackedFixture> {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return None;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        if renderer.depth_format != INTERNAL_DEPTH_STENCIL_FORMAT {
+            eprintln!(
+                "skipping: this adapter has no combined depth/stencil format, so \
+                 TEXFMT_SUPPORTED bit 26 would not be advertised here"
+            );
+            return None;
+        }
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        // Depth at the far plane everywhere; only the stencil varies, so
+        // any behaviour difference between positions is the stencil's.
+        let mut texels = Vec::with_capacity(16 * 4);
+        for row in 0..4u32 {
+            for col in 0..4u32 {
+                texels.extend_from_slice(&packed_word(0xFF_FFFF, stencil_at(col, row)));
+            }
+        }
+
+        let (a_vs, a_fs, a_verts, a_tex) = (0x1000u32, 0x1100u32, 0x2000u32, 0x2200u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs);
+        mem.write(MemLoc::Aperture(a_fs), fs);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        mem.write(MemLoc::Aperture(a_tex), &texels);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let setup = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, PACKED_DEPTH_STENCIL, 4, 4, 16, a_tex, 64],
+            ),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            // Bound at the combined target so READ_PIXELS (which reads
+            // the READ binding) sees this framebuffer's colour.
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[PACKED_FRAMEBUFFER_BOTH, 1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_RENDERBUFFER_STORAGE_COLOR,
+                &[1, 4, 4, PACKED_A8R8G8B8],
+            ),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[PACKED_DRAW_FRAMEBUFFER, PACKED_COLOR_ATTACHMENT0, 1],
+            ),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[PACKED_DRAW_FRAMEBUFFER, PACKED_DEPTH_STENCIL_ATTACHMENT, 1, 0],
+            ),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VIEWPORT, &[0, 0, 4, 4]),
+            cmd(proto::OP_ENABLE, &[PACKED_GL_STENCIL_TEST]),
+            // READ_PIXELS unconditionally resolves the draw surface first.
+            cmd(proto::OP_SURFACE_DEFINE, &[8, 4, 4, 16, PACKED_A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[8]),
+        ];
+        submit_commands_ctx_with_texfmt(
+            &mut ctx,
+            &mut renderer,
+            &mut mem,
+            &setup,
+            1 << PACKED_DEPTH_STENCIL,
+        );
+        Some(PackedFixture { renderer, ctx, mem })
+    }
+
+    /// Clears the colour to black, draws the red quad with
+    /// `STENCIL_FUNC(EQUAL, reference, 0xFF)`, and returns the 4x4 colour
+    /// as `[r, g, b, a]` texels in row-major order. Red wherever the
+    /// attachment's stencil equalled `reference`; black elsewhere.
+    fn packed_equal_pass(f: &mut PackedFixture, reference: u32) -> Vec<[u8; 4]> {
+        let dest = 0x4000u32;
+        let commands = vec![
+            // CLEAR's mask is COLOR only: it must not also clear the
+            // stencil, which is the very thing under test.
+            cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 0.0, 1.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_STENCIL_FUNC, &[PACKED_GL_EQUAL, reference, 0xFF]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
+            cmd(
+                proto::OP_READ_PIXELS,
+                &[0, 0, 4, 4, PACKED_A8R8G8B8, 16, 0, dest, 64],
+            ),
+        ];
+        submit_commands_ctx_with_texfmt(
+            &mut f.ctx,
+            &mut f.renderer,
+            &mut f.mem,
+            &commands,
+            1 << PACKED_DEPTH_STENCIL,
+        );
+        let raw = f.mem.read(MemLoc::Aperture(dest), 64).unwrap().to_vec();
+        raw.chunks(4)
+            // A8R8G8B8 is stored A, R, G, B.
+            .map(|p| [p[1], p[2], p[3], p[0]])
+            .collect()
+    }
+
+    /// The one behaviour `DEPTH_STENCIL` adds over `DEPTH`: the stencil
+    /// test runs against the stencil values the GUEST UPLOADED.
+    ///
+    /// A `DEPTH` texture is backed by the identical combined storage but
+    /// never exposes stencil, so a pass here proves the new format is
+    /// doing something a `DEPTH` texture cannot, not merely that it
+    /// uploads without error. The left two columns carry stencil `1`, the
+    /// right two stencil `2`, and the same texture is tested against each
+    /// reference in turn -- so a stencil that was ignored, zeroed, or
+    /// constant could not satisfy both halves.
+    #[test]
+    fn a_depth_stencil_texture_stencil_test_honours_uploaded_stencil_values() {
+        let Some(mut f) = packed_fixture(|col, _row| if col < 2 { 1 } else { 2 }) else {
+            return;
+        };
+
+        let eq1 = packed_equal_pass(&mut f, 1);
+        let eq2 = packed_equal_pass(&mut f, 2);
+        let eq9 = packed_equal_pass(&mut f, 9);
+
+        for row in 0..4usize {
+            for col in 0..4usize {
+                let at = row * 4 + col;
+                let (want1, want2): ([u8; 4], [u8; 4]) = if col < 2 {
+                    ([255, 0, 0, 255], [0, 0, 0, 255])
+                } else {
+                    ([0, 0, 0, 255], [255, 0, 0, 255])
+                };
+                assert_eq!(
+                    eq1[at], want1,
+                    "EQUAL 1 at ({col},{row}): red only where the uploaded stencil was 1"
+                );
+                assert_eq!(
+                    eq2[at], want2,
+                    "EQUAL 2 at ({col},{row}): red only where the uploaded stencil was 2"
+                );
+                assert_eq!(
+                    eq9[at],
+                    [0, 0, 0, 255],
+                    "EQUAL 9 at ({col},{row}): no texel carries stencil 9, so nothing may draw"
+                );
+            }
+        }
+    }
+
+    /// `TEX_SUBIMAGE` on a `DEPTH_STENCIL` texture writes a sub-rectangle
+    /// of BOTH aspects -- and must leave the stencil outside it alone.
+    ///
+    /// That second clause is the real hazard: the depth half of an upload
+    /// is a read-modify-write of the WHOLE depth texture through a
+    /// fullscreen pass, so a sub-rectangle update only keeps the
+    /// surrounding stencil if that pass genuinely leaves the stencil
+    /// aspect untouched. The base texture is stencil `1` everywhere; a 2x2
+    /// patch at (1,1) becomes `7`; EQUAL 7 must light exactly that patch
+    /// and EQUAL 1 must light exactly its complement.
+    #[test]
+    fn a_depth_stencil_subimage_writes_only_its_rectangle_and_preserves_the_rest() {
+        let Some(mut f) = packed_fixture(|_, _| 1) else {
+            return;
+        };
+
+        let a_patch = 0x2400u32;
+        let mut patch = Vec::new();
+        for _ in 0..4 {
+            patch.extend_from_slice(&packed_word(0xFF_FFFF, 7));
+        }
+        f.mem.write(MemLoc::Aperture(a_patch), &patch);
+        submit_commands_ctx_with_texfmt(
+            &mut f.ctx,
+            &mut f.renderer,
+            &mut f.mem,
+            &[cmd(
+                proto::OP_TEX_SUBIMAGE,
+                // id, level, x, y, width, height, format, row_bytes, ref
+                &[1, 0, 1, 1, 2, 2, PACKED_DEPTH_STENCIL, 8, a_patch, 16],
+            )],
+            1 << PACKED_DEPTH_STENCIL,
+        );
+
+        let eq7 = packed_equal_pass(&mut f, 7);
+        let eq1 = packed_equal_pass(&mut f, 1);
+        for row in 0..4usize {
+            for col in 0..4usize {
+                let at = row * 4 + col;
+                let in_patch = (1..3).contains(&col) && (1..3).contains(&row);
+                let (want7, want1): ([u8; 4], [u8; 4]) = if in_patch {
+                    ([255, 0, 0, 255], [0, 0, 0, 255])
+                } else {
+                    ([0, 0, 0, 255], [255, 0, 0, 255])
+                };
+                assert_eq!(
+                    eq7[at], want7,
+                    "EQUAL 7 at ({col},{row}): only the sub-image patch may carry the new stencil"
+                );
+                assert_eq!(
+                    eq1[at], want1,
+                    "EQUAL 1 at ({col},{row}): stencil outside the patch must have survived \
+                     the depth half's whole-texture read-modify-write pass"
+                );
+            }
+        }
     }
 
     #[test]
