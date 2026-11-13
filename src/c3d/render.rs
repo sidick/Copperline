@@ -3026,6 +3026,72 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// A resolved depth/stencil attachment -- see
+/// [`Renderer::resolve_depth_stencil`].
+struct DepthStencilTarget {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    /// `0` for single-sample (the default framebuffer, a texture, or a
+    /// plain renderbuffer); the sample count for a multisample renderbuffer.
+    samples: u32,
+    /// `Some(id)` when the attachment is a `DEPTH`/`DEPTH_STENCIL` texture
+    /// object, whose ordinary RGBA8 sampling copy must be refreshed after
+    /// anything writes it ([`Renderer::refresh_depth_sample_copy`]).
+    texture_id: Option<u32>,
+}
+
+/// `BLIT_FRAMEBUFFER`'s single-sample depth plane: a full-screen triangle
+/// whose fragment shader writes `@builtin(frag_depth)` from a nearest-
+/// neighbour lookup into the source's depth aspect, scissored to the
+/// destination rectangle. Handles any rectangle, scale and flip -- which a
+/// `copy_texture_to_texture` cannot (`wgpu` allows only a whole-
+/// subresource copy of a depth/stencil format, and never scales) and
+/// which is also why the stencil plane is a CPU pass ([`Renderer::
+/// blit_stencil_cpu`]): WGSL has no builtin that writes stencil.
+///
+/// `src` is `(x, y, w, h)` of the clamped source rectangle, `dst` the same
+/// for the destination, `flip` `(flip_x, flip_y, 0, 0)`. A destination
+/// pixel `i` (rectangle-relative) reads source `(2i + 1) * sw / (2 * dw)`
+/// -- the pixel-centre nearest mapping, reversed within the rectangle when
+/// flipped -- matching [`Renderer::cpu_blit_color`]'s own `(ox + 0.5) / dw`.
+const DEPTH_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src_depth: texture_depth_2d;
+struct Params {
+    src: vec4<i32>,
+    dst: vec4<i32>,
+    flip: vec4<i32>,
+};
+@group(0) @binding(1) var<uniform> p: Params;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(corners[idx], 0.0, 1.0);
+}
+
+fn map_axis(i: i32, dst_len: i32, src_len: i32, flip: i32) -> i32 {
+    let m = ((2 * i + 1) * src_len) / (2 * dst_len);
+    if (flip != 0) {
+        return src_len - 1 - m;
+    }
+    return m;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let i = i32(pos.x) - p.dst.x;
+    let j = i32(pos.y) - p.dst.y;
+    let sx = p.src.x + map_axis(i, p.dst.z, p.src.z, p.flip.x);
+    let sy = p.src.y + map_axis(j, p.dst.w, p.src.w, p.flip.y);
+    return textureLoad(src_depth, vec2<i32>(sx, sy), 0);
+}
+"#;
+
 /// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8): a
 /// full-screen-triangle pass writing `@builtin(frag_depth)` from an
 /// ordinary (non-depth-format) `R32Float` source texture -- see
@@ -3784,6 +3850,10 @@ pub struct Renderer {
     /// readback for a depth aspect `wgpu` will not copy out directly.
     bind_group_layout_depth_read: wgpu::BindGroupLayout,
     depth_read_pipeline: wgpu::RenderPipeline,
+    /// [`DEPTH_BLIT_WGSL`]'s layout and pipeline -- `BLIT_FRAMEBUFFER`'s
+    /// single-sample depth plane.
+    bind_group_layout_depth_blit: wgpu::BindGroupLayout,
+    depth_blit_pipeline: wgpu::RenderPipeline,
     /// `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture (G8)
     /// -- see [`DEPTH_UPLOAD_WGSL`]'s doc comment and [`Renderer::
     /// write_depth_texture_level`].
@@ -4788,6 +4858,71 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             });
+        // The single-sample depth blit -- see [`DEPTH_BLIT_WGSL`].
+        let bind_group_layout_depth_blit =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("c3d depth-blit bind group layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let depth_blit_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("c3d depth-blit pipeline layout"),
+                bind_group_layouts: &[Some(&bind_group_layout_depth_blit)],
+                immediate_size: 0,
+            });
+        let depth_blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("c3d depth-blit shader"),
+            source: wgpu::ShaderSource::Wgsl(DEPTH_BLIT_WGSL.into()),
+        });
+        let depth_blit_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("c3d depth-blit pipeline"),
+                layout: Some(&depth_blit_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &depth_blit_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_blit_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
         // `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture
         // (G8) -- see [`DEPTH_UPLOAD_WGSL`]'s doc comment.
         // `filterable: false`: `R32Float` (the throwaway upload
@@ -5023,6 +5158,8 @@ impl Renderer {
             depth_resolve_pipeline,
             bind_group_layout_depth_read,
             depth_read_pipeline,
+            bind_group_layout_depth_blit,
+            depth_blit_pipeline,
             bind_group_layout_depth_upload,
             depth_upload_pipeline,
             surfaces: HashMap::new(),
@@ -7441,26 +7578,37 @@ impl Renderer {
         Ok(())
     }
 
-    /// `BLIT_FRAMEBUFFER`'s depth/stencil plane. Two mechanisms:
+    /// `BLIT_FRAMEBUFFER`'s depth/stencil planes, between any two
+    /// depth/stencil attachments -- a renderbuffer, a `DEPTH`/
+    /// `DEPTH_STENCIL` **texture**, or the default framebuffer's own
+    /// surface depth. (Textures were a deliberate G8 gap: the resolvers
+    /// only understood renderbuffers, so a texture attachment fell
+    /// through as "nothing attached" and the mask bit was silently dropped
+    /// even though a buffer plainly existed.)
     ///
-    /// - non-multisample source: a same-size `copy_texture_to_texture`
-    ///   (no filter applies to depth/stencil, and dispatch-time
-    ///   validation already requires same-size/unflipped whenever either
-    ///   side is multisample, which a non-multisample source need not be,
-    ///   but this draft doesn't implement a scaled/flipped depth/stencil
-    ///   resample either -- silently skipped if the rect doesn't match).
-    /// - multisample source: [`Self::resolve_multisample_depth`] forwards
-    ///   sample index `0`'s *depth* value (GL's own "never averaged"
-    ///   resolve rule) via a dedicated pass, writing only the depth
-    ///   aspect (`stencil_ops: None` in the render pass -- the
-    ///   destination's existing stencil content is left untouched).
-    ///   Stencil cannot be forwarded this way (no WGSL fragment-shader
-    ///   builtin writes a stencil value); dispatch-time validation
-    ///   already rejects `STENCIL_BUFFER_BIT` against a multisample
-    ///   source outright (`GL_INVALID_OPERATION`, whole call aborted), so
-    ///   `mask`'s stencil bit is never actually set here when
-    ///   `src_samples > 1` -- `depth_requested` is the only bit this
-    ///   branch needs to check.
+    /// Three mechanisms, chosen by what `wgpu` will actually do:
+    ///
+    /// - **multisample source**: [`Self::resolve_multisample_depth`]
+    ///   forwards sample `0`'s depth (GL's "never averaged" rule).
+    ///   Stencil cannot be forwarded this way, so dispatch-time
+    ///   validation already rejects `STENCIL_BUFFER_BIT` against a
+    ///   multisample source.
+    /// - **whole texture, both planes, same size, unscaled**: one
+    ///   `copy_texture_to_texture`. That is the ONLY case `wgpu` permits
+    ///   for a depth/stencil format -- it forbids a partial copy, and the
+    ///   old unconditional copy here would have been a validation panic
+    ///   for any sub-rectangle (renderbuffers included).
+    /// - **everything else** (a sub-rectangle, a scale, a flip, or only
+    ///   one plane): depth through [`DEPTH_BLIT_WGSL`]'s scissored
+    ///   `frag_depth` pass, stencil through [`Self::blit_stencil_cpu`]
+    ///   (WGSL cannot write stencil). Both are nearest-neighbour, which
+    ///   is all GL permits for depth/stencil. This also fixes `mask`
+    ///   being ignored: a `DEPTH_BUFFER_BIT`-only blit used to copy
+    ///   stencil too.
+    ///
+    /// A texture destination's RGBA8 sampling copy
+    /// ([`Self::refresh_depth_sample_copy`]) is refreshed afterwards, or a
+    /// later `sampler2D` would read the stale pre-blit values.
     #[allow(clippy::too_many_arguments)]
     fn blit_depth_stencil(
         &mut self,
@@ -7480,50 +7628,251 @@ impl Renderer {
         // framebuffer is complete but simply has no depth/stencil to
         // copy" case -- real GL silently drops the mask bit for a
         // buffer that doesn't exist, rather than erroring).
-        let Some((src_w, src_h, src_tex, src_samples)) =
-            self.resolve_depth_stencil_source(state)?
-        else {
+        let Some(src) = self.resolve_depth_stencil(state, false)? else {
             return Ok(());
         };
-        let Some((dst_w, dst_h, dst_tex, dst_samples)) =
-            self.resolve_depth_stencil_destination(state)?
-        else {
+        let Some(dst) = self.resolve_depth_stencil(state, true)? else {
             return Ok(());
         };
-        let same_rect =
-            (src_x1 - src_x0) == (dst_x1 - dst_x0) && (src_y1 - src_y0) == (dst_y1 - dst_y0);
-        if !same_rect {
-            // A scaled/flipped depth/stencil blit is not implemented in
-            // this draft; dispatch-time validation already requires
-            // same-size/unflipped whenever either side is multisample,
-            // so this is only reached for two non-multisample sides,
-            // where a scale/flip is otherwise legal GL but unimplemented
-            // here -- silently skipped.
+        let sx = src_x0.min(src_x1).clamp(0, src.width as i32) as u32;
+        let sy = src_y0.min(src_y1).clamp(0, src.height as i32) as u32;
+        let sw = (src_x0.max(src_x1).clamp(0, src.width as i32) as u32).saturating_sub(sx);
+        let sh = (src_y0.max(src_y1).clamp(0, src.height as i32) as u32).saturating_sub(sy);
+        let dx = dst_x0.min(dst_x1).clamp(0, dst.width as i32) as u32;
+        let dy = dst_y0.min(dst_y1).clamp(0, dst.height as i32) as u32;
+        let dw = (dst_x0.max(dst_x1).clamp(0, dst.width as i32) as u32).saturating_sub(dx);
+        let dh = (dst_y0.max(dst_y1).clamp(0, dst.height as i32) as u32).saturating_sub(dy);
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
             return Ok(());
         }
-        let sx = src_x0.min(src_x1).clamp(0, src_w as i32) as u32;
-        let sy = src_y0.min(src_y1).clamp(0, src_h as i32) as u32;
-        let w = (src_x0.max(src_x1).clamp(0, src_w as i32) as u32).saturating_sub(sx);
-        let h = (src_y0.max(src_y1).clamp(0, src_h as i32) as u32).saturating_sub(sy);
-        let dx = dst_x0.min(dst_x1).clamp(0, dst_w as i32) as u32;
-        let dy = dst_y0.min(dst_y1).clamp(0, dst_h as i32) as u32;
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        if src_samples > 1 {
-            if mask & proto::CLEAR_MASK_DEPTH != 0 {
-                self.resolve_multisample_depth(&src_tex, &dst_tex)?;
+        let flip_x = (src_x1 >= src_x0) != (dst_x1 >= dst_x0);
+        let flip_y = (src_y1 >= src_y0) != (dst_y1 >= dst_y0);
+        let want_depth = mask & proto::CLEAR_MASK_DEPTH != 0;
+        let want_stencil = mask & proto::CLEAR_MASK_STENCIL != 0;
+
+        if src.samples > 1 {
+            if want_depth {
+                self.resolve_multisample_depth(&src.texture, &dst.texture)?;
+                self.refresh_blit_destination(state, &dst)?;
             }
             return Ok(());
         }
-        if dst_samples > 1 {
+        if dst.samples > 1 {
             // Dispatch-time validation already rejects a non-multisample
             // source into a multisample destination; reached only if
             // that invariant is ever violated -- defensively a no-op
             // rather than attempting an incorrect copy.
             return Ok(());
         }
-        self.copy_texture_region(&src_tex, 0, sx, sy, 0, &dst_tex, 0, dx, dy, w, h);
+        // Reading and writing one texture in a single pass is invalid,
+        // and GL leaves overlapping copies undefined anyway.
+        if src.texture == dst.texture {
+            return Ok(());
+        }
+
+        let whole_unscaled = sx == 0
+            && sy == 0
+            && dx == 0
+            && dy == 0
+            && sw == src.width
+            && sh == src.height
+            && dw == dst.width
+            && dh == dst.height
+            && src.width == dst.width
+            && src.height == dst.height
+            && !flip_x
+            && !flip_y;
+        if whole_unscaled && want_depth && want_stencil {
+            self.copy_texture_region(&src.texture, 0, 0, 0, 0, &dst.texture, 0, 0, 0, sw, sh);
+        } else {
+            if want_depth {
+                self.blit_depth_shader(
+                    &src.texture,
+                    &dst.texture,
+                    [sx, sy, sw, sh],
+                    [dx, dy, dw, dh],
+                    [flip_x, flip_y],
+                );
+            }
+            if want_stencil {
+                self.blit_stencil_cpu(
+                    &src,
+                    &dst,
+                    [sx, sy, sw, sh],
+                    [dx, dy, dw, dh],
+                    [flip_x, flip_y],
+                )?;
+            }
+        }
+        self.refresh_blit_destination(state, &dst)
+    }
+
+    /// After a depth/stencil blit, brings a TEXTURE destination's RGBA8
+    /// sampling copy up to date (a no-op for a renderbuffer or the default
+    /// framebuffer, which have no such second representation).
+    fn refresh_blit_destination(
+        &mut self,
+        state: &State,
+        dst: &DepthStencilTarget,
+    ) -> Result<(), RenderError> {
+        match dst.texture_id {
+            Some(id) => self.refresh_depth_sample_copy(state.namespace(), id),
+            None => Ok(()),
+        }
+    }
+
+    /// [`DEPTH_BLIT_WGSL`]'s driver: copies `src_rect` of `src`'s depth
+    /// aspect onto `dst_rect` of `dst`'s, nearest-neighbour, with optional
+    /// per-axis flip, as a scissored `frag_depth` pass. `stencil_ops: None`
+    /// leaves the destination's stencil exactly as it was.
+    fn blit_depth_shader(
+        &mut self,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        src_rect: [u32; 4],
+        dst_rect: [u32; 4],
+        flip: [bool; 2],
+    ) {
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::DepthOnly,
+            ..Default::default()
+        });
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let words: [i32; 12] = [
+            src_rect[0] as i32,
+            src_rect[1] as i32,
+            src_rect[2] as i32,
+            src_rect[3] as i32,
+            dst_rect[0] as i32,
+            dst_rect[1] as i32,
+            dst_rect[2] as i32,
+            dst_rect[3] as i32,
+            flip[0] as i32,
+            flip[1] as i32,
+            0,
+            0,
+        ];
+        let params = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("c3d depth-blit params"),
+                contents: &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("c3d depth-blit bind group"),
+            layout: &self.bind_group_layout_depth_blit,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("c3d depth blit"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("c3d depth blit pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &dst_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.depth_blit_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_scissor_rect(dst_rect[0], dst_rect[1], dst_rect[2], dst_rect[3]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// The stencil plane of a depth/stencil blit, on the CPU. WGSL has no
+    /// builtin that writes stencil, and `wgpu` forbids both a partial copy
+    /// and a scaled one, so the only route is read-modify-write of the
+    /// whole stencil aspect: read both, map each destination pixel to its
+    /// nearest source pixel (the same mapping [`DEPTH_BLIT_WGSL`] uses),
+    /// write the destination back whole -- a whole-subresource write being
+    /// the one kind `wgpu` allows for a depth/stencil format.
+    fn blit_stencil_cpu(
+        &mut self,
+        src: &DepthStencilTarget,
+        dst: &DepthStencilTarget,
+        src_rect: [u32; 4],
+        dst_rect: [u32; 4],
+        flip: [bool; 2],
+    ) -> Result<(), RenderError> {
+        let src_stencil = self.copy_texture_rect_to_cpu_aspect(
+            &src.texture,
+            0,
+            0,
+            0,
+            src.width,
+            src.height,
+            wgpu::TextureAspect::StencilOnly,
+            1,
+        )?;
+        let mut dst_stencil = self.copy_texture_rect_to_cpu_aspect(
+            &dst.texture,
+            0,
+            0,
+            0,
+            dst.width,
+            dst.height,
+            wgpu::TextureAspect::StencilOnly,
+            1,
+        )?;
+        let map = |i: u32, dst_len: u32, src_len: u32, flip: bool| -> u32 {
+            let m = ((2 * i as u64 + 1) * src_len as u64) / (2 * dst_len as u64);
+            let m = m as u32;
+            if flip {
+                src_len - 1 - m
+            } else {
+                m
+            }
+        };
+        for j in 0..dst_rect[3] {
+            let sy = src_rect[1] + map(j, dst_rect[3], src_rect[3], flip[1]);
+            for i in 0..dst_rect[2] {
+                let sx = src_rect[0] + map(i, dst_rect[2], src_rect[2], flip[0]);
+                dst_stencil[((dst_rect[1] + j) * dst.width + dst_rect[0] + i) as usize] =
+                    src_stencil[(sy * src.width + sx) as usize];
+            }
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dst.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::StencilOnly,
+            },
+            &dst_stencil,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(dst.width),
+                rows_per_image: Some(dst.height),
+            },
+            wgpu::Extent3d {
+                width: dst.width,
+                height: dst.height,
+                depth_or_array_layers: 1,
+            },
+        );
         Ok(())
     }
 
@@ -7582,32 +7931,35 @@ impl Renderer {
         Ok(())
     }
 
-    /// `BLIT_FRAMEBUFFER`'s depth/stencil source: the bound read
-    /// framebuffer's `DEPTH_STENCIL_ATTACHMENT` renderbuffer, or the
-    /// draw surface's own internal depth/stencil buffer when the default
-    /// framebuffer is bound as read -- renderbuffer-only. **Deliberate
-    /// G8 gap**: a `DEPTH`-format texture at `DEPTH_STENCIL_ATTACHMENT`
-    /// (depth textures) falls through the `let Some(Renderbuffer(..))
-    /// = ... else { return Ok(None) }` below exactly like "nothing
-    /// attached" -- safe (`blit_depth_stencil` already treats `None` as
-    /// "silently drop the mask bit, real GL's own rule for a buffer
-    /// that doesn't exist"), but not actually correct: a depth texture
-    /// attachment does exist, it simply isn't copied. Extending this
-    /// to resolve a texture-backed depth attachment (mirroring
-    /// `resolve_draw_target`'s own `FramebufferAttachment::Texture` arm)
-    /// is real, undone work, deferred to keep G8's depth-texture scope
-    /// bounded -- not attempted blind in the same pass that added
-    /// render-target/sampling support. `Err(GlError(
-    /// InvalidFramebufferOperation))` for an incomplete read framebuffer
-    /// (required detection, c3d.md's GL errors section); `Ok(None)`,
-    /// not an error, for a *complete* framebuffer that simply has no
-    /// depth/stencil attached -- real GL silently drops a mask bit for
-    /// a buffer that doesn't exist, rather than erroring.
-    fn resolve_depth_stencil_source(
+    /// The bound framebuffer's depth/stencil attachment, as one resolved
+    /// target -- the **read** binding when `draw` is `false`, the draw
+    /// binding when `true`. Shared by `BLIT_FRAMEBUFFER`'s two sides and by
+    /// `READ_PIXELS`'s `DEPTH`/`STENCIL` formats, which is the point: all
+    /// three used to resolve (or fail to resolve) this differently.
+    ///
+    /// The attachment may be a **renderbuffer**, a `DEPTH`/`DEPTH_STENCIL`
+    /// **texture** (previously a deliberate G8 gap here -- it fell through
+    /// the `let Some(Renderbuffer(..)) = ... else { return Ok(None) }` as
+    /// if nothing were attached, so the mask bit was silently dropped even
+    /// though a buffer plainly existed), or, for the default framebuffer,
+    /// the draw surface's own internal depth/stencil buffer.
+    ///
+    /// `Err(GlError(InvalidFramebufferOperation))` for an incomplete
+    /// framebuffer (required detection, c3d.md's GL errors section);
+    /// `Ok(None)`, not an error, for a *complete* framebuffer that simply
+    /// has no depth/stencil attached -- real GL silently drops a blit's
+    /// mask bit for a buffer that doesn't exist, whereas `READ_PIXELS`
+    /// turns the same `None` into `GL_INVALID_OPERATION` itself.
+    fn resolve_depth_stencil(
         &mut self,
         state: &State,
-    ) -> Result<Option<(u32, u32, wgpu::Texture, u32)>, RenderError> {
-        let fb_id = state.read_framebuffer();
+        draw: bool,
+    ) -> Result<Option<DepthStencilTarget>, RenderError> {
+        let (fb_id, target) = if draw {
+            (state.draw_framebuffer(), state::FramebufferTarget::Draw)
+        } else {
+            (state.read_framebuffer(), state::FramebufferTarget::Read)
+        };
         if fb_id == 0 {
             let surf_id = state.draw_surface();
             let def = *state
@@ -7615,11 +7967,15 @@ impl Renderer {
                 .ok_or(RenderError::UnknownObject("surface", surf_id))?;
             let gpu =
                 self.ensure_surface(Namespace::Private(state.context_index()), surf_id, &def)?;
-            return Ok(Some((def.width, def.height, gpu.depth.clone(), 0)));
+            return Ok(Some(DepthStencilTarget {
+                width: def.width,
+                height: def.height,
+                texture: gpu.depth.clone(),
+                samples: 0,
+                texture_id: None,
+            }));
         }
-        if state.framebuffer_status(state::FramebufferTarget::Read)
-            != state::GL_FRAMEBUFFER_COMPLETE
-        {
+        if state.framebuffer_status(target) != state::GL_FRAMEBUFFER_COMPLETE {
             return Err(RenderError::GlError(
                 state::GlError::InvalidFramebufferOperation,
             ));
@@ -7627,72 +7983,51 @@ impl Renderer {
         let fb = state
             .framebuffer(fb_id)
             .expect("FRAMEBUFFER_COMPLETE implies the framebuffer exists");
-        let Some(state::FramebufferAttachment::Renderbuffer(rb_id)) = fb.depth_stencil else {
-            return Ok(None);
-        };
-        let Some(state::RenderbufferStorage::DepthStencil {
-            width,
-            height,
-            samples,
-        }) = state.renderbuffer(rb_id).and_then(|r| r.storage)
-        else {
-            return Ok(None);
-        };
-        self.ensure_renderbuffer_depth(state.namespace(), rb_id, width, height, samples);
-        let tex = self
-            .renderbuffer_depth
-            .get(&(state.namespace(), rb_id))
-            .expect("just ensured")
-            .0
-            .clone();
-        Ok(Some((width, height, tex, samples)))
-    }
-
-    /// [`Self::resolve_depth_stencil_source`], for the bound **draw**
-    /// framebuffer instead.
-    fn resolve_depth_stencil_destination(
-        &mut self,
-        state: &State,
-    ) -> Result<Option<(u32, u32, wgpu::Texture, u32)>, RenderError> {
-        let fb_id = state.draw_framebuffer();
-        if fb_id == 0 {
-            let surf_id = state.draw_surface();
-            let def = *state
-                .surface(surf_id)
-                .ok_or(RenderError::UnknownObject("surface", surf_id))?;
-            let gpu =
-                self.ensure_surface(Namespace::Private(state.context_index()), surf_id, &def)?;
-            return Ok(Some((def.width, def.height, gpu.depth.clone(), 0)));
+        match fb.depth_stencil {
+            Some(state::FramebufferAttachment::Renderbuffer(rb_id)) => {
+                let Some(state::RenderbufferStorage::DepthStencil {
+                    width,
+                    height,
+                    samples,
+                }) = state.renderbuffer(rb_id).and_then(|r| r.storage)
+                else {
+                    return Ok(None);
+                };
+                self.ensure_renderbuffer_depth(state.namespace(), rb_id, width, height, samples);
+                let texture = self
+                    .renderbuffer_depth
+                    .get(&(state.namespace(), rb_id))
+                    .expect("just ensured")
+                    .0
+                    .clone();
+                Ok(Some(DepthStencilTarget {
+                    width,
+                    height,
+                    texture,
+                    samples,
+                    texture_id: None,
+                }))
+            }
+            Some(attachment @ state::FramebufferAttachment::Texture { id, .. }) => {
+                let Some((width, height)) = state.attachment_size(attachment) else {
+                    return Ok(None);
+                };
+                let texture = self
+                    .ensure_texture_depth(state.namespace(), id, width, height)
+                    .clone();
+                Ok(Some(DepthStencilTarget {
+                    width,
+                    height,
+                    texture,
+                    samples: 0,
+                    texture_id: Some(id),
+                }))
+            }
+            // A cube face can never be a depth attachment
+            // (`FRAMEBUFFER_ATTACH_TEXTURE_FACE` refuses depth formats),
+            // so this is "nothing attached".
+            Some(state::FramebufferAttachment::TextureFace { .. }) | None => Ok(None),
         }
-        if state.framebuffer_status(state::FramebufferTarget::Draw)
-            != state::GL_FRAMEBUFFER_COMPLETE
-        {
-            return Err(RenderError::GlError(
-                state::GlError::InvalidFramebufferOperation,
-            ));
-        }
-        let fb = state
-            .framebuffer(fb_id)
-            .expect("FRAMEBUFFER_COMPLETE implies the framebuffer exists");
-        let Some(state::FramebufferAttachment::Renderbuffer(rb_id)) = fb.depth_stencil else {
-            return Ok(None);
-        };
-        let Some(state::RenderbufferStorage::DepthStencil {
-            width,
-            height,
-            samples,
-        }) = state.renderbuffer(rb_id).and_then(|r| r.storage)
-        else {
-            return Ok(None);
-        };
-        self.ensure_renderbuffer_depth(state.namespace(), rb_id, width, height, samples);
-        let tex = self
-            .renderbuffer_depth
-            .get(&(state.namespace(), rb_id))
-            .expect("just ensured")
-            .0
-            .clone();
-        Ok(Some((width, height, tex, samples)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10229,8 +10564,11 @@ impl Renderer {
         state: &State,
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
+        // READ_PIXELS needs a draw surface to exist regardless of which
+        // framebuffer it reads from (the colour arm's default source, and
+        // the surface the guest has always been required to have bound).
         let id = state.draw_surface();
-        let def = *state
+        state
             .surface(id)
             .ok_or(RenderError::UnknownObject("surface", id))?;
 
@@ -10241,8 +10579,9 @@ impl Renderer {
         // uses, e.g. `gpu_vertices_to_bytes`): 4 channel bytes for an
         // ordinary colour format, one little-endian f32 for `Depth32Float`,
         // or one raw byte for `Stencil8`. Each produces its own source
-        // width too: `DEPTH`/`STENCIL` stay tied to the draw surface's
-        // own internal depth buffer (always `def.width`/`def.height`),
+        // width too: `DEPTH`/`STENCIL` read the bound read framebuffer's
+        // depth/stencil attachment (or the draw surface's own, for the
+        // default framebuffer), sized by that source itself,
         // but the colour case's source can now be a differently-sized
         // read-framebuffer attachment.
         let bpp = surface_format_bytes_per_pixel(format);
@@ -10287,49 +10626,54 @@ impl Renderer {
             }
         };
         let (raw, src_width, src_height) = match format {
-            WireSurfaceFormat::Depth => {
-                let gpu = self
-                    .surfaces
-                    .get(&(Namespace::Private(state.context_index()), id))
-                    .ok_or(RenderError::UnknownObject("surface", id))?;
-                let depth = gpu.depth.clone();
+            WireSurfaceFormat::Depth | WireSurfaceFormat::Stencil => {
+                // The source is the bound READ framebuffer's
+                // `DEPTH_STENCIL_ATTACHMENT` -- a renderbuffer or a
+                // `DEPTH`/`DEPTH_STENCIL` texture -- or, for the default
+                // framebuffer, the draw surface's own depth/stencil. This
+                // used to read the draw SURFACE's depth unconditionally,
+                // so with an FBO bound as read it silently returned a
+                // different buffer's contents (and sized the rectangle
+                // against that buffer's dimensions, not the attachment's).
+                //
+                // Depth and stencil are not selected by `READ_BUFFER`
+                // (that names a COLOUR buffer), so nothing here consults
+                // it; and the source's own size, not the draw surface's,
+                // bounds the read, exactly as the colour arm below does.
+                let Some(target) = self.resolve_depth_stencil(state, false)? else {
+                    // A complete read framebuffer with no depth/stencil
+                    // attached: there is no such buffer to read, which GL
+                    // makes an error here (unlike a blit's mask bit, which
+                    // is silently dropped).
+                    return Err(RenderError::GlError(state::GlError::InvalidOperation));
+                };
+                if target.samples > 1 {
+                    // Reading a multisample buffer directly is invalid in
+                    // GL (it must be resolved first), as for colour. The
+                    // depth shader read is not multisample-aware either.
+                    return Err(RenderError::GlError(state::GlError::InvalidOperation));
+                }
                 // A combined depth/stencil format has no single "all
-                // aspects" copy, so always ask for `DepthOnly`.
-                // `copy_texture_rect_to_cpu_aspect_z` makes that work on
-                // either format this adapter may have ended up with.
+                // aspects" copy, so always ask for one named aspect.
+                // `copy_texture_rect_to_cpu_aspect_z` makes the depth read
+                // work on either format this adapter may have ended up
+                // with.
+                let aspect = if format == WireSurfaceFormat::Depth {
+                    wgpu::TextureAspect::DepthOnly
+                } else {
+                    wgpu::TextureAspect::StencilOnly
+                };
                 let bytes = self.copy_texture_rect_to_cpu_aspect(
-                    &depth,
+                    &target.texture,
                     0,
                     0,
                     0,
-                    def.width,
-                    def.height,
-                    wgpu::TextureAspect::DepthOnly,
+                    target.width,
+                    target.height,
+                    aspect,
                     raw_bpp,
                 )?;
-                (bytes, def.width, def.height)
-            }
-            WireSurfaceFormat::Stencil => {
-                // Every adapter has a stencil aspect now: the depth format is
-                // always combined (`Renderer::new`'s `depth_format` falls
-                // back to `Depth24PlusStencil8`, never a depth-only one),
-                // and a `StencilOnly` copy is permitted on both.
-                let gpu = self
-                    .surfaces
-                    .get(&(Namespace::Private(state.context_index()), id))
-                    .ok_or(RenderError::UnknownObject("surface", id))?;
-                let depth = gpu.depth.clone();
-                let bytes = self.copy_texture_rect_to_cpu_aspect(
-                    &depth,
-                    0,
-                    0,
-                    0,
-                    def.width,
-                    def.height,
-                    wgpu::TextureAspect::StencilOnly,
-                    raw_bpp,
-                )?;
-                (bytes, def.width, def.height)
+                (bytes, target.width, target.height)
             }
             _ => {
                 // With `CAP_PROGRAMMABLE` and a non-default read
@@ -21249,10 +21593,18 @@ mod tests {
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
 
         let dest = 0x4000u32;
-        let readback = vec![cmd(
-            proto::OP_READ_PIXELS,
-            &[0, 0, 2, 2, DEPTH, 8, 0, dest, 16],
-        )];
+        // The blit's destination is the default framebuffer, so the
+        // resolved depth is read back from the default framebuffer too:
+        // the READ binding must be returned to it first. This used to be
+        // unnecessary only because `READ_PIXELS(DEPTH)` ignored the read
+        // binding and always read the draw surface -- which is the bug
+        // that made reading an FBO's depth return a different buffer's
+        // contents. With the MSAA framebuffer still bound as read, this
+        // would now (correctly) be a read of a multisample buffer.
+        let readback = vec![
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[READ_FRAMEBUFFER, 0]),
+            cmd(proto::OP_READ_PIXELS, &[0, 0, 2, 2, DEPTH, 8, 0, dest, 16]),
+        ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &readback);
 
         let raw = mem.read(MemLoc::Aperture(dest), 4).unwrap();
@@ -22195,6 +22547,338 @@ mod tests {
             "a StencilOnly write_texture must round-trip exactly through \
              a StencilOnly readback"
         );
+    }
+
+    // ---- Depth/stencil blit and READ_PIXELS through FBO attachments ----
+    //
+    // Two gaps shared by DEPTH and DEPTH_STENCIL textures (and, for
+    // READ_PIXELS, renderbuffers): BLIT_FRAMEBUFFER only understood
+    // renderbuffer depth/stencil, and READ_PIXELS(DEPTH/STENCIL) always read
+    // the DRAW SURFACE's buffer whatever was bound as read.
+
+    const DS_A8R8G8B8: u32 = 5;
+    const DS_PACKED: u32 = 26;
+    const DS_READ_FB: u32 = 0x8CA8;
+    const DS_DRAW_FB: u32 = 0x8CA9;
+    const DS_COLOR0: u32 = 0x8CE0;
+    const DS_DEPTH_STENCIL_ATT: u32 = 0x821A;
+    const DS_FMT_DEPTH: u32 = 255;
+    const DS_FMT_STENCIL: u32 = 254;
+
+    /// A 4x4 packed depth/stencil texel word whose depth and stencil both
+    /// encode `base + position`, so every texel is distinguishable and a
+    /// stride, flip or mapping error shows up as a wrong value rather than
+    /// coincidentally matching a constant.
+    fn ds_word(base: u32, idx: u32) -> [u8; 4] {
+        // 24-bit depth well inside (0, 1) so neither end clamps.
+        let depth24 = 0x10_0000 + (base * 16 + idx) * 0x1_0000;
+        ((depth24 << 8) | (base * 16 + idx)).to_be_bytes()
+    }
+
+    struct DsFixture {
+        renderer: Renderer,
+        ctx: super::super::dispatch::Context,
+        mem: TestMemory,
+    }
+
+    /// Two framebuffers, each a 4x4 colour renderbuffer plus a packed
+    /// depth/stencil TEXTURE: FB 1 / texture 1 carry pattern `1`, FB 2 /
+    /// texture 2 carry pattern `2`. Neither is the default framebuffer, so
+    /// the draw SURFACE (id 8) holds an unrelated, never-written depth.
+    fn ds_fixture(force_portable: bool) -> Option<DsFixture> {
+        let mut renderer = match Renderer::new_with_depth_format(force_portable) {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return None;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let mut mem = TestMemory::new(65536);
+        let mut commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[8, 4, 4, 16, DS_A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[8]),
+        ];
+        for pattern in 1..=2u32 {
+            let addr = 0x2000 + pattern * 0x100;
+            let mut texels = Vec::new();
+            for idx in 0..16u32 {
+                texels.extend_from_slice(&ds_word(pattern, idx));
+            }
+            mem.write(MemLoc::Aperture(addr), &texels);
+            commands.extend([
+                cmd(proto::OP_TEX_CREATE, &[pattern]),
+                cmd(proto::OP_TEX_IMAGE, &[pattern, 0, DS_PACKED, 4, 4, 16, addr, 64]),
+                cmd(proto::OP_FRAMEBUFFER_CREATE, &[pattern]),
+                cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_DRAW_FB, pattern]),
+                cmd(proto::OP_RENDERBUFFER_CREATE, &[pattern]),
+                cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[pattern, 4, 4, DS_A8R8G8B8]),
+                cmd(
+                    proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                    &[DS_DRAW_FB, DS_COLOR0, pattern],
+                ),
+                cmd(
+                    proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                    &[DS_DRAW_FB, DS_DEPTH_STENCIL_ATT, pattern, 0],
+                ),
+            ]);
+        }
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        submit_commands_ctx_with_texfmt(
+            &mut ctx,
+            &mut renderer,
+            &mut mem,
+            &commands,
+            1 << DS_PACKED,
+        );
+        Some(DsFixture { renderer, ctx, mem })
+    }
+
+    impl DsFixture {
+        /// Reads the whole 4x4 depth (as `f64` in 0..1) and stencil of the
+        /// framebuffer bound as READ, via `READ_PIXELS`.
+        fn read_depth_stencil(&mut self, read_fb: u32) -> (Vec<f64>, Vec<u8>) {
+            let (d, s) = (0x6000u32, 0x6200u32);
+            let commands = vec![
+                cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_READ_FB, read_fb]),
+                cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_DEPTH, 16, 0, d, 64]),
+                cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_STENCIL, 4, 0, s, 16]),
+            ];
+            submit_commands_ctx_with_texfmt(
+                &mut self.ctx,
+                &mut self.renderer,
+                &mut self.mem,
+                &commands,
+                1 << DS_PACKED,
+            );
+            let depth = self
+                .mem
+                .read(MemLoc::Aperture(d), 64)
+                .unwrap()
+                .chunks(4)
+                .map(|c| u32::from_be_bytes(c.try_into().unwrap()) as f64 / u32::MAX as f64)
+                .collect();
+            let stencil = self.mem.read(MemLoc::Aperture(s), 16).unwrap().to_vec();
+            (depth, stencil)
+        }
+
+        fn blit(&mut self, src: [u32; 4], dst: [u32; 4], mask: u32) {
+            let commands = vec![
+                cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_READ_FB, 1]),
+                cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_DRAW_FB, 2]),
+                cmd(
+                    proto::OP_BLIT_FRAMEBUFFER,
+                    &[src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], mask, 0],
+                ),
+            ];
+            submit_commands_ctx_with_texfmt(
+                &mut self.ctx,
+                &mut self.renderer,
+                &mut self.mem,
+                &commands,
+                1 << DS_PACKED,
+            );
+        }
+    }
+
+    /// The value `ds_word` encodes for `(pattern, idx)`, as the depth
+    /// fraction and stencil byte `READ_PIXELS` should return.
+    fn ds_expect(pattern: u32, idx: u32) -> (f64, u8) {
+        let depth24 = 0x10_0000 + (pattern * 16 + idx) * 0x1_0000;
+        (depth24 as f64 / 16_777_215.0, (pattern * 16 + idx) as u8)
+    }
+
+    fn assert_ds_matches(
+        got: &(Vec<f64>, Vec<u8>),
+        want: impl Fn(u32, u32) -> (f64, u8),
+        what: &str,
+    ) {
+        // 24-bit depth: a few units in the last place, stated rather than
+        // hidden behind a loose epsilon.
+        let tol = 4.0 / 16_777_216.0;
+        for row in 0..4u32 {
+            for col in 0..4u32 {
+                let at = (row * 4 + col) as usize;
+                let (wd, ws) = want(col, row);
+                assert!(
+                    (got.0[at] - wd).abs() <= tol,
+                    "{what}: depth at ({col},{row}): got {}, want {wd}",
+                    got.0[at]
+                );
+                assert_eq!(got.1[at], ws, "{what}: stencil at ({col},{row})");
+            }
+        }
+    }
+
+    /// `READ_PIXELS(DEPTH)`/`(STENCIL)` with a non-default framebuffer bound
+    /// as read must read THAT framebuffer's depth/stencil attachment. It
+    /// used to read the draw surface's buffer unconditionally -- so here it
+    /// would have returned the surface's never-written depth, not the
+    /// texture's per-texel pattern.
+    #[test]
+    fn read_pixels_depth_and_stencil_read_the_bound_read_framebuffers_attachment() {
+        for force_portable in [false, true] {
+            let Some(mut f) = ds_fixture(force_portable) else {
+                return;
+            };
+            let one = f.read_depth_stencil(1);
+            assert_ds_matches(&one, |c, r| ds_expect(1, r * 4 + c), "FB 1 (texture 1)");
+            // A different framebuffer, a different pattern -- so a read
+            // that ignored the binding could not satisfy both.
+            let two = f.read_depth_stencil(2);
+            assert_ds_matches(&two, |c, r| ds_expect(2, r * 4 + c), "FB 2 (texture 2)");
+        }
+    }
+
+    /// Reading depth from a complete framebuffer that has NO depth/stencil
+    /// attachment is `GL_INVALID_OPERATION`: there is no such buffer to read
+    /// (unlike a blit's mask bit, which GL silently drops).
+    #[test]
+    fn read_pixels_depth_with_no_depth_attachment_is_an_invalid_operation() {
+        let Some(mut f) = ds_fixture(false) else {
+            return;
+        };
+        let setup = vec![
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[3]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_DRAW_FB, 3]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[3]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[3, 4, 4, DS_A8R8G8B8]),
+            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DS_DRAW_FB, DS_COLOR0, 3]),
+        ];
+        submit_commands_ctx_with_texfmt(
+            &mut f.ctx,
+            &mut f.renderer,
+            &mut f.mem,
+            &setup,
+            1 << DS_PACKED,
+        );
+        let bad = [
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_READ_FB, 3]),
+            cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_DEPTH, 16, 0, 0x6000, 64]),
+        ];
+        let mut ring: Vec<u8> = bad.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        f.ctx.ring_head = 0;
+        let mut out = Vec::new();
+        let mut config = super::super::ring::DeviceConfig::default();
+        config.texfmt_supported |= 1 << DS_PACKED;
+        f.ctx.submit(&ring, total, &config, &mut out);
+        assert_eq!(f.ctx.error_code, 0, "a GL error, not a protocol error");
+        let errs = f.renderer.execute(&out, &mut f.mem);
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, RenderError::GlError(state::GlError::InvalidOperation))),
+            "depth read with nothing attached must be GL_INVALID_OPERATION: {errs:?}"
+        );
+    }
+
+    /// A sub-rectangle blit, texture to texture, copies BOTH planes into the
+    /// destination rectangle and leaves everything outside it alone. The old
+    /// unconditional whole-texture `copy_texture_to_texture` would have been
+    /// a `wgpu` validation panic here (a partial copy of a depth/stencil
+    /// format is forbidden), and before that a texture attachment was not
+    /// even recognised: the mask bit was silently dropped.
+    #[test]
+    fn blit_copies_a_sub_rectangle_between_depth_stencil_textures() {
+        for force_portable in [false, true] {
+            let Some(mut f) = ds_fixture(force_portable) else {
+                return;
+            };
+            // Source (0,0)-(2,2) onto destination (2,2)-(4,4): unscaled.
+            f.blit(
+                [0, 0, 2, 2],
+                [2, 2, 4, 4],
+                proto::CLEAR_MASK_DEPTH | proto::CLEAR_MASK_STENCIL,
+            );
+            let got = f.read_depth_stencil(2);
+            assert_ds_matches(
+                &got,
+                |c, r| {
+                    if c >= 2 && r >= 2 {
+                        ds_expect(1, (r - 2) * 4 + (c - 2))
+                    } else {
+                        ds_expect(2, r * 4 + c)
+                    }
+                },
+                "sub-rect blit",
+            );
+        }
+    }
+
+    /// `mask` must be honoured: a `DEPTH_BUFFER_BIT`-only blit copies depth
+    /// and leaves the destination's stencil exactly as it was. It used to
+    /// copy both planes regardless.
+    #[test]
+    fn a_depth_only_blit_leaves_the_destination_stencil_untouched() {
+        for force_portable in [false, true] {
+            let Some(mut f) = ds_fixture(force_portable) else {
+                return;
+            };
+            f.blit([0, 0, 4, 4], [0, 0, 4, 4], proto::CLEAR_MASK_DEPTH);
+            let got = f.read_depth_stencil(2);
+            assert_ds_matches(
+                &got,
+                |c, r| {
+                    let idx = r * 4 + c;
+                    // Depth from texture 1, stencil still texture 2's.
+                    (ds_expect(1, idx).0, ds_expect(2, idx).1)
+                },
+                "depth-only blit",
+            );
+        }
+    }
+
+    /// A scaled AND flipped blit: source 2x2 onto a 4x4 destination with both
+    /// axes reversed. Destination pixel `i` reads source
+    /// `1 - floor((2i+1)*2 / (2*4))`, i.e. columns/rows 1,1,0,0 -- the same
+    /// nearest mapping the colour blit uses, which also pins the stencil
+    /// plane's CPU mapping to the depth shader's.
+    #[test]
+    fn a_scaled_flipped_blit_maps_both_planes_nearest_neighbour() {
+        for force_portable in [false, true] {
+            let Some(mut f) = ds_fixture(force_portable) else {
+                return;
+            };
+            // dst corners given reversed on both axes => flip both.
+            f.blit(
+                [0, 0, 2, 2],
+                [4, 4, 0, 0],
+                proto::CLEAR_MASK_DEPTH | proto::CLEAR_MASK_STENCIL,
+            );
+            let got = f.read_depth_stencil(2);
+            assert_ds_matches(
+                &got,
+                |c, r| ds_expect(1, (1 - (r >> 1)) * 4 + (1 - (c >> 1))),
+                "scaled+flipped blit",
+            );
+        }
+    }
+
+    /// A blit into a DEPTH-format texture must refresh its RGBA8 SAMPLING
+    /// copy, or a later `sampler2D` would read the stale pre-blit depth. The
+    /// sampling copy quantises depth to 8 bits, replicated to r, g, b.
+    #[test]
+    fn a_blit_into_a_depth_texture_refreshes_its_sampling_copy() {
+        let Some(mut f) = ds_fixture(false) else {
+            return;
+        };
+        f.blit(
+            [0, 0, 4, 4],
+            [0, 0, 4, 4],
+            proto::CLEAR_MASK_DEPTH | proto::CLEAR_MASK_STENCIL,
+        );
+        let tex = f.renderer.textures[&(Namespace::Private(0), 2)].texture.clone();
+        let rgba = f.renderer.copy_texture_to_cpu(&tex, 4, 4).unwrap();
+        for idx in 0..16u32 {
+            let want = (ds_expect(1, idx).0 * 255.0).round() as u8;
+            let got = rgba[idx as usize * 4];
+            assert!(
+                got.abs_diff(want) <= 1,
+                "texel {idx}: sampling copy r = {got}, want ~{want} -- a stale copy would \
+                 still show texture 2's old pattern"
+            );
+        }
     }
 
     // ---- DEPTH_STENCIL (GL_OES_packed_depth_stencil's texture half) ----

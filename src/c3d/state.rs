@@ -3894,7 +3894,7 @@ impl State {
     /// (both `RenderbufferStorage` variants carry a size, so this is not
     /// colour-specific despite the colour-only call sites that happened
     /// to be its only callers before `BLIT_FRAMEBUFFER`).
-    fn attachment_size(&self, attachment: FramebufferAttachment) -> Option<(u32, u32)> {
+    pub fn attachment_size(&self, attachment: FramebufferAttachment) -> Option<(u32, u32)> {
         match attachment {
             FramebufferAttachment::Renderbuffer(id) => match self
                 .renderbuffers
