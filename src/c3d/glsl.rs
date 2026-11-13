@@ -2187,3 +2187,37 @@ mod version_directive_tests {
         assert_eq!(strip_es_version_directive(src), src);
     }
 }
+
+#[cfg(test)]
+mod derivative_tests {
+    use super::*;
+
+    /// `GL_OES_standard_derivatives` is advertised by the guest driver, so
+    /// its three built-ins and both spellings of its `#extension`
+    /// directive must really compile -- naga's GLSL frontend implements
+    /// them natively, which is what makes the extension free here rather
+    /// than something this tier has to emulate. Checked rather than
+    /// assumed: advertising a capability whose shaders fail to compile is
+    /// exactly the "wrong advertisement" bug this project refuses.
+    #[test]
+    fn standard_derivative_builtins_compile() {
+        let fs = "#extension GL_OES_standard_derivatives : enable\n\
+                  precision mediump float;\n\
+                  varying vec2 uv;\n\
+                  void main() {\n\
+                    float w = fwidth(uv.x);\n\
+                    vec2 d = vec2(dFdx(uv.x), dFdy(uv.y));\n\
+                    gl_FragColor = vec4(w, d.x, d.y, 1.0);\n\
+                  }\n";
+        assert!(
+            compile(fs, ShaderStage::Fragment).is_ok(),
+            "dFdx/dFdy/fwidth must compile -- GL_OES_standard_derivatives \
+             is advertised to guests"
+        );
+        assert!(
+            compile(&fs.replace(": enable", ": require"), ShaderStage::Fragment)
+                .is_ok(),
+            "the `require` spelling of the directive must compile too"
+        );
+    }
+}
