@@ -11566,6 +11566,7 @@ impl Renderer {
             };
             (vs_module, fs_module)
         };
+        glsl::align_varyings(&vs_module, &mut fs_module);
         // G10, `CLIP_CONTROL`: applied to this fresh per-draw clone, not
         // the cached compiled module -- see `glsl::apply_clip_control_
         // remap`'s own doc comment for why (the mode can change between
@@ -11956,15 +11957,28 @@ impl Renderer {
         let mut uniform_gpu_buffers = Vec::with_capacity(uniform_bindings.len());
         let mut bind_group_layout_entries = Vec::new();
         let mut bind_group_slot_buffers: Vec<(u32, usize)> = Vec::new();
-        for (binding, value) in uniform_bindings.iter().zip(&uniform_values) {
+        for (i, (binding, value)) in uniform_bindings.iter().zip(&uniform_values).enumerate() {
             if binding.is_sampler {
                 continue;
             }
+            let gl_type = interface.get(attrib_count as usize + i).map(|e| e.gl_type);
+            // GL packs a mat3 as nine floats; WGSL's `mat3x3<f32>` has
+            // three 16-byte columns, so each 12-byte column is padded.
+            let padded;
+            let contents: &[u8] = if gl_type == Some(GL_FLOAT_MAT3) && value.len() == 36 {
+                padded = value
+                    .chunks_exact(12)
+                    .flat_map(|col| col.iter().copied().chain([0u8; 4]))
+                    .collect::<Vec<u8>>();
+                &padded
+            } else {
+                value
+            };
             let buf_index = uniform_gpu_buffers.len();
             uniform_gpu_buffers.push(self.device.create_buffer_init(
                 &wgpu::util::BufferInitDescriptor {
                     label: Some("c3d programmable uniform buffer"),
-                    contents: value,
+                    contents,
                     usage: wgpu::BufferUsages::UNIFORM,
                 },
             ));
@@ -14274,6 +14288,77 @@ mod tests {
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         assert_eq!(&pixels[(8 * 16 + 8) * 4..][..4], [255, 0, 0, 255]);
+    }
+
+    /// A `mat3` uniform is nine tightly-packed floats on the wire but
+    /// three 16-byte columns in WGSL, so a draw using one must not fail
+    /// validation and must multiply with the right columns.
+    #[test]
+    fn a_mat3_uniform_draws_with_the_right_columns() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"precision mediump float;\nuniform mat3 m;\nvoid main() { vec3 v = m * vec3(0.25, 0.5, 1.0); gl_FragColor = vec4(v, 1.0); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_verts) = (0x1000u32, 0x1100u32, 0x2100u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        // Columns (0,1,0), (0,0,1), (1,0,0): m * (x,y,z) = (z, x, y).
+        let m: [f32; 9] = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        let mut uni = vec![1u32, 0, GL_FLOAT_MAT3, 1];
+        uni.extend(m.iter().map(|f| f.to_bits()));
+        let commands = [
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_UNIFORM, &uni),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        // (z, x, y) of (0.25, 0.5, 1.0) = (1.0, 0.25, 0.5).
+        let px = &pixels[(8 * 16 + 8) * 4..][..4];
+        assert_eq!(px[0], 255, "{px:?}");
+        assert!((px[1] as i32 - 64).abs() <= 1, "{px:?}");
+        assert!((px[2] as i32 - 128).abs() <= 1, "{px:?}");
     }
 
     /// `VIEWPORT` must be honoured by a programmable draw on a device

@@ -141,12 +141,12 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     let mut out = strip_es_version_directive(source);
     out = strip_precision_statements(&out);
     out = inject_attribute_locations(&out);
+    out = rewrite_sampler_params(&out);
     out = rewrite_sampler_calls(&out, "texture2D", "sampler2D");
     out = rewrite_sampler_calls(&out, "textureCube", "samplerCube");
     out = inject_uniform_bindings(&out, stage);
-    out = replace_word(
+    out = inject_varying_locations(
         &out,
-        "varying",
         match stage {
             ShaderStage::Vertex => "out",
             // Every other stage is unreachable: this tier only ever
@@ -381,6 +381,252 @@ fn rewrite_sampler_calls(source: &str, fn_name: &str, sampler_ctor: &str) -> Str
         rest = remainder;
     }
     out
+}
+
+/// Splits a function-parameter or call-argument list (the text between
+/// the parentheses) at its top-level commas, returning byte ranges.
+fn split_top_level(list: &str) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, b) in list.bytes().enumerate() {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push((start, list.len()));
+    parts
+}
+
+/// The index just past the `)` matching the `(` at `open`.
+fn matching_paren(source: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, b) in source.bytes().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A parameter such as `sampler2D map` or `lowp samplerCube map`, as the
+/// (type, name) pair, or `None` for any other parameter.
+fn sampler_param(param: &str) -> Option<(&'static str, &str)> {
+    let words: Vec<&str> = param.split_whitespace().collect();
+    let (ty, name) = match words.as_slice() {
+        [.., ty, name] => (*ty, *name),
+        _ => return None,
+    };
+    let kind = match ty {
+        "sampler2D" => "texture2D",
+        "samplerCube" => "textureCube",
+        _ => return None,
+    };
+    Some((kind, name))
+}
+
+/// Function parameters of sampler type (`float shadow(sampler2D map,
+/// ...)`): [`inject_uniform_bindings`] splits each sampler *uniform* into
+/// a `name_tex`/`name_samp` pair, and a combined sampler cannot cross a
+/// function boundary once split, so a sampler parameter is split the same
+/// way (`texture2D map_tex, sampler map_samp`), and every call passing a
+/// bare identifier at that position passes both halves. The body's
+/// `texture2D(map, ...)` is then rewritten by [`rewrite_sampler_calls`]
+/// exactly as for a uniform, since it names `map_tex`/`map_samp`.
+fn rewrite_sampler_params(source: &str) -> String {
+    if !contains_word(source, "sampler2D") && !contains_word(source, "samplerCube") {
+        return source.to_string();
+    }
+    // Phase 1: which functions take sampler parameters, and where.
+    let mut funcs: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = source[pos..].find('(') {
+        let open = pos + rel;
+        pos = open + 1;
+        let Some(close) = matching_paren(source, open) else { break };
+        let inner = &source[open + 1..close - 1];
+        let name_end = source[..open].trim_end().len();
+        let name_start = source[..name_end]
+            .bytes()
+            .rposition(|c| !is_ident_char(c))
+            .map_or(0, |i| i + 1);
+        let name = &source[name_start..name_end];
+        if name.is_empty() {
+            continue;
+        }
+        let idx: Vec<usize> = split_top_level(inner)
+            .iter()
+            .enumerate()
+            .filter(|(_, &(a, b))| sampler_param(&inner[a..b]).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        if !idx.is_empty() && !funcs.iter().any(|(n, _)| n == name) {
+            funcs.push((name.to_string(), idx));
+        }
+    }
+    if funcs.is_empty() {
+        return source.to_string();
+    }
+    // Phase 2: rewrite each parameter list (declaration) or argument list
+    // (call) of a recorded function.
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut rest = source;
+    loop {
+        let found = funcs
+            .iter()
+            .filter_map(|(n, idx)| find_word(rest, n).map(|at| (at, n, idx)))
+            .min_by_key(|(at, _, _)| *at);
+        let Some((at, name, idx)) = found else {
+            out.push_str(rest);
+            break;
+        };
+        let after = &rest[at + name.len()..];
+        let trimmed = after.trim_start();
+        if !trimmed.starts_with('(') {
+            out.push_str(&rest[..at + name.len()]);
+            rest = after;
+            continue;
+        }
+        let open = at + name.len() + (after.len() - trimmed.len());
+        let Some(close) = matching_paren(rest, open) else {
+            out.push_str(rest);
+            break;
+        };
+        let inner = &rest[open + 1..close - 1];
+        let mut parts: Vec<String> = Vec::new();
+        for (i, &(a, b)) in split_top_level(inner).iter().enumerate() {
+            let arg = &inner[a..b];
+            if !idx.contains(&i) {
+                parts.push(arg.to_string());
+            } else if let Some((kind, pname)) = sampler_param(arg) {
+                parts.push(format!("{kind} {pname}_tex, sampler {pname}_samp"));
+            } else {
+                let id = arg.trim();
+                let id_len = id.bytes().take_while(|&c| is_ident_char(c)).count();
+                let suffix = &id[id_len..];
+                let id = &id[..id_len];
+                parts.push(format!(" {id}_tex{suffix}, {id}_samp{suffix}"));
+            }
+        }
+        out.push_str(&rest[..at + name.len()]);
+        out.push_str(&rest[at + name.len()..open + 1]);
+        out.push_str(&parts.join(","));
+        out.push(')');
+        rest = &rest[close..];
+    }
+    out
+}
+
+/// Rewrites each `varying T a, b;` to one `layout(location = N) <dir> T
+/// x;` per name, `N` counting names in source order. naga gives every
+/// un-located `in`/`out` the same location 0, which its validator rejects
+/// as a collision once a shader has two varyings. The numbering is
+/// per-stage declaration order, so a vertex and fragment shader declaring
+/// the same varyings in different orders disagree; [`align_varyings`]
+/// reconciles them by name when the two are linked.
+fn inject_varying_locations(source: &str, direction: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    let mut next = 0u32;
+    loop {
+        let Some(at) = find_word(rest, "varying") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        let after = &rest[at + "varying".len()..];
+        let Some(end) = after.find(';') else {
+            out.push_str(&rest[at..]);
+            break;
+        };
+        let decl = &after[..end];
+        let parts = split_top_level(decl);
+        let first = decl[parts[0].0..parts[0].1].trim_end();
+        let split_at = first.find('[').unwrap_or(first.len());
+        let ident_end = first[..split_at].trim_end().len();
+        let ident_start = first[..ident_end]
+            .bytes()
+            .rposition(|c| !is_ident_char(c))
+            .map_or(0, |i| i + 1);
+        let type_prefix = first[..ident_start].trim();
+        let mut names = vec![first[ident_start..].trim().to_string()];
+        for &(a, b) in &parts[1..] {
+            names.push(decl[a..b].trim().to_string());
+        }
+        for (k, name) in names.iter().enumerate() {
+            if k > 0 {
+                out.push(' ');
+            }
+            out.push_str(&format!(
+                "layout(location = {next}) {direction} {type_prefix} {name};"
+            ));
+            next += 1;
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+/// Renumbers `fs`'s varying inputs to the locations `vs` gave the
+/// same-named outputs. Each stage numbers its own varyings in declaration
+/// order ([`inject_varying_locations`]), which only agrees across stages
+/// when both declare them identically; GLSL matches by name. A fragment
+/// input with no vertex output of that name is moved above every matched
+/// location so it cannot collide with one.
+pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
+    let mut by_name: Vec<(String, u32)> = Vec::new();
+    for ep in vs
+        .entry_points
+        .iter()
+        .filter(|e| e.stage == naga::ShaderStage::Vertex)
+    {
+        let Some(result) = &ep.function.result else { continue };
+        if let naga::TypeInner::Struct { members, .. } = &vs.types[result.ty].inner {
+            for m in members {
+                if let (Some(name), Some(naga::Binding::Location { location, .. })) =
+                    (&m.name, &m.binding)
+                {
+                    by_name.push((name.clone(), *location));
+                }
+            }
+        }
+    }
+    let mut next_free = by_name.iter().map(|(_, l)| l + 1).max().unwrap_or(0);
+    for ep in fs
+        .entry_points
+        .iter_mut()
+        .filter(|e| e.stage == naga::ShaderStage::Fragment)
+    {
+        for arg in &mut ep.function.arguments {
+            let Some(naga::Binding::Location { location, .. }) = &mut arg.binding else {
+                continue;
+            };
+            let matched = arg
+                .name
+                .as_ref()
+                .and_then(|n| by_name.iter().find(|(m, _)| m == n));
+            *location = match matched {
+                Some((_, l)) => *l,
+                None => {
+                    next_free += 1;
+                    next_free - 1
+                }
+            };
+        }
+    }
 }
 
 /// Binding numbers assigned to a vertex shader's `uniform` declarations
@@ -1706,9 +1952,9 @@ mod tests {
     #[test]
     fn rewrites_attribute_and_varying_by_stage() {
         let v = rewrite_to_core_profile("attribute vec4 a; varying vec4 v;", ShaderStage::Vertex);
-        assert_eq!(v, "layout(location = 0) in vec4 a; out vec4 v;");
+        assert_eq!(v, "layout(location = 0) in vec4 a; layout(location = 0) out vec4 v;");
         let f = rewrite_to_core_profile("varying vec4 v;", ShaderStage::Fragment);
-        assert_eq!(f, "in vec4 v;");
+        assert_eq!(f, "layout(location = 0) in vec4 v;");
     }
 
     #[test]
@@ -2220,4 +2466,46 @@ mod derivative_tests {
             "the `require` spelling of the directive must compile too"
         );
     }
+    #[test]
+    fn a_sampler_function_parameter_compiles_and_reflects_the_uniforms() {
+        let src = "precision mediump float;\n\
+            uniform sampler2D a;\nuniform sampler2D b;\nvarying vec2 uv;\n\
+            float pick(sampler2D map, vec2 p) { return texture2D(map, p).r; }\n\
+            float both(sampler2D m1, sampler2D m2, vec2 p) { return pick(m1, p) + pick(m2, p); }\n\
+            void main() { gl_FragColor = vec4(both(a, b, uv), pick(b, uv), 0.0, 1.0); }\n";
+        let out = rewrite_sampler_params(src);
+        assert!(out.contains("pick(texture2D map_tex, sampler map_samp, vec2 p)"), "{out}");
+        assert!(out.contains("pick( a_tex, a_samp,") || out.contains("both( a_tex, a_samp"), "{out}");
+        let CompileResult::Ok(m) = compile(src, ShaderStage::Fragment) else {
+            panic!("a sampler parameter must compile")
+        };
+        let names: Vec<_> = m.global_variables.iter().filter_map(|(_, g)| g.name.clone()).collect();
+        assert!(names.iter().any(|n| n == "a_tex") && names.iter().any(|n| n == "b_samp"), "{names:?}");
+    }
+
+    #[test]
+    fn varyings_in_a_different_order_are_aligned_by_name() {
+        let CompileResult::Ok(vs) = compile(
+            "attribute vec4 p;\nvarying vec3 a;\nvarying vec2 b;\nvoid main(){ a = p.xyz; b = p.xy; gl_Position = p; }\n",
+            ShaderStage::Vertex,
+        ) else { panic!("vs") };
+        let CompileResult::Ok(mut fs) = compile(
+            "precision mediump float;\nvarying vec2 b;\nvarying vec3 a;\nvoid main(){ gl_FragColor = vec4(a, b.x); }\n",
+            ShaderStage::Fragment,
+        ) else { panic!("fs") };
+        align_varyings(&vs, &mut fs);
+        let locs: Vec<_> = fs.entry_points[0]
+            .function
+            .arguments
+            .iter()
+            .filter_map(|a| match (&a.name, &a.binding) {
+                (Some(n), Some(naga::Binding::Location { location, .. })) => Some((n.clone(), *location)),
+                _ => None,
+            })
+            .collect();
+        assert!(locs.contains(&("a".to_string(), 0)) && locs.contains(&("b".to_string(), 1)), "{locs:?}");
+    }
+
 }
+
+
