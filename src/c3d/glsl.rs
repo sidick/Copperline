@@ -157,6 +157,16 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
             _ => "in",
         },
     );
+    if stage == ShaderStage::Fragment && contains_word(&out, "gl_FragCoord") {
+        // wgpu's fragment `position` has a top-left origin; GLSL ES's
+        // `gl_FragCoord` is bottom-left. `draw_prog` binds the render
+        // target's height at `FRAG_HEIGHT_BINDING`.
+        out = replace_word(&out, "gl_FragCoord", "c3d_frag_coord");
+        out = format!(
+            "layout(binding = {FRAG_HEIGHT_BINDING}) uniform float c3d_fb_height;\n\
+             #define c3d_frag_coord vec4(gl_FragCoord.x, c3d_fb_height - gl_FragCoord.y, gl_FragCoord.z, gl_FragCoord.w)\n{out}"
+        );
+    }
     if stage == ShaderStage::Fragment && contains_word(&out, "gl_FragColor") {
         out = replace_word(&out, "gl_FragColor", "c3d_frag_color");
         // An explicit location is required here: unlike vertex attribute
@@ -643,6 +653,9 @@ const VERTEX_BINDING_BASE: u32 = 0;
 /// `256` stays comfortably below both that ceiling and any plausible
 /// GLES2 vertex-stage uniform-variable count.
 const FRAGMENT_BINDING_BASE: u32 = 256;
+/// The fragment-stage binding of the render target's height in pixels,
+/// present only in a shader that reads `gl_FragCoord`; not a guest uniform.
+pub const FRAG_HEIGHT_BINDING: u32 = 511;
 
 /// Replaces each `uniform` with `layout(binding = N) uniform` (keeping
 /// the word itself, unlike [`inject_attribute_locations`]'s `attribute`
