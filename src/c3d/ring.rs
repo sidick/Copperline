@@ -565,6 +565,7 @@ impl<'a> RingCursor<'a> {
                 | OP_VERTEX_ATTRIB_CONSTANT
                 | OP_DRAW_ARRAYS_PROG
                 | OP_DRAW_ELEMENTS_PROG
+                | OP_DRAW_ELEMENTS_BASE_VERTEX_PROG
                 | OP_FRAMEBUFFER_CREATE
                 | OP_FRAMEBUFFER_DESTROY
                 | OP_BIND_FRAMEBUFFER
@@ -1823,6 +1824,28 @@ impl<'a> RingCursor<'a> {
                     prim: w32(body, 0),
                     count: w32(body, 1),
                     index_type: w32(body, 2),
+                    // This opcode's payload has no base-vertex word at
+                    // all; `0` is the whole of its meaning here.
+                    base_vertex: 0,
+                    index_ref,
+                }
+            }
+            OP_DRAW_ELEMENTS_BASE_VERTEX_PROG => {
+                // Six words, not five -- and `base_vertex` sits BEFORE
+                // the ref, because every ref-bearing opcode on this wire
+                // ends with its ref's own two words, which is what lets
+                // `Ref::decode` always read the final pair.
+                fixed!(6);
+                let index_ref = Ref::decode(w32(body, 4), w32(body, 5));
+                check!(self.validate_ref(index_ref, start));
+                Command::DrawElementsProg {
+                    prim: w32(body, 0),
+                    count: w32(body, 1),
+                    index_type: w32(body, 2),
+                    // Signed two's-complement, per the spec row: GL's own
+                    // basevertex is a GLint and may legitimately be
+                    // negative (an index array biased above its mesh).
+                    base_vertex: w32(body, 3) as i32,
                     index_ref,
                 }
             }
@@ -4997,6 +5020,72 @@ mod tests {
         let ring = ring_with(4096, 0, &words);
         let step = decode_one_with(&ring, 0, 24, c);
         assert_eq!(step, err(ErrorCode::BadRef, 0, false));
+    }
+
+    /// `DRAW_ELEMENTS_BASE_VERTEX_PROG` (`0x0C02`) carries one more word
+    /// than `DRAW_ELEMENTS_PROG`, with `base_vertex` BEFORE the ref, and
+    /// decodes it as SIGNED -- GL's own basevertex is a GLint.
+    #[test]
+    fn draw_elements_base_vertex_prog_decodes_a_signed_offset() {
+        let c = config(true);
+        let words = [
+            header(OP_DRAW_ELEMENTS_BASE_VERTEX_PROG, 7),
+            4,                // prim
+            3,                // count
+            0x1405,           // GL_UNSIGNED_INT
+            (-7i32) as u32,   // base_vertex
+            0x1000,           // ref address
+            12,               // ref space|length
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one_with(&ring, 0, 28, c);
+        match step {
+            Step::Command(Command::DrawElementsProg { base_vertex, .. }) => {
+                assert_eq!(
+                    base_vertex, -7,
+                    "the base-vertex word must decode as two's-complement signed"
+                );
+            }
+            other => panic!("expected a DrawElementsProg command, got {other:?}"),
+        }
+    }
+
+    /// The length check is exact, which is precisely why this needed a
+    /// NEW opcode rather than a sixth word bolted onto `0x0C01`: a
+    /// five-word `0x0C02` is as much an error as a six-word `0x0C01`.
+    #[test]
+    fn draw_elements_base_vertex_prog_rejects_a_short_payload() {
+        let c = config(true);
+        let words = [
+            header(OP_DRAW_ELEMENTS_BASE_VERTEX_PROG, 6), // one word short
+            4,
+            3,
+            0x1405,
+            0x1000,
+            12,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one_with(&ring, 0, 24, c);
+        assert_eq!(step, err(ErrorCode::BadArg, 0, false));
+    }
+
+    /// And the converse: plain `0x0C01` must still reject a six-word
+    /// payload, so adding the sibling opcode cannot have loosened it.
+    #[test]
+    fn draw_elements_prog_still_rejects_a_base_vertex_sized_payload() {
+        let c = config(true);
+        let words = [
+            header(OP_DRAW_ELEMENTS_PROG, 7),
+            4,
+            3,
+            0x1405,
+            0,
+            0x1000,
+            12,
+        ];
+        let ring = ring_with(4096, 0, &words);
+        let step = decode_one_with(&ring, 0, 28, c);
+        assert_eq!(step, err(ErrorCode::BadArg, 0, false));
     }
 
     #[test]

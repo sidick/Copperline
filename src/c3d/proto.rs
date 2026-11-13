@@ -447,6 +447,7 @@ pub const OP_BLIT_FRAMEBUFFER: u16 = 0x0B0F;
 // `CAP_PROGRAMMABLE`.
 pub const OP_DRAW_ARRAYS_PROG: u16 = 0x0C00;
 pub const OP_DRAW_ELEMENTS_PROG: u16 = 0x0C01;
+pub const OP_DRAW_ELEMENTS_BASE_VERTEX_PROG: u16 = 0x0C02;
 
 // Programmable queries (0x0Dxx) -- `c3d-cmd-programmable-queries`,
 // `CAP_PROGRAMMABLE`.
@@ -1685,6 +1686,15 @@ pub enum Command<'a> {
         prim: u32,
         count: u32,
         index_type: u32,
+        /// `DRAW_ELEMENTS_BASE_VERTEX_PROG` (`0x0C02`)'s offset, added to
+        /// every index before the attribute slots are read. Always `0`
+        /// for plain `DRAW_ELEMENTS_PROG` (`0x0C01`), whose payload has
+        /// no such word -- one `Command` variant serves both opcodes so
+        /// there is a single dispatch arm and a single render path, and
+        /// so `0x0C01` provably stays byte-identical on the wire.
+        /// Signed: GL's own `basevertex` is a `GLint` and may be
+        /// negative.
+        base_vertex: i32,
         index_ref: Ref,
     },
 

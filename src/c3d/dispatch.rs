@@ -472,6 +472,9 @@ pub enum RenderOp<'a> {
         prim: state::PrimitiveType,
         count: u32,
         index_type: u32,
+        /// Added to every index before the attribute slots are read.
+        /// `0` for `DRAW_ELEMENTS_PROG`, whose payload has no such word.
+        base_vertex: i32,
         index_ref: Ref,
         state: State,
     },
@@ -2454,6 +2457,7 @@ impl Context {
                 prim,
                 count,
                 index_type,
+                base_vertex,
                 index_ref,
             } => {
                 let Some(prim) = self.decode_gl(state::PrimitiveType::from_gl(prim)) else {
@@ -2464,6 +2468,7 @@ impl Context {
                         prim,
                         count,
                         index_type,
+                        base_vertex,
                         index_ref,
                         state: self.state.clone(),
                     }),

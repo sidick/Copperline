@@ -6413,9 +6413,18 @@ impl Renderer {
                 prim,
                 count,
                 index_type,
+                base_vertex,
                 index_ref,
                 state,
-            } => self.op_draw_elements_prog(*prim, *count, *index_type, *index_ref, state, mem),
+            } => self.op_draw_elements_prog(
+                *prim,
+                *count,
+                *index_type,
+                *base_vertex,
+                *index_ref,
+                state,
+                mem,
+            ),
             RenderOp::Uniform {
                 program,
                 location,
@@ -10774,11 +10783,13 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn op_draw_elements_prog(
         &mut self,
         prim: PrimitiveType,
         count: u32,
         index_type: u32,
+        base_vertex: i32,
         index_ref: Ref,
         state: &State,
         mem: &mut dyn Memory,
@@ -10805,9 +10816,41 @@ impl Renderer {
         let bytes = mem.read(loc, needed).ok_or_else(|| {
             RenderError::BadMemory(format!("DRAW_ELEMENTS_PROG read from {loc:?}"))
         })?;
-        let base_indices: Vec<u32> = (0..count as usize)
-            .map(|i| read_index(bytes, i * bytes_per_index, index_type).unwrap_or(0))
-            .collect();
+        // DRAW_ELEMENTS_BASE_VERTEX_PROG (0x0C02): the offset is added
+        // HERE, to the decoded index, rather than handed to wgpu's own
+        // `draw_indexed` base_vertex parameter -- which would be wrong,
+        // not merely different. The vertex buffer `draw_prog` binds is
+        // not the guest's buffer: it is a fresh per-draw repack, densely
+        // identity-mapped from guest vertex 0 and sized exactly
+        // `max(index) + 1` (see `draw_prog`). A non-zero native
+        // base_vertex would therefore index past the end of a buffer
+        // that was never built to hold those vertices. Offsetting the
+        // index instead makes `vertex_count` grow to cover the shifted
+        // range automatically, so the repack picks up precisely the
+        // guest vertices GL says should be fetched -- for buffer-backed
+        // and constant attributes alike.
+        //
+        // Summed in i64: `base_vertex` is signed and an index is a full
+        // u32, so neither an i32 nor a u32 add can hold every legal
+        // pair. A negative sum is E_BAD_ARG per the spec row -- it is
+        // nonsense rather than the merely-undefined fetch an index past
+        // the end of a slot is, and left unchecked it would wrap into a
+        // ~4-billion-vertex index and a correspondingly absurd repack.
+        let mut base_indices: Vec<u32> = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            let raw = read_index(bytes, i * bytes_per_index, index_type).unwrap_or(0);
+            let sum = raw as i64 + base_vertex as i64;
+            if sum < 0 {
+                return Err(RenderError::GlError(state::GlError::InvalidValue))
+                    .inspect_err(|_| {
+                        log::warn!(
+                            "c3d: DRAW_ELEMENTS_BASE_VERTEX_PROG index {raw} + \
+                             base_vertex {base_vertex} is negative"
+                        )
+                    });
+            }
+            base_indices.push(sum as u32);
+        }
         self.draw_prog(prim, count, &base_indices, state)
     }
 
@@ -11013,6 +11056,30 @@ impl Renderer {
                 // one point `VERTEX_ATTRIB_POINTER`'s type is actually
                 // known (`Renderer::buffers`'s doc comment explains why it
                 // can't happen earlier, at upload time).
+                // Bound-check BEFORE allocating, not only while reading.
+                // The loop below already fails cleanly on a short buffer
+                // (`raw.get(..)` -> ShortPayload), but `vertex_count`
+                // comes from the largest index the draw names, so without
+                // this a wild index -- or, now, an innocuous index plus a
+                // large `base_vertex` -- would ask for a multi-gigabyte
+                // `with_capacity` and abort the process before the read
+                // ever got the chance to reject it. Same resulting error,
+                // raised early enough to be survivable.
+                let last_vertex_end = vertex_count.checked_sub(1).and_then(|last| {
+                    last.checked_mul(read_stride)?
+                        .checked_add(pointer.offset as usize)?
+                        .checked_add(pointer.size as usize * component_bytes)
+                });
+                match last_vertex_end {
+                    Some(end) if end <= raw.len() => {}
+                    // vertex_count == 0 draws nothing and needs no bytes.
+                    None if vertex_count == 0 => {}
+                    _ => {
+                        return Err(RenderError::ShortPayload(
+                            "programmable draw vertex attribute data",
+                        ));
+                    }
+                }
                 let mut gpu_bytes =
                     Vec::with_capacity(vertex_count * pointer.size as usize * component_bytes);
                 for v in 0..vertex_count {
@@ -21224,6 +21291,250 @@ mod tests {
              correctly reference vertex 0 (red) near the bottom-left \
              corner, interpolated exactly per the hand-worked barycentric \
              weights above: {bottom_left:?}"
+        );
+    }
+
+    /// `DRAW_ELEMENTS_BASE_VERTEX_PROG` (`0x0C02`): the offset must
+    /// actually be added to every index before the attribute slots are
+    /// read, which is what `GL_OES_draw_elements_base_vertex` promises.
+    ///
+    /// Designed so a no-op would FAIL rather than coincidentally pass:
+    /// the vertex buffer holds four BLACK corners first and then the
+    /// same four corners again with the bottom-left one RED, and the
+    /// index array names only the first four (`0,1,2,2,1,3`). With
+    /// `base_vertex = 4` the draw must reach the second, red-cornered
+    /// copy; with the offset dropped it would reach the all-black copy
+    /// and the asserted pixel would be black instead. The expected
+    /// value is the same hand-worked 191 the UNSIGNED_INT test above
+    /// derives, so the two tests cross-check each other.
+    #[test]
+    fn draw_elements_base_vertex_prog_applies_the_offset() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_TRIANGLES: u32 = 4;
+
+        let vs_src = b"attribute vec4 position;\nattribute vec4 color;\nvarying vec4 v_color;\nvoid main() { gl_Position = position; v_color = color; }\n";
+        let fs_src = b"precision mediump float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; }\n";
+
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            // Vertices 0..3: the same quad, every corner BLACK. Reached
+            // only if the base vertex is wrongly ignored.
+            -1.0, -1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+            // Vertices 4..7: the quad the draw should actually reach,
+            // bottom-left RED.
+            -1.0, -1.0, 0.0, 1.0,   1.0, 0.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,   0.0, 0.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let indices: Vec<u32> = vec![0, 1, 2, 2, 1, 3];
+        let indices_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_verts = 0x2000u32;
+        let a_indices = 0x2200u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        mem.write(MemLoc::Aperture(a_indices), &indices_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let base_commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 32, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[1, 4, GL_FLOAT, 0, 32, 16, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[1, 1]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &base_commands);
+
+        submit_commands_ctx(
+            &mut ctx,
+            &mut renderer,
+            &mut mem,
+            &[cmd(
+                proto::OP_DRAW_ELEMENTS_BASE_VERTEX_PROG,
+                &[
+                    GL_TRIANGLES,
+                    6,
+                    GL_UNSIGNED_INT,
+                    4, // base_vertex
+                    a_indices,
+                    indices_bytes.len() as u32,
+                ],
+            )],
+        );
+
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        // Same geometry and therefore the same hand-worked barycentric
+        // weights as the UNSIGNED_INT test above: (0.75, 0.125, 0.125)
+        // against (red, black, black) -> round(0.75 * 255) = 191.
+        let bottom_left = &pixels[(3 * 4) * 4..][..4];
+        assert_eq!(
+            bottom_left,
+            [191, 0, 0, 255],
+            "base_vertex 4 must shift every index onto the red-cornered \
+             second copy of the quad; black here means the offset was \
+             dropped and the all-black first copy was drawn: {bottom_left:?}"
+        );
+    }
+
+    /// A `base_vertex` that drives an index negative is `GL_INVALID_VALUE`
+    /// with no draw -- not an enormous unsigned index, which is what a
+    /// naive `u32` add would silently produce (and which would then ask
+    /// for a multi-gigabyte vertex repack).
+    #[test]
+    fn a_negative_base_vertex_sum_is_a_gl_error_and_draws_nothing() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_TRIANGLES: u32 = 4;
+
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let indices: Vec<u32> = vec![0, 1, 2];
+        let indices_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_verts = 0x2000u32;
+        let a_indices = 0x2200u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        mem.write(MemLoc::Aperture(a_indices), &indices_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        // Setup only -- no errors expected yet, so the asserting helper
+        // is right here.
+        submit_commands_ctx(
+            &mut ctx,
+            &mut renderer,
+            &mut mem,
+            &[
+                cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+                cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+                cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+                cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+                cmd(proto::OP_SHADER_COMPILE, &[1]),
+                cmd(proto::OP_SHADER_COMPILE, &[2]),
+                cmd(proto::OP_PROGRAM_CREATE, &[1]),
+                cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+                cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+                cmd(proto::OP_PROGRAM_LINK, &[1]),
+                cmd(proto::OP_USE_PROGRAM, &[1]),
+                cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+                cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+                cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 1.0]),
+                cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+                cmd(proto::OP_BUFFER_CREATE, &[1]),
+                cmd(
+                    proto::OP_BUFFER_DATA,
+                    &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                ),
+                cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 16, 0, 1]),
+                cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            ],
+        );
+
+        // The bad draw is submitted inline rather than through
+        // submit_commands_ctx, which asserts no error came back -- here
+        // an error IS the expected outcome, so it has to be inspected.
+        // Index 0 with base_vertex -1 sums to -1.
+        let bad_draw = cmd(
+            proto::OP_DRAW_ELEMENTS_BASE_VERTEX_PROG,
+            &[
+                GL_TRIANGLES,
+                3,
+                GL_UNSIGNED_INT,
+                (-1i32) as u32,
+                a_indices,
+                indices_bytes.len() as u32,
+            ],
+        );
+        let mut ring: Vec<u8> = bad_draw.clone();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        ctx.ring_head = 0;
+        let mut out = Vec::new();
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
+        assert_eq!(
+            ctx.error_code, 0,
+            "a negative sum is a GL error, NOT a protocol error -- it is \
+             only discoverable where the indices are read, so the command \
+             itself decodes perfectly well"
+        );
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, RenderError::GlError(state::GlError::InvalidValue))),
+            "a negative index sum must raise GL_INVALID_VALUE: {errs:?}"
+        );
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        assert_eq!(
+            &pixels[0..4],
+            &[0u8, 0, 255, 255][..],
+            "the refused draw must leave the cleared blue surface \
+             untouched: {pixels:?}"
         );
     }
 
