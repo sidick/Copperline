@@ -14661,7 +14661,7 @@ mod tests {
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
-        let top = &pixels[(0 * 16 + 3) * 4..][..4];
+        let top = &pixels[3 * 4..][..4];
         let bottom = &pixels[(15 * 16 + 3) * 4..][..4];
         assert!(top[0] > 230, "top row has the largest gl_FragCoord.y: {top:?}");
         assert!(bottom[0] < 25, "bottom row has the smallest: {bottom:?}");
