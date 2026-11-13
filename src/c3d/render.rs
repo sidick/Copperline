@@ -3433,6 +3433,10 @@ impl TexKind {
     }
 }
 
+/// Renderer-private texture id of the 1x1 opaque black texture an unbound or
+/// undefined 2D sampler reads; no guest id can reach it (ids are `1..MAX`).
+const DEFAULT_BLACK_TEXTURE_ID: u32 = u32::MAX;
+
 struct GpuTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -4703,6 +4707,14 @@ impl Renderer {
         // bind group layout entry's `count` would be rejected outright).
         // Request exactly what this adapter advertises, no more.
         let mut required_limits = wgpu::Limits::downlevel_defaults();
+        // Each active uniform is its own uniform buffer binding (see
+        // `draw_prog`), and a GLES2 fragment shader routinely declares
+        // more than wgpu's default of 12 uniform variables (boing2026's
+        // room shader has 14), so ask for whatever the adapter offers.
+        required_limits.max_uniform_buffers_per_shader_stage = adapter
+            .limits()
+            .max_uniform_buffers_per_shader_stage
+            .max(required_limits.max_uniform_buffers_per_shader_stage);
         if requested_features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY) {
             let adapter_limits = adapter.limits();
             required_limits.max_binding_array_elements_per_shader_stage =
@@ -6462,6 +6474,7 @@ impl Renderer {
         let mut errors = Vec::new();
         for op in ops {
             if let Err(e) = self.execute_op(op, mem) {
+                log::debug!("c3d: render op failed: {e:?}");
                 errors.push(e);
             }
         }
@@ -11532,9 +11545,11 @@ impl Renderer {
     ) -> Result<(), RenderError> {
         let program_id = state.current_program();
         let Some(prog) = self.programs.get(&(state.namespace(), program_id)) else {
+            log::debug!("c3d: programmable draw dropped: program {program_id} was never linked");
             return Ok(()); // never linked; a draw with it current has no effect
         };
         if !prog.link_status {
+            log::debug!("c3d: programmable draw dropped: program {program_id} is not linked");
             return Ok(());
         }
         // A program loaded via `PROGRAM_BINARY` owns its compiled modules
@@ -11554,7 +11569,10 @@ impl Renderer {
                 .and_then(|s| s.compiled.as_ref())
             {
                 Some(glsl::CompileResult::Ok(m)) => (**m).clone(),
-                _ => return Ok(()), // shader destroyed or re-sourced since link
+                _ => {
+                    log::debug!("c3d: programmable draw dropped: vertex shader {vs_id} gone since link");
+                    return Ok(());
+                } // shader destroyed or re-sourced since link
             };
             let fs_module = match self
                 .shaders
@@ -11879,9 +11897,43 @@ impl Renderer {
                 // an incomplete-framebuffer draw's `GL_INVALID_
                 // FRAMEBUFFER_OPERATION`, which `resolve_draw_target`
                 // also doesn't set).
+                // GLES2: a sampler reading an unbound or incomplete 2D
+                // texture yields (0, 0, 0, 1) and the draw still happens
+                // (boing2026 deliberately leaves a unit unbound).
+                let texture_id = if want_kind == TexKind::Flat
+                    && !self
+                        .textures
+                        .contains_key(&(state.namespace(), texture_id))
+                {
+                    let key = (state.namespace(), DEFAULT_BLACK_TEXTURE_ID);
+                    if !self.textures.contains_key(&key) {
+                        self.define_texture_level(
+                            state.namespace(),
+                            DEFAULT_BLACK_TEXTURE_ID,
+                            0,
+                            1,
+                            1,
+                            &[0, 0, 0, 255],
+                        )?;
+                    }
+                    DEFAULT_BLACK_TEXTURE_ID
+                } else {
+                    texture_id
+                };
                 match self.textures.get(&(state.namespace(), texture_id)) {
                     Some(tex) if tex.kind == want_kind => {}
-                    _ => return Ok(()),
+                    _ => {
+                        log::debug!(
+                            "c3d: programmable draw dropped: sampler {} wants a {:?} texture on unit {unit}, which has texture {texture_id} bound (renderer has it as {:?}; the state knows it as {})",
+                            interface_entry.map_or("?", |e| e.name.as_str()),
+                            want_kind,
+                            self.textures
+                                .get(&(state.namespace(), texture_id))
+                                .map(|t| t.kind),
+                            state.texture(texture_id).is_some()
+                        );
+                        return Ok(());
+                    }
                 }
                 texture_ids.push(texture_id);
             }
@@ -14359,6 +14411,70 @@ mod tests {
         assert_eq!(px[0], 255, "{px:?}");
         assert!((px[1] as i32 - 64).abs() <= 1, "{px:?}");
         assert!((px[2] as i32 - 128).abs() <= 1, "{px:?}");
+    }
+
+    /// A sampler reading a unit with no texture bound samples (0, 0, 0, 1)
+    /// and the draw still happens, per GLES2's incomplete-texture rule.
+    #[test]
+    fn an_unbound_sampler_reads_opaque_black_instead_of_dropping_the_draw() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"precision mediump float;\nuniform sampler2D t;\nvoid main() { gl_FragColor = texture2D(t, vec2(0.5)) + vec4(0.0, 0.0, 0.0, 0.0); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_verts) = (0x1000u32, 0x1100u32, 0x2100u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        let commands = [
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 1.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_UNIFORM_SAMPLER, &[1, 0, 2]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        assert_eq!(&pixels[(8 * 16 + 8) * 4..][..4], [0, 0, 0, 255]);
     }
 
     /// `VIEWPORT` must be honoured by a programmable draw on a device
