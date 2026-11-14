@@ -703,6 +703,7 @@ fn apply_texcoord_space(state: &State, unit: usize, tc: [f32; 2]) -> [f32; 2] {
 pub fn tex_wrap_to_address_mode(wrap: TexWrap) -> wgpu::AddressMode {
     match wrap.effective() {
         TexWrap::Repeat => wgpu::AddressMode::Repeat,
+        TexWrap::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
         TexWrap::ClampToEdge | TexWrap::Clamp => wgpu::AddressMode::ClampToEdge,
     }
 }
@@ -14870,6 +14871,15 @@ mod tests {
         // col.r = mix(0, 1, panel) = 0.84375; m.r = mix(0, 1, 0.25) = 0.25 (64).
         let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
         assert!(near(px[0], 215) && near(px[1], 64) && near(px[2], 215), "{px:?}");
+    }
+
+    /// `MIRRORED_REPEAT` maps to wgpu's mirror address mode.
+    #[test]
+    fn mirrored_repeat_wraps_by_mirroring() {
+        assert_eq!(
+            tex_wrap_to_address_mode(TexWrap::MirroredRepeat),
+            wgpu::AddressMode::MirrorRepeat
+        );
     }
 
     /// `VIEWPORT` must be honoured by a programmable draw on a device

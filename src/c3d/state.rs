@@ -365,6 +365,7 @@ gl_enum! {
         Clamp = 0x2900,         // GL_CLAMP
         Repeat = 0x2901,        // GL_REPEAT
         ClampToEdge = 0x812F,   // GL_CLAMP_TO_EDGE
+        MirroredRepeat = 0x8370, // GL_MIRRORED_REPEAT
     }
 }
 
@@ -4839,6 +4840,7 @@ mod tests {
         assert_eq!(TexWrap::from_gl(0x2901), Some(TexWrap::Repeat));
         assert_eq!(TexWrap::from_gl(0x2900), Some(TexWrap::Clamp));
         assert_eq!(TexWrap::from_gl(0x812F), Some(TexWrap::ClampToEdge));
+        assert_eq!(TexWrap::from_gl(0x8370), Some(TexWrap::MirroredRepeat));
         assert_eq!(TexWrap::from_gl(0x2902), None);
     }
 
