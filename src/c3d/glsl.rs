@@ -142,8 +142,22 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     out = strip_precision_statements(&out);
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
-    out = rewrite_sampler_calls(&out, "texture2D", "sampler2D");
-    out = rewrite_sampler_calls(&out, "textureCube", "samplerCube");
+    for (name, replacement, ctor) in [
+        ("texture2D", "texture", "sampler2D"),
+        ("texture2DLod", "textureLod", "sampler2D"),
+        ("texture2DLodEXT", "textureLod", "sampler2D"),
+        ("texture2DProj", "textureProj", "sampler2D"),
+        ("texture2DProjLod", "textureProjLod", "sampler2D"),
+        ("texture2DProjLodEXT", "textureProjLod", "sampler2D"),
+        ("texture2DGradEXT", "textureGrad", "sampler2D"),
+        ("texture2DProjGradEXT", "textureProjGrad", "sampler2D"),
+        ("textureCube", "texture", "samplerCube"),
+        ("textureCubeLod", "textureLod", "samplerCube"),
+        ("textureCubeLodEXT", "textureLod", "samplerCube"),
+        ("textureCubeGradEXT", "textureGrad", "samplerCube"),
+    ] {
+        out = rewrite_sampler_calls(&out, name, replacement, ctor);
+    }
     out = inject_uniform_bindings(&out, stage);
     out = inject_varying_locations(
         &out,
@@ -342,7 +356,12 @@ fn inject_attribute_locations(source: &str) -> String {
 /// uniform's name) -- GLES2 has no way to produce a sampler value other
 /// than naming a `uniform sampler2D`/`samplerCube` variable directly, so
 /// this always holds for valid input.
-fn rewrite_sampler_calls(source: &str, fn_name: &str, sampler_ctor: &str) -> String {
+fn rewrite_sampler_calls(
+    source: &str,
+    fn_name: &str,
+    replacement: &str,
+    sampler_ctor: &str,
+) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     loop {
@@ -377,7 +396,8 @@ fn rewrite_sampler_calls(source: &str, fn_name: &str, sampler_ctor: &str) -> Str
         let index_len = leading_bracket_len(after_ident).unwrap_or(0);
         let index_suffix = &after_ident[..index_len];
         let remainder = &after_ident[index_len..];
-        out.push_str("texture(");
+        out.push_str(replacement);
+        out.push('(');
         out.push_str(sampler_ctor);
         out.push('(');
         out.push_str(ident);
@@ -675,7 +695,18 @@ fn inject_uniform_bindings(source: &str, stage: ShaderStage) -> String {
         };
         out.push_str(&rest[..at]);
         let after_uniform = &rest[at + "uniform".len()..];
-        let after_ws = after_uniform.trim_start();
+        let mut after_ws = after_uniform.trim_start();
+        // `uniform mediump sampler2D s;`: the precision qualifier is
+        // meaningless to the split texture/sampler pair, and naga rejects
+        // it ahead of a sampler type, so it is dropped for samplers.
+        for q in ["lowp", "mediump", "highp"] {
+            if let Some(rest) = after_ws.strip_prefix(q) {
+                if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    after_ws = rest.trim_start();
+                    break;
+                }
+            }
+        }
         let type_len = after_ws
             .as_bytes()
             .iter()
@@ -2517,6 +2548,24 @@ mod derivative_tests {
             })
             .collect();
         assert!(locs.contains(&("a".to_string(), 0)) && locs.contains(&("b".to_string(), 1)), "{locs:?}");
+    }
+
+    #[test]
+    fn precision_qualified_samplers_and_the_lod_and_proj_lookups_compile() {
+        let CompileResult::Ok(_) = compile(
+            "precision mediump float;\nuniform mediump sampler2D t;\nuniform lowp samplerCube c;\nvarying vec4 uv;\n\
+             void main() { gl_FragColor = texture2D(t, uv.xy) + texture2DProj(t, uv.xyz) + texture2DProj(t, uv) + textureCube(c, uv.xyz); }\n",
+            ShaderStage::Fragment,
+        ) else {
+            panic!("a precision-qualified sampler and texture2DProj must compile");
+        };
+        let CompileResult::Ok(_) = compile(
+            "uniform samplerCube a;\nuniform sampler2D b;\nattribute vec4 p;\nvarying vec4 v;\n\
+             void main() { gl_Position = p; v = textureCubeLod(a, p.xyz, 1.0) + texture2DLod(b, p.xy, 0.0) + texture2DProjLod(b, p.xyz, 0.0); }\n",
+            ShaderStage::Vertex,
+        ) else {
+            panic!("texture2DLod/textureCubeLod/texture2DProjLod must compile in a vertex shader");
+        };
     }
 
 }
