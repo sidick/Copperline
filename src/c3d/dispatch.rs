@@ -722,6 +722,10 @@ const GL_TEXTURE_ENV_MODE: u32 = 0x2200;
 pub struct Context {
     pub state: State,
 
+    /// The command `apply` is running, as text, kept only while debug
+    /// logging is on so a latched protocol error can name its culprit.
+    last_command: String,
+
     /// `RING_BASE`. Not read by [`Context::submit`] itself -- the caller
     /// has already resolved `RING_BASE`/`RING_SIZE` into the `ring` slice
     /// it passes -- but carried here for a board layer's register reads
@@ -768,6 +772,7 @@ impl Context {
             fence_completed: 0,
             error_code: 0,
             error_offset: 0,
+            last_command: String::new(),
             halted: false,
             awaiting_sync: false,
         }
@@ -901,7 +906,18 @@ impl Context {
                     }
                 }
                 Some(ring::Step::Command(cmd)) => self.apply(cmd, start, config, out),
-                Some(ring::Step::Error(err)) => self.latch_protocol_error(err.code, err.offset),
+                Some(ring::Step::Error(err)) => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        let at = err.offset as usize;
+                        let hdr = ring.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                        let words: Vec<String> = (1..(hdr & 0xFFFF).min(12) as usize)
+                            .filter_map(|w| ring.get(at + w * 4..at + w * 4 + 4))
+                            .map(|b| format!("{:#x}", u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+                            .collect();
+                        self.last_command = format!("a ring-decoded command with header {hdr:#010x} (opcode {:#06x}, {} words) payload [{}]", hdr >> 16, hdr & 0xFFFF, words.join(", "));
+                    }
+                    self.latch_protocol_error(err.code, err.offset)
+                }
                 None => break,
             }
         }
@@ -986,6 +1002,7 @@ impl Context {
     }
 
     fn latch_protocol_error(&mut self, code: ErrorCode, offset: u32) {
+        log::warn!("c3d: protocol error {code:?} at ring offset {offset:#x} in {}", self.last_command);
         if self.error_code == 0 {
             self.error_code = code as u32;
             self.error_offset = offset;
@@ -1004,6 +1021,10 @@ impl Context {
         config: &DeviceConfig,
         out: &mut Vec<RenderOp<'a>>,
     ) {
+        if log::log_enabled!(log::Level::Debug) {
+            self.last_command.clear();
+            self.last_command.push_str(&format!("{cmd:.160?}"));
+        }
         match cmd {
             Command::Nop | Command::Flush | Command::Finish => {}
             Command::Fence { id } => out.push(RenderOp::Fence { id }),
