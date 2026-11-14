@@ -2324,7 +2324,9 @@ impl State {
     /// from a `from_gl`/`from_wire` call) and relies on the `Result`
     /// return of methods such as [`State::push_matrix`] for errors this
     /// module detects.
+    #[track_caller]
     pub fn raise_gl_error(&mut self, err: GlError) {
+        log::debug!("c3d: GL error {err:?} raised at {}", std::panic::Location::caller());
         if self.pending_gl_error.is_none() {
             self.pending_gl_error = Some(err);
         }
