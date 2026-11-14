@@ -871,6 +871,19 @@ pub fn encode_pixel_into(
 /// [`proto::SurfaceFormat::bytes_per_pixel`] (that method lives on the
 /// wire-level enum this module doesn't use; `state.rs`'s own
 /// [`WireSurfaceFormat`] has no equivalent, so this module supplies one).
+/// Alpha channel width of a surface format: `0` for the formats with no
+/// alpha at all, `1` for the 5-5-5 ones, `8` otherwise.
+pub fn surface_format_alpha_bits(fmt: WireSurfaceFormat) -> u32 {
+    match fmt {
+        WireSurfaceFormat::R5g6b5
+        | WireSurfaceFormat::R5g6b5Le
+        | WireSurfaceFormat::R8g8b8
+        | WireSurfaceFormat::B8g8r8 => 0,
+        WireSurfaceFormat::R5g5b5 | WireSurfaceFormat::R5g5b5Le => 1,
+        _ => 8,
+    }
+}
+
 pub fn surface_format_bytes_per_pixel(fmt: WireSurfaceFormat) -> u32 {
     match fmt {
         WireSurfaceFormat::R5g6b5
@@ -10730,9 +10743,25 @@ impl Renderer {
                 // exists at all.) `TEX_COPY_IMAGE`/`TEX_COPY_SUBIMAGE`/
                 // `BLIT_FRAMEBUFFER` share this exact helper for the same
                 // source format.
-                let bytes = self.copy_texture_rect_to_cpu_rgba8(
+                let mut bytes = self.copy_texture_rect_to_cpu_rgba8(
                     &color, src_format, src_z, level, 0, 0, src_width, src_height,
                 )?;
+                // The default framebuffer has only the channels its surface
+                // format has: reading one with no alpha channel yields
+                // alpha 1.0 whatever the shader wrote (the internal colour
+                // target is RGBA8 regardless), and a 1-bit alpha reads
+                // back 0 or 1.
+                if state.read_framebuffer() == 0 {
+                    if let Some(surf) = state.surface(state.draw_surface()) {
+                        match surface_format_alpha_bits(surf.format) {
+                            0 => bytes.chunks_exact_mut(4).for_each(|p| p[3] = 255),
+                            1 => bytes
+                                .chunks_exact_mut(4)
+                                .for_each(|p| p[3] = if p[3] >= 128 { 255 } else { 0 }),
+                            _ => {}
+                        }
+                    }
+                }
                 (bytes, src_width, src_height)
             }
         };
@@ -14880,6 +14909,42 @@ mod tests {
             tex_wrap_to_address_mode(TexWrap::MirroredRepeat),
             wgpu::AddressMode::MirrorRepeat
         );
+    }
+
+    /// A surface format with no alpha channel reads back with alpha 1.0
+    /// whatever was drawn into its (RGBA8) internal colour target.
+    #[test]
+    fn reading_a_no_alpha_surface_returns_opaque_alpha() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const R5G6B5: u32 = 1;
+        const A8R8G8B8: u32 = 5;
+        let mut mem = TestMemory::new(65536);
+        let commands = [
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 32, R5G6B5, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 0.5]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_READ_PIXELS, &[0, 0, 1, 1, A8R8G8B8, 4, 0, 0x6000, 4]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let px = mem.read(MemLoc::Aperture(0x6000), 4).unwrap().to_vec();
+        assert_eq!(px[0], 255, "alpha of a no-alpha surface reads 1.0: {px:?}");
+        assert_eq!(px[1], 255, "red survives: {px:?}");
     }
 
     /// `VIEWPORT` must be honoured by a programmable draw on a device
