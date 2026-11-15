@@ -3485,6 +3485,7 @@ type SamplerKey = (
     wgpu::AddressMode,
     wgpu::AddressMode,
     wgpu::FilterMode,
+    wgpu::FilterMode,
     Option<wgpu::MipmapFilterMode>,
     u16,
 );
@@ -5923,12 +5924,13 @@ impl Renderer {
     /// ([`tex_filter_mipmap_mode`]): `None` for the two non-mipmap modes,
     /// which must sample level 0 only even when the bound texture object
     /// has more levels -- wgpu has no "ignore the mips" switch, so this
-    /// pairs a `None` with `lod_max_clamp: 0.0` to get the same effect.
+    /// pairs a `None` with a small `lod_max_clamp` to get the same effect.
     fn sampler(
         &mut self,
         wrap_s: wgpu::AddressMode,
         wrap_t: wgpu::AddressMode,
         filter: wgpu::FilterMode,
+        mag_filter: wgpu::FilterMode,
         mipmap: Option<wgpu::MipmapFilterMode>,
         anisotropy: u16,
     ) -> &wgpu::Sampler {
@@ -5942,23 +5944,27 @@ impl Renderer {
         // -- `TEXTURE_MAX_ANISOTROPY_EXT` has never been an error to set
         // on a `NEAREST`-filtered texture in real GL either, it simply
         // has nothing to anisotropically filter between.
-        let anisotropy = if filter == wgpu::FilterMode::Linear {
+        let anisotropy = if filter == wgpu::FilterMode::Linear && mag_filter == wgpu::FilterMode::Linear {
             anisotropy
         } else {
             1
         };
-        let key = (wrap_s, wrap_t, filter, mipmap, anisotropy);
+        let key = (wrap_s, wrap_t, filter, mag_filter, mipmap, anisotropy);
         self.sampler_cache.entry(key).or_insert_with(|| {
             self.device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("c3d sampler"),
                 address_mode_u: wrap_s,
                 address_mode_v: wrap_t,
                 address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: filter,
+                mag_filter,
                 min_filter: filter,
                 mipmap_filter: mipmap.unwrap_or(wgpu::MipmapFilterMode::Nearest),
                 lod_min_clamp: 0.0,
-                lod_max_clamp: if mipmap.is_some() { 32.0 } else { 0.0 },
+                // A clamp of exactly 0 makes some GPUs (Metal) treat every
+                // sample as magnification; GL picks min/mag from the
+                // unclamped lambda. 0.25 still selects level 0 under a
+                // nearest mip filter.
+                lod_max_clamp: if mipmap.is_some() { 32.0 } else { 0.25 },
                 anisotropy_clamp: anisotropy,
                 ..Default::default()
             })
@@ -8623,17 +8629,24 @@ impl Renderer {
         // checker.
         let sampler_key = if key.textured {
             let obj = state.texture(primary_bound_tex);
-            let (ws, wt, min, aniso) = obj
-                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.max_anisotropy))
-                .unwrap_or((TexWrap::Repeat, TexWrap::Repeat, TexFilter::Linear, 1.0));
+            let (ws, wt, min, mag, aniso) = obj
+                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.mag_filter, t.max_anisotropy))
+                .unwrap_or((
+                    TexWrap::Repeat,
+                    TexWrap::Repeat,
+                    TexFilter::Linear,
+                    TexFilter::Linear,
+                    1.0,
+                ));
             let k: SamplerKey = (
                 tex_wrap_to_address_mode(ws),
                 tex_wrap_to_address_mode(wt),
                 tex_filter_to_wgpu(min),
+                tex_filter_to_wgpu(mag),
                 tex_filter_mipmap_mode(min),
                 aniso.round() as u16,
             );
-            self.sampler(k.0, k.1, k.2, k.3, k.4);
+            self.sampler(k.0, k.1, k.2, k.3, k.4, k.5);
             Some(k)
         } else {
             None
@@ -8644,17 +8657,24 @@ impl Renderer {
         // primary stage (see `pipeline_key_from_state`'s doc comment).
         let sampler_key1 = if key.textured1 {
             let obj = state.texture(bound_tex1);
-            let (ws, wt, min, aniso) = obj
-                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.max_anisotropy))
-                .unwrap_or((TexWrap::Repeat, TexWrap::Repeat, TexFilter::Linear, 1.0));
+            let (ws, wt, min, mag, aniso) = obj
+                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.mag_filter, t.max_anisotropy))
+                .unwrap_or((
+                    TexWrap::Repeat,
+                    TexWrap::Repeat,
+                    TexFilter::Linear,
+                    TexFilter::Linear,
+                    1.0,
+                ));
             let k: SamplerKey = (
                 tex_wrap_to_address_mode(ws),
                 tex_wrap_to_address_mode(wt),
                 tex_filter_to_wgpu(min),
+                tex_filter_to_wgpu(mag),
                 tex_filter_mipmap_mode(min),
                 aniso.round() as u16,
             );
-            self.sampler(k.0, k.1, k.2, k.3, k.4);
+            self.sampler(k.0, k.1, k.2, k.3, k.4, k.5);
             Some(k)
         } else {
             None
@@ -9993,6 +10013,14 @@ impl Renderer {
         // which at least cannot crash -- see `mip_extent`'s use below.
         let (base_w, base_h) = match existing {
             Some(tex) if level != 0 => (tex.width, tex.height),
+            // GL lets a texture's levels be specified in any order; until
+            // level 0 arrives, assume the base this level implies (exact
+            // for any power-of-two chain, and corrected -- with any level
+            // that disagrees dropped -- when level 0 is defined).
+            None if level != 0 => (
+                width.checked_shl(level).unwrap_or(width).min(1 << 16),
+                height.checked_shl(level).unwrap_or(height).min(1 << 16),
+            ),
             _ => (width, height),
         };
         let size = wgpu::Extent3d {
@@ -10033,6 +10061,9 @@ impl Renderer {
                     // wgpu to read past the old texture's actual bounds.
                     let w = mip_extent(tex.width, lvl);
                     let h = mip_extent(tex.height, lvl);
+                    if w != mip_extent(base_w, lvl) || h != mip_extent(base_h, lvl) {
+                        continue;
+                    }
                     let data = self.copy_texture_rect_to_cpu_face(
                         &tex.texture,
                         f,
@@ -12007,14 +12038,21 @@ impl Renderer {
             let mut keys = Vec::with_capacity(texture_ids.len());
             for &texture_id in texture_ids {
                 let obj = state.texture(texture_id);
-                let (ws, wt, min, aniso) = obj
-                    .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.max_anisotropy))
-                    .unwrap_or((TexWrap::Repeat, TexWrap::Repeat, TexFilter::Linear, 1.0));
+                let (ws, wt, min, mag, aniso) = obj
+                    .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.mag_filter, t.max_anisotropy))
+                    .unwrap_or((
+                        TexWrap::Repeat,
+                        TexWrap::Repeat,
+                        TexFilter::Linear,
+                        TexFilter::Linear,
+                        1.0,
+                    ));
                 let key: SamplerKey = if filterable {
                     (
                         tex_wrap_to_address_mode(ws),
                         tex_wrap_to_address_mode(wt),
                         tex_filter_to_wgpu(min),
+                        tex_filter_to_wgpu(mag),
                         tex_filter_mipmap_mode(min),
                         aniso.round() as u16,
                     )
@@ -12023,11 +12061,12 @@ impl Renderer {
                         tex_wrap_to_address_mode(ws),
                         tex_wrap_to_address_mode(wt),
                         wgpu::FilterMode::Nearest,
+                        wgpu::FilterMode::Nearest,
                         None,
                         1,
                     )
                 };
-                self.sampler(key.0, key.1, key.2, key.3, key.4);
+                self.sampler(key.0, key.1, key.2, key.3, key.4, key.5);
                 keys.push(key);
             }
             sampler_keys.push(keys);
@@ -14580,6 +14619,7 @@ mod tests {
             cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
             cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32]),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 1]),
@@ -14909,6 +14949,32 @@ mod tests {
             tex_wrap_to_address_mode(TexWrap::MirroredRepeat),
             wgpu::AddressMode::MirrorRepeat
         );
+    }
+
+    /// Levels may be specified in any order: defining level 1 before
+    /// level 0 must not leave level 1's data re-read at the wrong size
+    /// when level 0 arrives.
+    #[test]
+    fn mip_levels_defined_out_of_order_keep_their_data() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let ns = Namespace::Private(0);
+        let l1: Vec<u8> = (0..4 * 32).flat_map(|_| [10u8, 20, 30, 255]).collect();
+        let l0: Vec<u8> = (0..8 * 64).flat_map(|_| [200u8, 100, 50, 255]).collect();
+        renderer.define_texture_level(ns, 1, 1, 4, 32, &l1).unwrap();
+        renderer.define_texture_level(ns, 1, 0, 8, 64, &l0).unwrap();
+        let tex = renderer.textures[&(ns, 1)].texture.clone();
+        let got = renderer
+            .copy_texture_rect_to_cpu_face(&tex, 0, 1, 0, 0, 4, 32, 4)
+            .unwrap();
+        assert_eq!(&got[..4], &[10, 20, 30, 255]);
+        assert_eq!(&got[got.len() - 4..], &[10, 20, 30, 255]);
     }
 
     /// A surface format with no alpha channel reads back with alpha 1.0
@@ -18085,6 +18151,9 @@ mod tests {
         state.set_clear_color(0.0, 0.0, 0.0, 1.0);
 
         state.tex_create(1);
+        state
+            .set_tex_param(1, state::TexParam::MagFilter(TexFilter::Nearest))
+            .unwrap();
         state.tex_bind(0, 1);
         state.set_tex_env(0, state::TexEnvParam::Mode(TexEnvMode::Replace));
         state.enable(state::Capability::Texture2D);
@@ -18360,6 +18429,9 @@ mod tests {
         state.set_draw_surface(1);
         state.set_clear_color(0.0, 0.0, 0.0, 1.0);
         state.tex_create(1);
+        state
+            .set_tex_param(1, state::TexParam::MagFilter(TexFilter::Nearest))
+            .unwrap();
         state.tex_bind(0, 1);
         state.set_tex_env(0, state::TexEnvParam::Mode(TexEnvMode::Replace));
         state.set_tex_env(
