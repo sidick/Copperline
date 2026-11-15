@@ -6871,6 +6871,9 @@ impl Renderer {
         // that need no restriction (test off, or a rect that already
         // covers everything -- `set_draw_surface` resets scissor to the
         // whole surface, so an untouched scissor is "full" too).
+        if Self::scissor_excludes_everything(state, width, height) {
+            return Ok(());
+        }
         let scissor_rect = Self::clamped_scissor_rect(state, width, height);
 
         // `wgpu::LoadOp::Clear` covers the whole attachment and cannot be
@@ -8075,6 +8078,22 @@ impl Renderer {
     /// scissored, i.e. the caller draws (or clears) unrestricted. Shared
     /// by ordinary scissor-tested draws and [`Renderer::op_clear`]'s
     /// scissored-clear path, so the two can never clamp differently.
+    /// Whether an enabled `SCISSOR_TEST` leaves no pixel to touch (a
+    /// zero-area rect, or one wholly outside the target): GL then draws and
+    /// clears nothing, rather than treating the rect as absent.
+    fn scissor_excludes_everything(state: &State, width: u32, height: u32) -> bool {
+        let sc = state.raster.scissor;
+        if !state.is_enabled(state::Capability::ScissorTest) {
+            return false;
+        }
+        if sc.w == 0 || sc.h == 0 {
+            return true;
+        }
+        let x = sc.x.max(0) as u32;
+        let y = sc.y.max(0) as u32;
+        sc.w.min(width.saturating_sub(x)) == 0 || sc.h.min(height.saturating_sub(y)) == 0
+    }
+
     fn clamped_scissor_rect(
         state: &State,
         width: u32,
@@ -8572,6 +8591,9 @@ impl Renderer {
         vbuf: Vec<GpuVertex>,
         window_space: bool,
     ) -> Result<(), RenderError> {
+        if Self::scissor_excludes_everything(state, def.width, def.height) {
+            return Ok(());
+        }
         // The fixed-function tier has no cube texcoord source, so a unit
         // bound to a cube-map texture samples undefined colour, not an
         // error (`c3d-cmd-textures`'s "Textures" intro) -- treated here,
@@ -11741,6 +11763,9 @@ impl Renderer {
                 state::GlError::InvalidFramebufferOperation,
             ));
         };
+        if Self::scissor_excludes_everything(state, target_width, target_height) {
+            return Ok(());
+        }
 
         // One `wgpu::VertexBufferLayout`/bound buffer per shader input,
         // located by name (remapped through `PROGRAM_BIND_ATTRIB_LOCATION`
@@ -14280,6 +14305,38 @@ mod tests {
         }
     }
 
+    /// An enabled scissor with no area clears nothing; it is not "no scissor".
+    #[test]
+    fn a_zero_area_scissor_clears_nothing() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        submit_commands(
+            &mut renderer,
+            &[
+                cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+                cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+                cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 0.0, 1.0]),
+                cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+                cmd(proto::OP_ENABLE, &[0x0C11]),
+                cmd(proto::OP_SCISSOR, &[2, 2, 0, 5]),
+                cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 1.0]),
+                cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            ],
+        );
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        assert!(
+            pixels.chunks_exact(4).all(|p| p == [0, 0, 0, 255]),
+            "nothing may be cleared"
+        );
+    }
+
     /// `CLEAR` must act on the *bound draw framebuffer*, not
     /// unconditionally on the draw surface -- extending `DRAW_ARRAYS_PROG`/
     /// `DRAW_ELEMENTS_PROG`'s existing rule to `CLEAR` too (see
@@ -14821,7 +14878,7 @@ mod tests {
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
-        let top = &pixels[(1 * 16 + 8) * 4..][..4];
+        let top = &pixels[(16 + 8) * 4..][..4];
         let bottom = &pixels[(14 * 16 + 8) * 4..][..4];
         assert_eq!(top, [255, 0, 0, 255], "the top of the image samples the top half: {top:?}");
         assert_eq!(bottom, [0, 0, 255, 255], "the bottom samples the bottom half: {bottom:?}");
