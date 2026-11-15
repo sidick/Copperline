@@ -4283,7 +4283,7 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
         .filter(|(_, gv)| gv.space == naga::AddressSpace::Uniform)
         .filter_map(|(_, gv)| {
             let name = gv.name.clone()?;
-            if name == "c3d_fb_height" {
+            if name == "c3d_fb_height" || name == "c3d_vflip" {
                 return None;
             }
             let binding = gv.binding.as_ref()?.binding;
@@ -11704,6 +11704,10 @@ impl Renderer {
             .global_variables
             .iter()
             .any(|(_, g)| g.name.as_deref() == Some("c3d_fb_height"));
+        let uses_vflip = fs_module
+            .global_variables
+            .iter()
+            .any(|(_, g)| g.name.as_deref() == Some("c3d_vflip"));
 
         let (topology, order) = primitive_index_order(prim, count as usize)?;
         if order.is_empty() {
@@ -12162,6 +12166,44 @@ impl Renderer {
                 count: None,
             });
             bind_group_slot_buffers.push((glsl::FRAG_HEIGHT_BINDING, buf_index));
+        }
+        // Textures that are framebuffer attachments are sampled with `v`
+        // mirrored: see `glsl::add_texture_vflip`.
+        if uses_vflip {
+            let mut flags = [0f32; glsl::VFLIP_SLOTS as usize];
+            for (binding, _, texture_ids) in &sampler_textures {
+                let Some(frag) = binding.fragment_binding else {
+                    continue;
+                };
+                let slot = frag.wrapping_sub(glsl::FRAGMENT_BINDING_BASE);
+                if slot < glsl::VFLIP_SLOTS
+                    && texture_ids
+                        .first()
+                        .is_some_and(|&t| state.texture_is_render_target(t))
+                {
+                    flags[slot as usize] = 1.0;
+                }
+            }
+            let bytes: Vec<u8> = flags.iter().flat_map(|f| f.to_ne_bytes()).collect();
+            let buf_index = uniform_gpu_buffers.len();
+            uniform_gpu_buffers.push(self.device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("c3d texture vflip flags"),
+                    contents: &bytes,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            ));
+            bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: glsl::VFLIP_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+            bind_group_slot_buffers.push((glsl::VFLIP_BINDING, buf_index));
         }
         // `Vec<u32>`/`Vec<SamplerKey>` of length `1` for an ordinary
         // scalar sampler uniform (using a plain `TextureView`/`Sampler`
@@ -14684,6 +14726,105 @@ mod tests {
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(8 * 16 + 8) * 4..][..4];
         assert_eq!(px, [255, 0, 0, 255], "v=0.75 must read the top half (red), got {px:?}");
+    }
+
+    /// Sampling a rendered-to texture across the whole image must keep GL's
+    /// orientation (v = 1 is the top of what was drawn), not just at one point.
+    #[test]
+    fn a_rendered_texture_is_sampled_with_gl_orientation_across_the_image() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const RGBA8: u32 = 0;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_FRAMEBUFFER: u32 = 0x8D40;
+        const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let red = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        let probe = b"precision mediump float;\nuniform sampler2D t;\nuniform float v;\nvoid main() { gl_FragColor = texture2D(t, vec2(0.5, gl_FragCoord.y / 16.0)) + v * 0.0; }\n";
+        // Top half of clip space (y 0..1), two triangles.
+        let quad: Vec<f32> = vec![
+            -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+        ];
+        let big: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let quad_bytes: Vec<u8> = quad.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let big_bytes: Vec<u8> = big.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_red, a_probe, a_quad, a_big, a_tex) =
+            (0x1000u32, 0x1100u32, 0x1200u32, 0x2000u32, 0x2200u32, 0x3000u32);
+        let tex_init = [0u8, 0, 255, 255].repeat(16 * 16);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_red), red);
+        mem.write(MemLoc::Aperture(a_probe), probe);
+        mem.write(MemLoc::Aperture(a_quad), &quad_bytes);
+        mem.write(MemLoc::Aperture(a_big), &big_bytes);
+        mem.write(MemLoc::Aperture(a_tex), &tex_init);
+        let commands = [
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
+            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 1]),
+            cmd(proto::OP_FRAMEBUFFER_ATTACH_TEXTURE, &[GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 1, 0]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[3, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_red, red.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[3, a_probe, probe.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_SHADER_COMPILE, &[3]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_PROGRAM_CREATE, &[2]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[2, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[2, 3]),
+            cmd(proto::OP_PROGRAM_LINK, &[2]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, quad_bytes.len() as u32, 0x88E4, a_quad, quad_bytes.len() as u32]),
+            cmd(proto::OP_BUFFER_CREATE, &[2]),
+            cmd(proto::OP_BUFFER_DATA, &[2, big_bytes.len() as u32, 0x88E4, a_big, big_bytes.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            // Pass 1: red in the TOP half of the texture.
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
+            // Pass 2: sample the texture into the default framebuffer.
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 0]),
+            cmd(proto::OP_TEX_BIND, &[0, 1]),
+            cmd(proto::OP_USE_PROGRAM, &[2]),
+            cmd(proto::OP_UNIFORM_SAMPLER, &[2, 0, 0]),
+            cmd(proto::OP_UNIFORM, &[2, 1, GL_FLOAT, 1, 0.75f32.to_bits()]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 2]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let top = &pixels[(1 * 16 + 8) * 4..][..4];
+        let bottom = &pixels[(14 * 16 + 8) * 4..][..4];
+        assert_eq!(top, [255, 0, 0, 255], "the top of the image samples the top half: {top:?}");
+        assert_eq!(bottom, [0, 0, 255, 255], "the bottom samples the bottom half: {bottom:?}");
     }
 
     /// A feedback loop (texture bound for sampling is also the draw

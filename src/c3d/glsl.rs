@@ -181,6 +181,9 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
              #define c3d_frag_coord vec4(gl_FragCoord.x, c3d_fb_height - gl_FragCoord.y, gl_FragCoord.z, gl_FragCoord.w)\n{out}"
         );
     }
+    if stage == ShaderStage::Fragment {
+        out = add_texture_vflip(&out);
+    }
     if stage == ShaderStage::Fragment && contains_word(&out, "gl_FragColor") {
         out = replace_word(&out, "gl_FragColor", "c3d_frag_color");
         // An explicit location is required here: unlike vertex attribute
@@ -204,6 +207,109 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
         out = format!("{decls}{rewritten}");
     }
     out
+}
+
+/// A texture rendered into through a framebuffer holds its image top row
+/// first, while GL's `v = 0` is the bottom of an image. A texture that is a
+/// framebuffer attachment is therefore sampled with `v` mirrored: every 2D
+/// `texture`/`textureLod` call (already split into `sampler2D(x_tex, x_samp)`)
+/// gets its coordinate wrapped in `c3d_vf`, which mirrors `y` when the
+/// per-draw `c3d_vflip` flag for that sampler's binding slot is set.
+fn add_texture_vflip(source: &str) -> String {
+    let mut slots: Vec<(String, u32)> = Vec::new();
+    let marker = "layout(binding = ";
+    let mut from = 0;
+    while let Some(rel) = source[from..].find(marker) {
+        let start = from + rel + marker.len();
+        from = start;
+        let digits = source[start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let Ok(binding) = source[start..start + digits].parse::<u32>() else {
+            continue;
+        };
+        let tail = &source[start + digits..];
+        let Some(tail) = tail.strip_prefix(") uniform texture2D ") else {
+            continue;
+        };
+        let name_len = tail.bytes().take_while(|&b| is_ident_char(b)).count();
+        let name = &tail[..name_len];
+        if tail[name_len..].starts_with('[') {
+            // A sampler array needs a binding array, which wgpu refuses to
+            // share a bind group with a uniform buffer.
+            return source.to_string();
+        }
+        if let Some(base) = name.strip_suffix("_tex") {
+            if binding >= FRAGMENT_BINDING_BASE
+                && binding - FRAGMENT_BINDING_BASE < VFLIP_SLOTS
+            {
+                slots.push((base.to_string(), binding - FRAGMENT_BINDING_BASE));
+            }
+        }
+    }
+    if slots.is_empty() {
+        return source.to_string();
+    }
+
+    let mut calls: Vec<usize> = Vec::new();
+    for name in ["texture(sampler2D(", "textureLod(sampler2D("] {
+        let mut from = 0;
+        while let Some(rel) = source[from..].find(name) {
+            let at = from + rel;
+            if at == 0 || !is_ident_char(source.as_bytes()[at - 1]) {
+                calls.push(at);
+            }
+            from = at + name.len();
+        }
+    }
+    calls.sort_unstable();
+    calls.dedup();
+
+    let mut out = source.to_string();
+    let mut changed = false;
+    for &at in calls.iter().rev() {
+        let open = at + out[at..].find('(').expect("matched on a '('");
+        let Some(after_close) = matching_paren(&out, open) else {
+            continue;
+        };
+        let inner = &out[open + 1..after_close - 1];
+        let parts = split_top_level(inner);
+        if parts.len() < 2 {
+            continue;
+        }
+        let first = &inner[parts[0].0..parts[0].1];
+        let Some(after) = first.trim_start().strip_prefix("sampler2D(") else {
+            continue;
+        };
+        let name_len = after.bytes().take_while(|&b| is_ident_char(b)).count();
+        let Some(base) = after[..name_len].strip_suffix("_tex") else {
+            continue;
+        };
+        let Some(&(_, slot)) = slots.iter().find(|(n, _)| n == base) else {
+            continue;
+        };
+        let (cs, ce) = parts[1];
+        let coord = &inner[cs..ce];
+        let wrapped = format!(
+            " c3d_vf({}, c3d_vflip[{}][{}])",
+            coord.trim(),
+            slot / 4,
+            slot % 4
+        );
+        let abs_s = open + 1 + cs;
+        let abs_e = open + 1 + ce;
+        out.replace_range(abs_s..abs_e, &wrapped);
+        changed = true;
+    }
+    if !changed {
+        return source.to_string();
+    }
+    format!(
+        "layout(binding = {VFLIP_BINDING}) uniform vec4 c3d_vflip[{}];\n\
+         vec2 c3d_vf(vec2 uv, float f) {{ return vec2(uv.x, mix(uv.y, 1.0 - uv.y, f)); }}\n{out}",
+        VFLIP_SLOTS / 4
+    )
 }
 
 /// Rewrites every `gl_FragData[<literal>]` occurrence to a distinct
@@ -672,10 +778,17 @@ const VERTEX_BINDING_BASE: u32 = 0;
 /// generous-looking round number", it is close to the actual ceiling).
 /// `256` stays comfortably below both that ceiling and any plausible
 /// GLES2 vertex-stage uniform-variable count.
-const FRAGMENT_BINDING_BASE: u32 = 256;
+pub const FRAGMENT_BINDING_BASE: u32 = 256;
 /// The fragment-stage binding of the render target's height in pixels,
 /// present only in a shader that reads `gl_FragCoord`; not a guest uniform.
 pub const FRAG_HEIGHT_BINDING: u32 = 511;
+
+/// Binding of `c3d_vflip`, a `vec4[VFLIP_SLOTS / 4]` holding one flag per
+/// fragment-stage uniform slot (`binding - FRAGMENT_BINDING_BASE`): `1.0`
+/// when the sampler at that slot reads a texture that is also a
+/// framebuffer attachment.
+pub const VFLIP_BINDING: u32 = 510;
+pub const VFLIP_SLOTS: u32 = 64;
 
 /// Replaces each `uniform` with `layout(binding = N) uniform` (keeping
 /// the word itself, unlike [`inject_attribute_locations`]'s `attribute`
@@ -1853,6 +1966,16 @@ mod tests {
     const FRAGMENT_SRC_OK: &str = "precision mediump float;\nvoid main() {\n    gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);\n}\n";
     const FRAGMENT_SRC_BAD: &str =
         "precision mediump float;\nvoid main() {\n    gl_FragColor = vec4(1.0, 0.0, 0.0\n}\n";
+
+    #[test]
+    fn texture_calls_get_a_vflip_wrapped_coordinate() {
+        let src = "precision mediump float;\nuniform sampler2D tex;\nvarying vec2 uv;\nvoid main() { gl_FragColor = texture2D(tex, uv * 2.0); }\n";
+        let out = rewrite_to_core_profile(src, ShaderStage::Fragment);
+        assert!(
+            out.contains("c3d_vf(uv * 2.0, c3d_vflip[0][0])"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn compiles_a_sampler2d_uniform_through_the_full_pipeline() {

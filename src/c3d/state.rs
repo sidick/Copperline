@@ -3488,6 +3488,18 @@ impl State {
 
     // -- Framebuffers and renderbuffers (CAP_PROGRAMMABLE) ---------------
 
+    /// Whether texture `id` is attached to any framebuffer, as a colour or
+    /// depth/stencil attachment (a texture that gets rendered into).
+    pub fn texture_is_render_target(&self, id: u32) -> bool {
+        self.framebuffers.values().any(|fb| {
+            fb.colors.iter().flatten().chain(fb.depth_stencil.iter()).any(|a| {
+                matches!(a,
+                    FramebufferAttachment::Texture { id: t, .. }
+                    | FramebufferAttachment::TextureFace { id: t, .. } if *t == id)
+            })
+        })
+    }
+
     pub fn framebuffer(&self, id: u32) -> Option<&Framebuffer> {
         self.framebuffers.get(&id)
     }
