@@ -864,6 +864,37 @@ fn inject_uniform_bindings(source: &str, stage: ShaderStage) -> String {
             ));
             next_binding += 2;
             rest = &after_name[array_len..];
+        } else if let Some((int_ty, bool_ty, k)) = match type_name {
+            "bool" => Some(("int", "bool", 1)),
+            "bvec2" => Some(("ivec2", "bvec2", 2)),
+            "bvec3" => Some(("ivec3", "bvec3", 3)),
+            "bvec4" => Some(("ivec4", "bvec4", 4)),
+            _ => None,
+        } {
+            // A bool is not host-shareable, so it cannot live in a uniform
+            // buffer. The buffer holds ints; a macro turns uses back into
+            // the bool type. The `c3d_b<n>_` prefix lets reflection recover
+            // the real name and GL type.
+            let after_type = after_ws[type_len..].trim_start();
+            let name_len = after_type
+                .as_bytes()
+                .iter()
+                .take_while(|&&c| is_ident_char(c))
+                .count();
+            let name = &after_type[..name_len];
+            let after_name = after_type[name_len..].trim_start();
+            if let Some(tail) = after_name.strip_prefix(';') {
+                out.push_str(&format!(
+                    "layout(binding = {next_binding}) uniform {int_ty} c3d_b{k}_{name};\n\
+                     #define {name} {bool_ty}(c3d_b{k}_{name})\n"
+                ));
+                next_binding += 1;
+                rest = tail;
+            } else {
+                out.push_str(&format!("layout(binding = {next_binding}) uniform"));
+                next_binding += 1;
+                rest = after_uniform;
+            }
         } else {
             out.push_str(&format!("layout(binding = {next_binding}) uniform"));
             next_binding += 1;

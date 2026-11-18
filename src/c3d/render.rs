@@ -4131,6 +4131,7 @@ fn shader_stage(kind: ShaderKind) -> naga::ShaderStage {
 const GL_FLOAT_VEC2: u32 = 0x8B50;
 const GL_FLOAT_VEC3: u32 = 0x8B51;
 const GL_FLOAT_VEC4: u32 = 0x8B52;
+const GL_BOOL: u32 = 0x8B56; // BOOL_VEC2..4 follow
 const GL_INT_VEC2: u32 = 0x8B53;
 const GL_INT_VEC3: u32 = 0x8B54;
 const GL_INT_VEC4: u32 = 0x8B55;
@@ -4146,10 +4147,10 @@ const GL_SAMPLER_CUBE: u32 = 0x8B60;
 /// wouldn't produce.
 fn gl_type_byte_size(gl_type: u32) -> Option<usize> {
     match gl_type {
-        GL_FLOAT | GL_INT => Some(4),
-        GL_FLOAT_VEC2 | GL_INT_VEC2 => Some(8),
-        GL_FLOAT_VEC3 | GL_INT_VEC3 => Some(12),
-        GL_FLOAT_VEC4 | GL_INT_VEC4 => Some(16),
+        GL_FLOAT | GL_INT | GL_BOOL => Some(4),
+        GL_FLOAT_VEC2 | GL_INT_VEC2 | 0x8B57 => Some(8),
+        GL_FLOAT_VEC3 | GL_INT_VEC3 | 0x8B58 => Some(12),
+        GL_FLOAT_VEC4 | GL_INT_VEC4 | 0x8B59 => Some(16),
         GL_FLOAT_MAT2 => Some(16),
         GL_FLOAT_MAT3 => Some(36),
         GL_FLOAT_MAT4 => Some(64),
@@ -4288,6 +4289,21 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
             }
             let binding = gv.binding.as_ref()?.binding;
             let gl_type = naga_type_to_gl_enum(module, gv.ty)?;
+            // `glsl.rs` stores bool uniforms as ints under a `c3d_b<n>_` name.
+            if let Some(rest) = name.strip_prefix("c3d_b") {
+                if let Some((n, real)) = rest.split_once('_') {
+                    let bool_ty = match n {
+                        "1" => Some(GL_BOOL),
+                        "2" => Some(GL_BOOL + 1),
+                        "3" => Some(GL_BOOL + 2),
+                        "4" => Some(GL_BOOL + 3),
+                        _ => None,
+                    };
+                    if let Some(t) = bool_ty {
+                        return Some((real.to_string(), binding, t));
+                    }
+                }
+            }
             Some((name, binding, gl_type))
         })
         .collect()
@@ -11344,10 +11360,30 @@ impl Renderer {
             .programs
             .get_mut(&(namespace, program))
             .expect("checked above");
-        let native: Vec<u8> = values
-            .chunks_exact(4)
-            .flat_map(|w| w.iter().rev().copied())
-            .collect();
+        let is_bool = slot.interface[slot.attrib_count as usize..]
+            .iter()
+            .find(|e| location >= e.location && location < e.location + e.array_size.max(1))
+            .is_some_and(|e| (GL_BOOL..=GL_BOOL + 3).contains(&e.gl_type));
+        let native: Vec<u8> = if is_bool {
+            // A bool uniform is held as ints; floats and ints alike become 0/1.
+            values
+                .chunks_exact(4)
+                .flat_map(|w| {
+                    let word = [w[0], w[1], w[2], w[3]];
+                    let nonzero = if _type_ == GL_FLOAT {
+                        f32::from_bits(u32::from_be_bytes(word)) != 0.0
+                    } else {
+                        u32::from_be_bytes(word) != 0
+                    };
+                    u32::from(nonzero).to_ne_bytes()
+                })
+                .collect()
+        } else {
+            values
+                .chunks_exact(4)
+                .flat_map(|w| w.iter().rev().copied())
+                .collect()
+        };
         slot.uniform_values.insert(location, native);
         Ok(())
     }
@@ -14391,6 +14427,73 @@ mod tests {
         let loc = |n: &str| slot.interface.iter().find(|e| e.name == n).map(|e| e.location);
         assert_eq!(loc("a_second"), Some(0), "bound to 0");
         assert_eq!(loc("a_first"), Some(1), "takes the lowest free location");
+    }
+
+    /// A `uniform bool` is reflected as GL_BOOL and set through either the
+    /// int or the float entry point.
+    #[test]
+    fn a_bool_uniform_is_reflected_and_drives_the_shader() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"precision mediump float;\nuniform bool flag;\nuniform bvec2 pair;\nvoid main() { gl_FragColor = (flag && pair.y) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 1.0, 0.0, 1.0); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_v) = (0x1000u32, 0x1200u32, 0x2000u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs);
+        mem.write(MemLoc::Aperture(a_fs), fs);
+        mem.write(MemLoc::Aperture(a_v), &vb);
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, a_v, vb.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            // flag set with a float (nonzero), pair.y with an int
+            cmd(proto::OP_UNIFORM, &[1, 0, GL_FLOAT, 1, 1.0f32.to_bits()]),
+            cmd(proto::OP_UNIFORM, &[1, 1, 0x8B53, 1, 0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let slot = &renderer.programs[&(Namespace::Private(0), 1)];
+        assert!(slot.link_status, "{}", slot.info_log);
+        let ty = |n: &str| slot.interface.iter().find(|e| e.name == n).map(|e| e.gl_type);
+        assert_eq!(ty("flag"), Some(0x8B56));
+        assert_eq!(ty("pair"), Some(0x8B57));
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let px = &pixels[(4 * 8 + 4) * 4..][..4];
+        assert_eq!(px, [255, 0, 0, 255], "flag && pair.y selects red: {px:?}");
     }
 
     /// A wgpu validation error must be logged, not panic the emulator.
