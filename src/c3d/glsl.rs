@@ -1505,6 +1505,25 @@ fn check_es100_rules(source: &str, stage: ShaderStage) -> Option<String> {
             _ => i += 1,
         }
     }
+    // Varyings and attributes must be float-based (spec 4.3.5 / 4.3.4).
+    for qual in ["varying", "attribute"] {
+        let mut from = 0;
+        while let Some(rel) = find_word(&code[from..], qual) {
+            let at = from + rel + qual.len();
+            from = at;
+            let mut toks = code[at..].split_whitespace();
+            let mut ty = toks.next().unwrap_or("");
+            while matches!(ty, "lowp" | "mediump" | "highp" | "invariant") {
+                ty = toks.next().unwrap_or("");
+            }
+            let ty = ty.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+            if matches!(ty, "bool" | "bvec2" | "bvec3" | "bvec4" | "int" | "ivec2" | "ivec3" | "ivec4") {
+                return Some(format!(
+                    "ERROR: a {qual} may not have type '{ty}' in GLSL ES 1.00"
+                ));
+            }
+        }
+    }
     if stage == ShaderStage::Fragment && contains_word(&code, "attribute") {
         return Some("ERROR: 'attribute' is not allowed in a fragment shader".to_string());
     }
@@ -2293,6 +2312,22 @@ mod tests {
             assert!(out.contains(leaf), "{leaf} in {out}");
         }
         assert!(matches!(compile(src, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(src, ShaderStage::Fragment));
+    }
+
+    #[test]
+    fn integer_and_bool_varyings_and_attributes_are_rejected() {
+        for bad in [
+            "varying bool b;\nvoid main() { gl_Position = vec4(1.0); }",
+            "varying mediump ivec2 v;\nvoid main() { gl_Position = vec4(1.0); }",
+            "attribute int a;\nvoid main() { gl_Position = vec4(1.0); }",
+        ] {
+            assert!(
+                matches!(compile(bad, ShaderStage::Vertex), CompileResult::Err(_)),
+                "{bad}"
+            );
+        }
+        let ok = "varying mediump vec2 v;\nattribute vec4 a;\nvoid main() { v = a.xy; gl_Position = a; }";
+        assert!(matches!(compile(ok, ShaderStage::Vertex), CompileResult::Ok(_)));
     }
 
     #[test]
