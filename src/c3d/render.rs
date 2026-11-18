@@ -11063,7 +11063,31 @@ impl Renderer {
                     if let (Some(glsl::CompileResult::Ok(vs)), Some(glsl::CompileResult::Ok(fs))) =
                         (&vs_slot.compiled, &fs_slot.compiled)
                     {
-                        let attrib_entries = vertex_shader_inputs_typed(vs);
+                        let mut attrib_entries = vertex_shader_inputs_typed(vs);
+                        // `glBindAttribLocation` takes effect at link: a bound
+                        // name gets its location, every other attribute the
+                        // lowest free one in declaration order.
+                        let bound = self
+                            .programs
+                            .get(&(namespace, program))
+                            .map(|p| p.bound_attrib_locations.clone())
+                            .unwrap_or_default();
+                        let mut used: std::collections::BTreeSet<u32> = attrib_entries
+                            .iter()
+                            .filter_map(|(n, _, _)| bound.get(n).copied())
+                            .collect();
+                        let mut next = 0u32;
+                        for (name, location, _) in attrib_entries.iter_mut() {
+                            if let Some(&b) = bound.get(name.as_str()) {
+                                *location = b;
+                            } else {
+                                while used.contains(&next) {
+                                    next += 1;
+                                }
+                                *location = next;
+                                used.insert(next);
+                            }
+                        }
                         attrib_count = attrib_entries.len() as u32;
                         let (uniform_entries, bindings) = compute_uniform_interface(vs, fs);
                         interface = attrib_entries
@@ -11688,7 +11712,12 @@ impl Renderer {
             &mut vs_module,
             state.raster.clip_control == state::ClipControl::ZeroToOne,
         );
-        let bound_attrib_locations = prog.bound_attrib_locations.clone();
+        let bound_attrib_locations: std::collections::BTreeMap<String, u32> = prog
+            .interface
+            .iter()
+            .take(prog.attrib_count as usize)
+            .map(|e| (e.name.clone(), e.location))
+            .collect();
         let uniform_bindings = prog.uniform_bindings.clone();
         let uniform_values: Vec<Vec<u8>> = (0..uniform_bindings.len() as u32)
             .map(|i| prog.uniform_values.get(&i).cloned().unwrap_or_default())
@@ -14312,6 +14341,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `PROGRAM_BIND_ATTRIB_LOCATION` takes effect at link: the bound name
+    /// reports its location, the others take the lowest free ones.
+    #[test]
+    fn a_bound_attribute_location_is_reported_after_link() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        let vs = b"attribute vec4 a_first;\nattribute vec4 a_second;\nvoid main() { gl_Position = a_first + a_second; }\n";
+        let fs = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n";
+        let name = b"a_second";
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(0x1000), vs);
+        mem.write(MemLoc::Aperture(0x1200), fs);
+        mem.write(MemLoc::Aperture(0x1400), name);
+        let commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, 0x1200, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_BIND_ATTRIB_LOCATION, &[1, 0, 0x1400, name.len() as u32]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let slot = &renderer.programs[&(Namespace::Private(0), 1)];
+        assert!(slot.link_status, "{}", slot.info_log);
+        let loc = |n: &str| slot.interface.iter().find(|e| e.name == n).map(|e| e.location);
+        assert_eq!(loc("a_second"), Some(0), "bound to 0");
+        assert_eq!(loc("a_first"), Some(1), "takes the lowest free location");
     }
 
     /// A wgpu validation error must be logged, not panic the emulator.
