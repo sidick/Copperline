@@ -4751,6 +4751,13 @@ impl Renderer {
         }))
         .map_err(|e| RenderError::DeviceRequest(e.to_string()))?;
 
+        // A guest can hand the device shaders and state that wgpu rejects.
+        // Log and carry on (the invalid pipeline or command buffer is simply
+        // skipped) instead of panicking the whole emulator.
+        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+            log::warn!("c3d: wgpu validation error (draw dropped): {e}");
+        }));
+
         let polygon_mode_line_supported = device
             .features()
             .contains(wgpu::Features::POLYGON_MODE_LINE);
@@ -8149,6 +8156,8 @@ impl Renderer {
     ) -> Option<(f32, f32, f32, f32, f32, f32)> {
         let vp = state.raster.viewport;
         let (near, far) = state.raster.depth_range;
+        // GL allows near > far; wgpu's viewport needs min <= max.
+        let (near, far) = (near.min(far), near.max(far));
         let x = vp.x.max(0) as u32;
         let y = vp.y.max(0) as u32;
         let w = vp.w.min(width.saturating_sub(x));
@@ -14303,6 +14312,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A wgpu validation error must be logged, not panic the emulator.
+    #[test]
+    fn a_wgpu_validation_error_does_not_panic() {
+        let renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let _bad = renderer
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("deliberately invalid"),
+                source: wgpu::ShaderSource::Wgsl("this is not wgsl".into()),
+            });
+        renderer.queue.submit([]);
+    }
+
+    /// `glDepthRange(1, 0)` is legal GL; the viewport must not be rejected.
+    #[test]
+    fn a_reversed_depth_range_gives_a_valid_viewport() {
+        let mut state = State::new(state::Limits::default());
+        state.set_viewport(0, 0, 8, 8);
+        state.set_depth_range(1.0, 0.0);
+        let (.., near, far) = Renderer::clamped_viewport_for_programmable_draw(&state, 8, 8)
+            .expect("viewport");
+        assert!(near <= far, "{near} {far}");
     }
 
     /// An enabled scissor with no area clears nothing; it is not "no scissor".
