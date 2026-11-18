@@ -1226,6 +1226,90 @@ fn drop_emits_for(block: &mut naga::Block, replaced: &[naga::Handle<naga::Expres
     }
 }
 
+/// `source` with comments blanked (newlines kept) and preprocessor lines
+/// removed, so token-level checks do not trip on either.
+fn code_only(source: &str) -> String {
+    let b = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut line_start = true;
+    while i < b.len() {
+        if line_start {
+            let mut j = i;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'#' {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            line_start = false;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                if b[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push(' ');
+        } else {
+            if b[i] == b'\n' {
+                line_start = true;
+            }
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// GLSL ES 1.00 rules `glsl_lang` (a desktop-GLSL grammar) accepts but ES
+/// 1.00 forbids: the reserved operators (spec section 5.1), `attribute` in a
+/// fragment shader, and writing both `gl_FragColor` and `gl_FragData`.
+fn check_es100_rules(source: &str, stage: ShaderStage) -> Option<String> {
+    let code = code_only(source);
+    let b = code.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        match c {
+            b'&' | b'|' | b'^' if next == Some(c) => i += 2,
+            b'&' | b'|' | b'^' | b'%' | b'~' => {
+                return Some(format!(
+                    "ERROR: reserved operator '{}' is not supported in GLSL ES 1.00",
+                    c as char
+                ));
+            }
+            b'<' | b'>' if next == Some(c) => {
+                return Some(format!(
+                    "ERROR: reserved operator '{0}{0}' is not supported in GLSL ES 1.00",
+                    c as char
+                ));
+            }
+            _ => i += 1,
+        }
+    }
+    if stage == ShaderStage::Fragment && contains_word(&code, "attribute") {
+        return Some("ERROR: 'attribute' is not allowed in a fragment shader".to_string());
+    }
+    if contains_word(&code, "gl_FragColor") && contains_word(&code, "gl_FragData") {
+        return Some(
+            "ERROR: a shader may not use both gl_FragColor and gl_FragData".to_string(),
+        );
+    }
+    None
+}
+
 pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
     use glsl_lang::ast::TranslationUnit;
     use glsl_lang::parse::{DefaultParse, ParseOptions};
@@ -1236,6 +1320,9 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
     };
     if let Err(e) = TranslationUnit::parse_with_options(source, &parse_options) {
         return CompileResult::Err(e.to_string());
+    }
+    if let Some(msg) = check_es100_rules(source, stage) {
+        return CompileResult::Err(msg);
     }
 
     let rewritten = rewrite_to_core_profile(source, stage);
@@ -1966,6 +2053,25 @@ mod tests {
     const FRAGMENT_SRC_OK: &str = "precision mediump float;\nvoid main() {\n    gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);\n}\n";
     const FRAGMENT_SRC_BAD: &str =
         "precision mediump float;\nvoid main() {\n    gl_FragColor = vec4(1.0, 0.0, 0.0\n}\n";
+
+    #[test]
+    fn es100_reserved_operators_and_stage_rules_are_rejected() {
+        let ok = "precision mediump float;\nvoid main() { bool b = true && false || true ^^ false; gl_FragColor = vec4(1.0); } // % & | << >>\n";
+        assert!(matches!(compile(ok, ShaderStage::Fragment), CompileResult::Ok(_)));
+        for bad in [
+            "void main() { int i = 5 % 2; gl_FragColor = vec4(1.0); }",
+            "void main() { int i = 1 << 2; gl_FragColor = vec4(1.0); }",
+            "void main() { int i = 1; i |= 2; gl_FragColor = vec4(1.0); }",
+            "attribute vec4 a;\nvoid main() { gl_FragColor = a; }",
+            "void main() { gl_FragColor = vec4(1.0); gl_FragData[0] = vec4(1.0); }",
+        ] {
+            let src = format!("precision mediump float;\n{bad}\n");
+            assert!(
+                matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn texture_calls_get_a_vflip_wrapped_coordinate() {
