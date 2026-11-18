@@ -140,6 +140,12 @@ use naga::ShaderStage;
 pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     let mut out = strip_es_version_directive(source);
     out = strip_precision_statements(&out);
+    // Precision qualifiers mean nothing to the f32 GPU path and naga rejects
+    // them in several places (parameters, return types, struct members,
+    // varyings), so every one is dropped.
+    for q in ["lowp", "mediump", "highp"] {
+        out = replace_word(&out, q, "");
+    }
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
     for (name, replacement, ctor) in [
@@ -2053,6 +2059,21 @@ mod tests {
     const FRAGMENT_SRC_OK: &str = "precision mediump float;\nvoid main() {\n    gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);\n}\n";
     const FRAGMENT_SRC_BAD: &str =
         "precision mediump float;\nvoid main() {\n    gl_FragColor = vec4(1.0, 0.0, 0.0\n}\n";
+
+    #[test]
+    fn precision_qualifiers_on_parameters_returns_and_members_compile() {
+        let vs = "attribute highp vec4 a_position;\n\
+                  varying mediump float v_out;\n\
+                  uniform mediump float u_var;\n\
+                  struct S { mediump vec2 m; lowp float k; };\n\
+                  mediump float cmp(mediump float a, mediump float b) { return abs(a - b) < 0.05 ? 1.0 : 0.0; }\n\
+                  void main() { S s; s.m = vec2(1.0); s.k = 1.0; gl_Position = a_position; v_out = cmp(u_var, 4.31) * s.k; }\n";
+        assert!(
+            matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)),
+            "{:?}",
+            compile(vs, ShaderStage::Vertex)
+        );
+    }
 
     #[test]
     fn es100_reserved_operators_and_stage_rules_are_rejected() {
