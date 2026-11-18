@@ -6489,12 +6489,7 @@ impl Renderer {
             // approximation when they genuinely differ. See
             // docs/internals/c3d.md's POLYGON_MODE bullet.
             polygon_mode: raster.polygon_mode_front.into(),
-            color_write: (
-                raster.color_mask.r,
-                raster.color_mask.g,
-                raster.color_mask.b,
-                raster.color_mask.a,
-            ),
+            color_write: Self::effective_color_write(state),
             surface_format: surface_format.into(),
             polygon_offset: if state.is_enabled(state::Capability::PolygonOffsetFill) {
                 Some(PolygonOffsetKey::new(
@@ -6911,7 +6906,7 @@ impl Renderer {
         let mask_full = state.raster.color_mask.r
             && state.raster.color_mask.g
             && state.raster.color_mask.b
-            && state.raster.color_mask.a;
+            && (state.raster.color_mask.a || Self::draw_target_lacks_alpha(state));
         // Real GL only lets SCISSOR restrict a clear when GL_SCISSOR_TEST
         // is enabled, and only within the surface's own bounds --
         // `clamped_scissor_rect` returns `None` for exactly the cases
@@ -6942,6 +6937,7 @@ impl Renderer {
             mask & proto::CLEAR_MASK_STENCIL != 0 && (scissor_rect.is_some() || !stencil_mask_full);
 
         let [r, g, b, a] = state.raster.clear_color;
+        let a = if Self::draw_target_lacks_alpha(state) { 1.0 } else { a };
         let load_color = if mask & proto::CLEAR_MASK_COLOR != 0 && !color_needs_draw {
             wgpu::LoadOp::Clear(wgpu::Color {
                 r: r as f64,
@@ -7058,7 +7054,7 @@ impl Renderer {
                         state.raster.color_mask.r,
                         state.raster.color_mask.g,
                         state.raster.color_mask.b,
-                        state.raster.color_mask.a,
+                        state.raster.color_mask.a || Self::draw_target_lacks_alpha(state),
                     )
                 } else {
                     (false, false, false, false)
@@ -8125,6 +8121,24 @@ impl Renderer {
     /// scissored, i.e. the caller draws (or clears) unrestricted. Shared
     /// by ordinary scissor-tested draws and [`Renderer::op_clear`]'s
     /// scissored-clear path, so the two can never clamp differently.
+    /// The draw target is the default framebuffer in a surface format with no
+    /// alpha channel. The internal colour target always has one, so such a
+    /// target keeps alpha at 1.0: clears write 1.0 and draws never touch it,
+    /// which is what blend factors reading destination alpha must see.
+    fn draw_target_lacks_alpha(state: &State) -> bool {
+        state.draw_framebuffer() == 0
+            && state
+                .surface(state.draw_surface())
+                .is_some_and(|s| surface_format_alpha_bits(s.format) == 0)
+    }
+
+    /// The colour write mask draws use: `COLOR_MASK`, minus alpha on a target
+    /// without an alpha channel.
+    fn effective_color_write(state: &State) -> (bool, bool, bool, bool) {
+        let m = state.raster.color_mask;
+        (m.r, m.g, m.b, m.a && !Self::draw_target_lacks_alpha(state))
+    }
+
     /// Whether an enabled `SCISSOR_TEST` leaves no pixel to touch (a
     /// zero-area rect, or one wholly outside the target): GL then draws and
     /// clears nothing, rather than treating the rect as absent.
@@ -12526,7 +12540,23 @@ impl Renderer {
             targets[loc as usize] = Some(wgpu::ColorTargetState {
                 format: target_format(loc as usize),
                 blend,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: {
+                    let (r, g, b, a) = Self::effective_color_write(state);
+                    let mut m = wgpu::ColorWrites::empty();
+                    if r {
+                        m |= wgpu::ColorWrites::RED;
+                    }
+                    if g {
+                        m |= wgpu::ColorWrites::GREEN;
+                    }
+                    if b {
+                        m |= wgpu::ColorWrites::BLUE;
+                    }
+                    if a {
+                        m |= wgpu::ColorWrites::ALPHA;
+                    }
+                    m
+                },
             });
         }
         // Owned views first (one per used location, a real attachment or
@@ -14669,6 +14699,71 @@ mod tests {
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         assert_eq!(px, [0, 255, 0, 255], "the offset draw must win depth: {px:?}");
+    }
+
+    /// On a surface with no alpha channel, destination alpha is 1.0 for blending
+    /// whatever the shader writes: `ONE_MINUS_DST_ALPHA` must give zero.
+    #[test]
+    fn destination_alpha_reads_as_one_on_a_surface_without_alpha() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const R5G6B5: u32 = 1;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 0.5); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(0x1000), vs);
+        mem.write(MemLoc::Aperture(0x1100), fs);
+        mem.write(MemLoc::Aperture(0x2000), &vb);
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 16, R5G6B5, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            // Clear alpha 0.25: a no-alpha surface still has destination alpha 1.
+            cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 1.0, 0.0, 0.25]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_ENABLE, &[0x0BE2]), // BLEND
+            // result = src * ONE + dst * ONE_MINUS_DST_ALPHA
+            cmd(proto::OP_BLEND_FUNC, &[1, 0x0305]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, 0x1100, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let px = &pixels[(4 * 8 + 4) * 4..][..4];
+        // dst alpha 1 -> destination term 0 -> pure source red.
+        assert_eq!((px[0], px[1]), (255, 0), "{px:?}");
     }
 
     /// A wgpu validation error must be logged, not panic the emulator.
