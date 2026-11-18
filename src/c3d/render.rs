@@ -8136,9 +8136,9 @@ impl Renderer {
         if sc.w == 0 || sc.h == 0 {
             return true;
         }
-        let x = sc.x.max(0) as u32;
-        let y = sc.y.max(0) as u32;
-        sc.w.min(width.saturating_sub(x)) == 0 || sc.h.min(height.saturating_sub(y)) == 0
+        let x1 = (i64::from(sc.x) + i64::from(sc.w)).min(i64::from(width));
+        let y1 = (i64::from(sc.y) + i64::from(sc.h)).min(i64::from(height));
+        x1 <= i64::from(sc.x).max(0) || y1 <= i64::from(sc.y).max(0)
     }
 
     fn clamped_scissor_rect(
@@ -8150,11 +8150,13 @@ impl Renderer {
         if scissor.w == 0 || scissor.h == 0 || !state.is_enabled(state::Capability::ScissorTest) {
             return None;
         }
-        let x = scissor.x.max(0) as u32;
-        let y = scissor.y.max(0) as u32;
-        let sw = scissor.w.min(width.saturating_sub(x));
-        let sh = scissor.h.min(height.saturating_sub(y));
-        (sw > 0 && sh > 0).then_some((x, y, sw, sh))
+        // The rect may hang off any edge: intersect it with the target
+        // rather than just clamping its origin.
+        let x0 = i64::from(scissor.x).max(0);
+        let y0 = i64::from(scissor.y).max(0);
+        let x1 = (i64::from(scissor.x) + i64::from(scissor.w)).min(i64::from(width));
+        let y1 = (i64::from(scissor.y) + i64::from(scissor.h)).min(i64::from(height));
+        (x1 > x0 && y1 > y0).then(|| (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
     }
 
     /// `BLEND_COLOR`'s current value (spec draft 0.19, opcode `0x021E`)
@@ -14613,6 +14615,20 @@ mod tests {
         let (.., near, far) = Renderer::clamped_viewport_for_programmable_draw(&state, 8, 8)
             .expect("viewport");
         assert!(near <= far, "{near} {far}");
+    }
+
+    /// A scissor hanging off the left or bottom edge is intersected with the
+    /// target, not just moved: x = -4, w = 8 on an 8-wide target covers 4 columns.
+    #[test]
+    fn a_scissor_hanging_off_the_origin_is_intersected_with_the_target() {
+        let mut state = State::new(state::Limits::default());
+        state.enable(state::Capability::ScissorTest);
+        state.set_scissor(-4, -2, 8, 6);
+        assert_eq!(Renderer::clamped_scissor_rect(&state, 8, 8), Some((0, 0, 4, 4)));
+        state.set_scissor(6, 6, 8, 8);
+        assert_eq!(Renderer::clamped_scissor_rect(&state, 8, 8), Some((6, 6, 2, 2)));
+        state.set_scissor(-9, 0, 8, 8);
+        assert_eq!(Renderer::clamped_scissor_rect(&state, 8, 8), None);
     }
 
     /// An enabled scissor with no area clears nothing; it is not "no scissor".
