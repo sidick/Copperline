@@ -1914,16 +1914,19 @@ impl ZorroDevice for C3dBoard {
         } else {
             // Plain aperture read: ordinary board memory, window-relative
             // `off` translated to an offset from the aperture's own start.
+            // Read exactly `size` bytes from `off`: a 68020 long access at a
+            // word-aligned (not long-aligned) address spans two longwords,
+            // and must not be treated as a register-style aligned read.
             let mut buf = [0u8; 4];
-            let reg_off = off & !0x3;
-            if let Some(rel) = reg_off.checked_sub(self.aperture_offset) {
+            if let Some(rel) = off.checked_sub(self.aperture_offset) {
                 let rel = rel as usize;
-                let n = self.aperture.len().saturating_sub(rel).min(4);
+                let n = self.aperture.len().saturating_sub(rel).min(size.min(4));
                 if n > 0 {
-                    buf[..n].copy_from_slice(&self.aperture[rel..rel + n]);
+                    buf[4 - size.min(4)..4 - size.min(4) + n]
+                        .copy_from_slice(&self.aperture[rel..rel + n]);
                 }
             }
-            u32::from_be_bytes(buf)
+            return u32::from_be_bytes(buf);
         };
         extract_be(value, off & 0x3, size)
     }
@@ -2121,6 +2124,25 @@ mod tests {
         assert_eq!(b.read(greg::ID + 1, 1, &mut h), 0x33);
         assert_eq!(b.read(greg::ID, 2, &mut h), 0x4333);
         assert_eq!(b.read(greg::ID + 2, 2, &mut h), 0x4420);
+    }
+
+    /// A long read at a word-aligned, not long-aligned, aperture address
+    /// returns the four bytes at that address (a 68020 allows it; CopyMem
+    /// issues them), not zero.
+    #[test]
+    fn a_long_read_at_a_word_aligned_aperture_offset_spans_two_longwords() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        let base = b.aperture_offset;
+        for (i, v) in [0x11u32, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88].iter().enumerate() {
+            b.write(base + i as u32, 1, *v, &mut h);
+        }
+        assert_eq!(b.read(base + 2, 4, &mut h), 0x3344_5566);
+        assert_eq!(b.read(base + 1, 4, &mut h), 0x2233_4455);
+        assert_eq!(b.read(base + 4, 4, &mut h), 0x5566_7788);
+        assert_eq!(b.read(base + 3, 2, &mut h), 0x4455);
+        assert_eq!(b.read(base + 6, 1, &mut h), 0x77);
     }
 
     #[test]
