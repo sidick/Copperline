@@ -148,6 +148,7 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     }
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
+    out = flatten_struct_uniforms(&out);
     for (name, replacement, ctor) in [
         ("texture2D", "texture", "sampler2D"),
         ("texture2DLod", "textureLod", "sampler2D"),
@@ -1263,6 +1264,174 @@ fn drop_emits_for(block: &mut naga::Block, replaced: &[naga::Handle<naga::Expres
     }
 }
 
+/// One GLSL ES struct: member (type, name, array length).
+type StructDef = Vec<(String, String, Option<u32>)>;
+
+fn strip_comments(source: &str) -> String {
+    let b = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                if b[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push(' ');
+        } else {
+            let ch_len = source[i..].chars().next().map_or(1, |c| c.len_utf8());
+            out.push_str(&source[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+/// Every `struct Name { type member[N]; ... };` in `source`.
+fn parse_structs(source: &str) -> std::collections::HashMap<String, StructDef> {
+    let mut defs = std::collections::HashMap::new();
+    let mut from = 0;
+    while let Some(rel) = find_word(&source[from..], "struct") {
+        let at = from + rel;
+        from = at + "struct".len();
+        let rest = source[from..].trim_start();
+        let name_len = rest.bytes().take_while(|&c| is_ident_char(c)).count();
+        let name = &rest[..name_len];
+        let after = rest[name_len..].trim_start();
+        let Some(body) = after.strip_prefix('{') else {
+            continue;
+        };
+        let Some(end) = body.find('}') else {
+            continue;
+        };
+        let mut members = StructDef::new();
+        for decl in body[..end].split(';') {
+            let toks: Vec<&str> = decl.split_whitespace().collect();
+            if toks.len() < 2 {
+                continue;
+            }
+            let ty = toks[0].to_string();
+            let rest = toks[1..].join("");
+            for one in rest.split(',') {
+                let (mname, len) = match one.split_once('[') {
+                    Some((n, l)) => (n, l.trim_end_matches(']').parse::<u32>().ok()),
+                    None => (one, None),
+                };
+                if !mname.is_empty() {
+                    members.push((ty.clone(), mname.to_string(), len));
+                }
+            }
+        }
+        if !name.is_empty() {
+            defs.insert(name.to_string(), members);
+        }
+    }
+    defs
+}
+
+/// Leaves of struct `ty`: (GLSL type, access path like `m1.x` or `a[1]`).
+fn struct_leaves(
+    defs: &std::collections::HashMap<String, StructDef>,
+    ty: &str,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    let Some(members) = defs.get(ty) else {
+        return;
+    };
+    for (mty, mname, len) in members {
+        let count = len.unwrap_or(1);
+        for i in 0..count {
+            let path = match len {
+                Some(_) => format!("{prefix}{mname}[{i}]"),
+                None => format!("{prefix}{mname}"),
+            };
+            if defs.contains_key(mty) {
+                struct_leaves(defs, mty, &format!("{path}."), out);
+            } else {
+                out.push((mty.clone(), path));
+            }
+        }
+    }
+}
+
+/// GLES2 reports a struct uniform one active uniform per member
+/// (`u.m0`, `u.a[1]`, `u.s.x`). A struct uniform is therefore split into one
+/// plain uniform per leaf (named `c3d_s__<path>`, `.` as `__` and `[i]` as
+/// `__ix<i>`, decoded again by reflection), and the struct itself becomes a
+/// private global filled from those leaves by a wrapper `main`.
+fn flatten_struct_uniforms(source: &str) -> String {
+    let src = strip_comments(source);
+    let defs = parse_structs(&src);
+    if defs.is_empty() || find_word(&src, "uniform").is_none() {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut rest = src.as_str();
+    let mut inits = String::new();
+    let mut flattened = false;
+    while let Some(at) = find_word(rest, "uniform") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + "uniform".len()..];
+        let t = after.trim_start();
+        let ty_len = t.bytes().take_while(|&c| is_ident_char(c)).count();
+        let ty = &t[..ty_len];
+        let t2 = t[ty_len..].trim_start();
+        let nlen = t2.bytes().take_while(|&c| is_ident_char(c)).count();
+        let var = &t2[..nlen];
+        let tail = t2[nlen..].trim_start();
+        if defs.contains_key(ty) && !var.is_empty() && tail.starts_with(';') {
+            let mut leaves = Vec::new();
+            struct_leaves(&defs, ty, "", &mut leaves);
+            out.push_str(&format!("{ty} {var};\n"));
+            for (lty, path) in &leaves {
+                let mangled = path
+                    .replace('.', "__")
+                    .replace('[', "__ix")
+                    .replace(']', "");
+                let leaf = format!("c3d_s__{var}__{mangled}");
+                out.push_str(&format!("uniform {lty} {leaf};\n"));
+                inits.push_str(&format!("    {var}.{path} = {leaf};\n"));
+            }
+            flattened = true;
+            rest = &tail[1..];
+        } else {
+            out.push_str("uniform");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    if !flattened {
+        return source.to_string();
+    }
+    // Rename the user's `main` and wrap it.
+    let mut renamed = String::with_capacity(out.len() + 64);
+    let mut r = out.as_str();
+    let mut done = false;
+    while let Some(at) = find_word(r, "main") {
+        let before = r[..at].trim_end();
+        if !done && before.ends_with("void") {
+            renamed.push_str(&r[..at]);
+            renamed.push_str("c3d_user_main");
+            r = &r[at + "main".len()..];
+            done = true;
+        } else {
+            renamed.push_str(&r[..at + "main".len()]);
+            r = &r[at + "main".len()..];
+        }
+    }
+    renamed.push_str(r);
+    format!("{renamed}\nvoid main() {{\n{inits}    c3d_user_main();\n}}\n")
+}
+
 /// `source` with comments blanked (newlines kept) and preprocessor lines
 /// removed, so token-level checks do not trip on either.
 fn code_only(source: &str) -> String {
@@ -2104,6 +2273,26 @@ mod tests {
             "{:?}",
             compile(vs, ShaderStage::Vertex)
         );
+    }
+
+    #[test]
+    fn a_struct_uniform_is_split_into_one_uniform_per_member() {
+        let src = "precision mediump float;\n\
+                   struct Inner { float x; vec2 y; };\n\
+                   struct S { vec4 m0; float a[2]; Inner in_; };\n\
+                   uniform S u_var;\n\
+                   void main() { gl_FragColor = u_var.m0 + vec4(u_var.a[1], u_var.in_.y, u_var.in_.x); }\n";
+        let out = rewrite_to_core_profile(src, ShaderStage::Fragment);
+        for leaf in [
+            "c3d_s__u_var__m0",
+            "c3d_s__u_var__a__ix0",
+            "c3d_s__u_var__a__ix1",
+            "c3d_s__u_var__in___x",
+            "c3d_s__u_var__in___y",
+        ] {
+            assert!(out.contains(leaf), "{leaf} in {out}");
+        }
+        assert!(matches!(compile(src, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(src, ShaderStage::Fragment));
     }
 
     #[test]

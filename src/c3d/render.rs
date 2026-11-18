@@ -4288,8 +4288,9 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
                 return None;
             }
             let binding = gv.binding.as_ref()?.binding;
-            let gl_type = naga_type_to_gl_enum(module, gv.ty)?;
+            let mut gl_type = naga_type_to_gl_enum(module, gv.ty)?;
             // `glsl.rs` stores bool uniforms as ints under a `c3d_b<n>_` name.
+            let mut name = name;
             if let Some(rest) = name.strip_prefix("c3d_b") {
                 if let Some((n, real)) = rest.split_once('_') {
                     let bool_ty = match n {
@@ -4300,9 +4301,32 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
                         _ => None,
                     };
                     if let Some(t) = bool_ty {
-                        return Some((real.to_string(), binding, t));
+                        gl_type = t;
+                        name = real.to_string();
                     }
                 }
+            }
+            // ... and a struct uniform's members as `c3d_s__<path>` leaves.
+            if let Some(path) = name.strip_prefix("c3d_s__") {
+                let mut out = String::new();
+                for (i, part) in path.split("__").enumerate() {
+                    match part.strip_prefix("ix").filter(|d| {
+                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                    }) {
+                        Some(d) if i > 1 => {
+                            out.push('[');
+                            out.push_str(d);
+                            out.push(']');
+                        }
+                        _ => {
+                            if i > 0 {
+                                out.push('.');
+                            }
+                            out.push_str(part);
+                        }
+                    }
+                }
+                name = out;
             }
             Some((name, binding, gl_type))
         })
@@ -14494,6 +14518,70 @@ mod tests {
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         assert_eq!(px, [255, 0, 0, 255], "flag && pair.y selects red: {px:?}");
+    }
+
+    /// A struct uniform is reflected per member and drives the shader.
+    #[test]
+    fn a_struct_uniform_is_reflected_per_member_and_drives_the_shader() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"precision mediump float;\nstruct S { float r; vec2 gb; };\nuniform S u_var;\nvoid main() { gl_FragColor = vec4(u_var.r, u_var.gb, 1.0); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_v) = (0x1000u32, 0x1200u32, 0x2000u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs);
+        mem.write(MemLoc::Aperture(a_fs), fs);
+        mem.write(MemLoc::Aperture(a_v), &vb);
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, a_v, vb.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(proto::OP_UNIFORM, &[1, 0, GL_FLOAT, 1, 1.0f32.to_bits()]),
+            cmd(proto::OP_UNIFORM, &[1, 1, 0x8B50, 1, 0.0f32.to_bits(), 1.0f32.to_bits()]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let slot = &renderer.programs[&(Namespace::Private(0), 1)];
+        assert!(slot.link_status, "{}", slot.info_log);
+        let names: Vec<_> = slot.interface.iter().skip(slot.attrib_count as usize).map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["u_var.r", "u_var.gb"]);
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let px = &pixels[(4 * 8 + 4) * 4..][..4];
+        assert_eq!(px, [255, 0, 255, 255], "{px:?}");
     }
 
     /// A wgpu validation error must be logged, not panic the emulator.
