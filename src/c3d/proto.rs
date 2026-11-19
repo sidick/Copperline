@@ -84,6 +84,14 @@ pub const GLOBAL_MAX_VARYING_VECTORS: u32 = 0x098;
 pub const GLOBAL_MAX_COLOR_ATTACHMENTS: u32 = 0x09C;
 pub const GLOBAL_MAX_RENDERBUFFER_SIZE: u32 = 0x0A0;
 
+/// The `CAP_PROGRAMMABLE` limit values this device reports in the registers
+/// above, and that GLSL's `gl_Max*` built-in constants must equal (a shader
+/// reading `gl_MaxVaryingVectors` has to see what `glGetIntegerv` returns).
+pub const LIMIT_MAX_VERTEX_UNIFORM_VECTORS: u32 = 256;
+pub const LIMIT_MAX_FRAGMENT_UNIFORM_VECTORS: u32 = 64;
+pub const LIMIT_MAX_VARYING_VECTORS: u32 = 16;
+pub const LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE: u32 = 8;
+
 /// `APERTURE_OFFSET`'s fixed reset value (`c3d-zorro-identity`'s window
 /// layout table): the data aperture always starts here.
 pub const APERTURE_OFFSET_DEFAULT: u32 = 0x0010_0000;

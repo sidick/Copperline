@@ -1061,9 +1061,9 @@ impl C3dBoard {
             // per-adapter limits, which are always far higher for any
             // backend this board runs on; see `proto::GLOBAL_MAX_SHADERS`'s
             // doc comment for why there is nothing to measure against.
-            MAX_VERTEX_UNIFORM_VECTORS => 256,
-            MAX_FRAGMENT_UNIFORM_VECTORS => 64,
-            MAX_VARYING_VECTORS => 16,
+            MAX_VERTEX_UNIFORM_VECTORS => proto::LIMIT_MAX_VERTEX_UNIFORM_VECTORS,
+            MAX_FRAGMENT_UNIFORM_VECTORS => proto::LIMIT_MAX_FRAGMENT_UNIFORM_VECTORS,
+            MAX_VARYING_VECTORS => proto::LIMIT_MAX_VARYING_VECTORS,
             // Like MAX_VERTEX_ATTRIBS above, reports the same value every
             // per-context `state::Limits::default()` enforces -- real
             // multiple-render-target support (`DRAW_BUFFERS`/`READ_BUFFER`),

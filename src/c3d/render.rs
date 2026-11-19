@@ -4284,7 +4284,7 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
         .filter(|(_, gv)| gv.space == naga::AddressSpace::Uniform)
         .filter_map(|(_, gv)| {
             let name = gv.name.clone()?;
-            if name == "c3d_fb_height" || name == "c3d_vflip" {
+            if name == "c3d_fb_height" || name == "c3d_vflip" || name == "c3d_depth_range" {
                 return None;
             }
             let binding = gv.binding.as_ref()?.binding;
@@ -11840,6 +11840,11 @@ impl Renderer {
             .global_variables
             .iter()
             .any(|(_, g)| g.name.as_deref() == Some("c3d_fb_height"));
+        let uses_depth_range = [&vs_module, &fs_module].iter().any(|m| {
+            m.global_variables
+                .iter()
+                .any(|(_, g)| g.name.as_deref() == Some("c3d_depth_range"))
+        });
         let uses_vflip = fs_module
             .global_variables
             .iter()
@@ -12305,6 +12310,34 @@ impl Renderer {
                 count: None,
             });
             bind_group_slot_buffers.push((glsl::FRAG_HEIGHT_BINDING, buf_index));
+        }
+        // `gl_DepthRange`: see `glsl::add_builtin_constants`.
+        if uses_depth_range {
+            let (near, far) = state.raster.depth_range;
+            let (near, far) = (near.clamp(0.0, 1.0), far.clamp(0.0, 1.0));
+            let bytes: Vec<u8> = [near, far, far - near, 0.0f32]
+                .iter()
+                .flat_map(|f| f.to_ne_bytes())
+                .collect();
+            let buf_index = uniform_gpu_buffers.len();
+            uniform_gpu_buffers.push(self.device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("c3d depth range"),
+                    contents: &bytes,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            ));
+            bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: glsl::DEPTH_RANGE_BINDING,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+            bind_group_slot_buffers.push((glsl::DEPTH_RANGE_BINDING, buf_index));
         }
         // Textures that are framebuffer attachments are sampled with `v`
         // mirrored: see `glsl::add_texture_vflip`.
@@ -14764,6 +14797,68 @@ mod tests {
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         // dst alpha 1 -> destination term 0 -> pure source red.
         assert_eq!((px[0], px[1]), (255, 0), "{px:?}");
+    }
+
+    /// `gl_DepthRange` and the `gl_Max*` constants compile and read the
+    /// device's real values.
+    #[test]
+    fn gl_depth_range_and_the_builtin_constants_work_in_a_shader() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position + vec4(0.0, 0.0, 0.0, float(gl_MaxVertexAttribs) * 0.0); }\n";
+        let fs = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(gl_DepthRange.near, gl_DepthRange.far, gl_DepthRange.diff, float(gl_MaxVaryingVectors) / 16.0); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(0x1000), vs);
+        mem.write(MemLoc::Aperture(0x1200), fs);
+        mem.write(MemLoc::Aperture(0x2000), &vb);
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd_f32(proto::OP_DEPTH_RANGE, &[0.25, 0.75]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, 0x1200, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let slot = &renderer.programs[&(Namespace::Private(0), 1)];
+        assert!(slot.link_status, "{}", slot.info_log);
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let px = &pixels[(4 * 8 + 4) * 4..][..4];
+        let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
+        assert!(near(px[0], 64) && near(px[1], 191) && near(px[2], 128) && near(px[3], 255), "{px:?}");
     }
 
     /// A wgpu validation error must be logged, not panic the emulator.

@@ -188,6 +188,7 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
              #define c3d_frag_coord vec4(gl_FragCoord.x, c3d_fb_height - gl_FragCoord.y, gl_FragCoord.z, gl_FragCoord.w)\n{out}"
         );
     }
+    out = add_builtin_constants(&out);
     if stage == ShaderStage::Fragment {
         out = add_texture_vflip(&out);
     }
@@ -795,6 +796,10 @@ pub const FRAG_HEIGHT_BINDING: u32 = 511;
 /// when the sampler at that slot reads a texture that is also a
 /// framebuffer attachment.
 pub const VFLIP_BINDING: u32 = 510;
+
+/// Binding of `c3d_depth_range` (`vec4(near, far, far - near, 0)`), the
+/// storage behind GLSL's `gl_DepthRange`, shared by both stages.
+pub const DEPTH_RANGE_BINDING: u32 = 509;
 pub const VFLIP_SLOTS: u32 = 64;
 
 /// Replaces each `uniform` with `layout(binding = N) uniform` (keeping
@@ -1262,6 +1267,44 @@ fn drop_emits_for(block: &mut naga::Block, replaced: &[naga::Handle<naga::Expres
         }
         i += 1;
     }
+}
+
+/// GLSL ES 1.00's built-in constants (`gl_MaxVertexAttribs` ...) and
+/// `gl_DepthRange`, which naga's GLSL frontend knows nothing about. The
+/// constants are spliced in as `const int` declarations with the device's own
+/// limit values; `gl_DepthRange.near/far/diff` read a hidden uniform that
+/// `draw_prog` fills from the current `DEPTH_RANGE`.
+fn add_builtin_constants(source: &str) -> String {
+    use super::proto::{
+        LIMIT_MAX_FRAGMENT_UNIFORM_VECTORS, LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE,
+        LIMIT_MAX_VARYING_VECTORS, LIMIT_MAX_VERTEX_UNIFORM_VECTORS,
+    };
+    let consts: [(&str, u32); 8] = [
+        ("gl_MaxVertexAttribs", 8),
+        ("gl_MaxVertexUniformVectors", LIMIT_MAX_VERTEX_UNIFORM_VECTORS),
+        ("gl_MaxVaryingVectors", LIMIT_MAX_VARYING_VECTORS),
+        ("gl_MaxVertexTextureImageUnits", LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE),
+        ("gl_MaxCombinedTextureImageUnits", LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE),
+        ("gl_MaxTextureImageUnits", LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE),
+        ("gl_MaxFragmentUniformVectors", LIMIT_MAX_FRAGMENT_UNIFORM_VECTORS),
+        ("gl_MaxDrawBuffers", 4),
+    ];
+    let mut head = String::new();
+    for (name, value) in consts {
+        if contains_word(source, name) {
+            head.push_str(&format!("const int {name} = {value};\n"));
+        }
+    }
+    let mut out = source.to_string();
+    if contains_word(&out, "gl_DepthRange") {
+        for (field, comp) in [("near", "x"), ("far", "y"), ("diff", "z")] {
+            out = out.replace(&format!("gl_DepthRange.{field}"), &format!("c3d_depth_range.{comp}"));
+        }
+        head.push_str(&format!(
+            "layout(binding = {DEPTH_RANGE_BINDING}) uniform vec4 c3d_depth_range;\n"
+        ));
+    }
+    format!("{head}{out}")
 }
 
 /// One GLSL ES struct: member (type, name, array length).
@@ -2328,6 +2371,18 @@ mod tests {
         }
         let ok = "varying mediump vec2 v;\nattribute vec4 a;\nvoid main() { v = a.xy; gl_Position = a; }";
         assert!(matches!(compile(ok, ShaderStage::Vertex), CompileResult::Ok(_)));
+    }
+
+    /// The `gl_Max*` constants equal what the device's registers report.
+    #[test]
+    fn the_builtin_limit_constants_match_the_device_limits() {
+        let l = super::super::state::Limits::default();
+        assert_eq!(l.max_vertex_attribs, 8);
+        assert_eq!(l.max_color_attachments, 4);
+        let src = "void main() { int a = gl_MaxVertexAttribs + gl_MaxDrawBuffers; }";
+        let out = rewrite_to_core_profile(src, ShaderStage::Vertex);
+        assert!(out.contains("const int gl_MaxVertexAttribs = 8;"), "{out}");
+        assert!(out.contains("const int gl_MaxDrawBuffers = 4;"), "{out}");
     }
 
     #[test]
