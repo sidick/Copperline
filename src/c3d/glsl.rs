@@ -1487,12 +1487,11 @@ fn preprocess(source: &str) -> Result<String, String> {
                         // which branch was taken is not known here, so only
                         // `#if` is checked.
                         "if" => {
-                            let mut idents = rest
+                            let idents = rest
                                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_'))
-                                .peekable();
+                                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_'));
                             let mut prev_defined = false;
-                            while let Some(id) = idents.next() {
+                            for id in idents {
                                 if id == "defined" {
                                     prev_defined = true;
                                     continue;
