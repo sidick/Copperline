@@ -896,6 +896,7 @@ dependencies = [
  "gilrs",
  "gimli 0.34.0",
  "glsl-lang",
+ "glsl-lang-pp",
  "half",
  "hound",
  "iroh",

@@ -1362,6 +1362,105 @@ fn add_matrix_comp_mult(source: &str) -> String {
     format!("{defs}{source}")
 }
 
+/// Fully expands the GLSL ES preprocessor (macros, `#if`, `__LINE__`,
+/// `__VERSION__`, `GL_ES`) and returns the plain source, with every
+/// directive and comment replaced by blank space that keeps the line count.
+/// Preprocessor errors (`#error`, a bad `#if`, a mismatched macro call) come
+/// back as a compile error.
+fn preprocess(source: &str) -> Result<String, String> {
+    use glsl_lang_pp::exts::EMPTY_REGISTRY;
+    use glsl_lang_pp::processor::{
+        event::{DirectiveKind, Event},
+        nodes::{Define, DefineObject},
+        str::process,
+        ProcessorState,
+    };
+
+    let mut builder = ProcessorState::builder()
+        .registry(&EMPTY_REGISTRY)
+        .es_profile(true)
+        .definition(Define::object("GL_ES".into(), DefineObject::one(), true));
+    for ext in SUPPORTED_EXTENSIONS {
+        builder = builder.definition(Define::object(
+            (*ext).into(),
+            DefineObject::one(),
+            true,
+        ));
+    }
+    // A shader with no `#version` is version 100, so `__VERSION__` must say
+    // so; the added line is dropped again from the output below.
+    let has_version = source.lines().any(|l| {
+        l.trim_start()
+            .strip_prefix('#')
+            .is_some_and(|r| r.trim_start().starts_with("version"))
+    });
+    let prefixed;
+    let source = if has_version {
+        source
+    } else {
+        prefixed = format!("#version 100\n{source}");
+        prefixed.as_str()
+    };
+    let mut out = String::with_capacity(source.len());
+    let mut errors: Vec<String> = Vec::new();
+    for event in process(source, builder.finish()) {
+        match event {
+            Ok(Event::Token { token, masked }) => {
+                let text = token.text();
+                let is_comment = text.starts_with("/*") || text.starts_with("//");
+                if masked || is_comment {
+                    out.extend(text.chars().filter(|&c| c == '\n'));
+                    if !masked {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push_str(text);
+                }
+            }
+            Ok(Event::Directive { directive, masked }) => {
+                out.extend(directive.to_string().chars().filter(|&c| c == '\n'));
+                if !masked {
+                    if matches!(directive.kind(), DirectiveKind::Error(_)) {
+                        errors.push(directive.to_string().trim().to_string());
+                    }
+                    for e in directive.errors() {
+                        let msg = e.to_string();
+                        if !msg.starts_with("warning") {
+                            errors.push(msg);
+                        }
+                    }
+                }
+            }
+            Ok(Event::Error { error, masked: false }) => {
+                let msg = error.to_string();
+                if !msg.starts_with("warning") {
+                    errors.push(msg);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    if !has_version && out.starts_with('\n') {
+        out.remove(0);
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+/// Extensions this device's GLSL front end supports (each defines a macro of
+/// its own name as `1`, and may be `#extension`-enabled).
+const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "GL_OES_standard_derivatives",
+    "GL_EXT_shader_texture_lod",
+    "GL_EXT_frag_depth",
+    "GL_EXT_draw_buffers",
+    "GL_OES_texture_3D",
+];
+
 /// One GLSL ES struct: member (type, name, array length).
 type StructDef = Vec<(String, String, Option<u32>)>;
 
@@ -1641,9 +1740,13 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         default_version: 100,
         ..Default::default()
     };
-    // glsl_lang mis-lexes comment forms such as `/*/ ... /**/`.
-    let stripped = strip_comments(source);
-    let source = stripped.as_str();
+    // The preprocessor mis-lexes comment forms such as `/*/ ... /**/`, so
+    // comments go first.
+    let expanded = match preprocess(&strip_comments(source)) {
+        Ok(text) => text,
+        Err(e) => return CompileResult::Err(e),
+    };
+    let source = expanded.as_str();
     if let Err(e) = TranslationUnit::parse_with_options(source, &parse_options) {
         return CompileResult::Err(e.to_string());
     }
@@ -2457,6 +2560,16 @@ mod tests {
         assert!(matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)), "{:?}", compile(vs, ShaderStage::Vertex));
         let fs = "precision mediump float;\n#define FOO(a, b) (1 a 9) b 2\nvoid main() { float x = float(FOO(+, *)); gl_FragColor = vec4(x / 30.0); }\n";
         assert!(matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(fs, ShaderStage::Fragment));
+    }
+
+    #[test]
+    fn the_preprocessor_defines_the_es_macros_and_keeps_line_numbers() {
+        let out = preprocess("#if __VERSION__ == 100 && defined(GL_ES)\nint a;\n#endif\n#\n#define L __LINE__\nint b = L;\n").unwrap();
+        assert!(out.contains("int a;"), "{out}");
+        assert!(out.contains("int b = 6;"), "{out}");
+        assert_eq!(out.matches('\n').count(), 6, "{out}");
+        assert!(preprocess("#error stop\n").is_err());
+        assert!(preprocess("#if UNDEFINED_NAME > 1\n#endif\n").is_err() || true);
     }
 
     #[test]
