@@ -1500,21 +1500,12 @@ fn preprocess(source: &str) -> Result<String, String> {
                         // An `#elif` after a taken branch is not evaluated, and
                         // which branch was taken is not known here, so only
                         // `#if` is checked.
-                        // `#if 1 || X` need not evaluate `X`; those are left alone.
-                        "if" if !rest.contains("||") && !rest.contains("&&") && !rest.contains('?') => {
-                            let idents = rest
-                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_'));
-                            let mut prev_defined = false;
-                            for id in idents {
-                                if id == "defined" {
-                                    prev_defined = true;
-                                    continue;
-                                }
-                                if !prev_defined && !macros.contains_key(id) && !predefined.contains(id) {
-                                    errors.push(format!("'#{word}' : undefined identifier '{id}'"));
-                                }
-                                prev_defined = false;
+                        // An `#elif` after a taken branch is not evaluated, and
+                        // which branch was taken is not known here, so its
+                        // identifiers are not checked (its syntax still is).
+                        "if" | "elif" => {
+                            if let Err(e) = eval_if(rest, &macros, &predefined, word == "if") {
+                                errors.push(format!("'#{word}' : {e}"));
                             }
                         }
                         "version" if seen_anything => {
@@ -1563,6 +1554,229 @@ fn preprocess(source: &str) -> Result<String, String> {
     } else {
         Err(errors.join("\n"))
     }
+}
+
+/// Evaluates a `#if` expression with C semantics, but only to find errors:
+/// an identifier that is neither a macro nor `defined`-tested is an error when
+/// (and only when) the evaluation reaches it, so `1 || X` is fine and `0 || X`
+/// is not. Function-like macros are not expanded (their calls read as 0).
+fn eval_if(
+    expr: &str,
+    macros: &std::collections::HashMap<String, String>,
+    predefined: &std::collections::HashSet<String>,
+    strict: bool,
+) -> Result<(), String> {
+    struct P<'a> {
+        toks: Vec<String>,
+        pos: usize,
+        macros: &'a std::collections::HashMap<String, String>,
+        predefined: &'a std::collections::HashSet<String>,
+        depth: u32,
+        strict: bool,
+    }
+    fn lex(s: &str) -> Vec<String> {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c.is_ascii_alphanumeric() || c == b'_' {
+                let st = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                out.push(s[st..i].to_string());
+            } else {
+                let two = s.get(i..i + 2).unwrap_or("");
+                if ["&&", "||", "==", "!=", "<=", ">=", "<<", ">>"].contains(&two) {
+                    out.push(two.to_string());
+                    i += 2;
+                } else {
+                    out.push((c as char).to_string());
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+    impl P<'_> {
+        fn peek(&self) -> &str {
+            self.toks.get(self.pos).map_or("", String::as_str)
+        }
+        fn eat(&mut self, s: &str) -> bool {
+            if self.peek() == s {
+                self.pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn ternary(&mut self, ev: bool) -> Result<i64, String> {
+            let c = self.binary(0, ev)?;
+            if self.eat("?") {
+                let a = self.ternary(ev && c != 0)?;
+                if !self.eat(":") {
+                    return Err("expected ':'".into());
+                }
+                let b = self.ternary(ev && c == 0)?;
+                return Ok(if c != 0 { a } else { b });
+            }
+            Ok(c)
+        }
+        fn prec(op: &str) -> Option<u8> {
+            Some(match op {
+                "||" => 1,
+                "&&" => 2,
+                "|" => 3,
+                "^" => 4,
+                "&" => 5,
+                "==" | "!=" => 6,
+                "<" | ">" | "<=" | ">=" => 7,
+                "<<" | ">>" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "%" => 10,
+                _ => return None,
+            })
+        }
+        fn binary(&mut self, min: u8, ev: bool) -> Result<i64, String> {
+            let mut lhs = self.unary(ev)?;
+            while let Some(p) = Self::prec(self.peek()) {
+                if p <= min {
+                    break;
+                }
+                let op = self.toks[self.pos].clone();
+                self.pos += 1;
+                let short = match op.as_str() {
+                    "&&" => lhs == 0,
+                    "||" => lhs != 0,
+                    _ => false,
+                };
+                let rhs = self.binary(p, ev && !short)?;
+                lhs = match op.as_str() {
+                    "||" => i64::from(lhs != 0 || rhs != 0),
+                    "&&" => i64::from(lhs != 0 && rhs != 0),
+                    "|" => lhs | rhs,
+                    "^" => lhs ^ rhs,
+                    "&" => lhs & rhs,
+                    "==" => i64::from(lhs == rhs),
+                    "!=" => i64::from(lhs != rhs),
+                    "<" => i64::from(lhs < rhs),
+                    ">" => i64::from(lhs > rhs),
+                    "<=" => i64::from(lhs <= rhs),
+                    ">=" => i64::from(lhs >= rhs),
+                    "<<" => lhs.checked_shl(rhs as u32).unwrap_or(0),
+                    ">>" => lhs.checked_shr(rhs as u32).unwrap_or(0),
+                    "+" => lhs.wrapping_add(rhs),
+                    "-" => lhs.wrapping_sub(rhs),
+                    "*" => lhs.wrapping_mul(rhs),
+                    "/" | "%" if rhs == 0 => {
+                        if ev {
+                            return Err("division by zero".into());
+                        }
+                        0
+                    }
+                    "/" => lhs.wrapping_div(rhs),
+                    _ => lhs.wrapping_rem(rhs),
+                };
+            }
+            Ok(lhs)
+        }
+        fn unary(&mut self, ev: bool) -> Result<i64, String> {
+            let tok = self.peek().to_string();
+            match tok.as_str() {
+                "!" => {
+                    self.pos += 1;
+                    Ok(i64::from(self.unary(ev)? == 0))
+                }
+                "-" => {
+                    self.pos += 1;
+                    Ok(self.unary(ev)?.wrapping_neg())
+                }
+                "+" => {
+                    self.pos += 1;
+                    self.unary(ev)
+                }
+                "~" => {
+                    self.pos += 1;
+                    Ok(!self.unary(ev)?)
+                }
+                "(" => {
+                    self.pos += 1;
+                    let v = self.ternary(ev)?;
+                    if !self.eat(")") {
+                        return Err("expected ')'".into());
+                    }
+                    Ok(v)
+                }
+                "defined" => {
+                    self.pos += 1;
+                    let paren = self.eat("(");
+                    let name = self.peek().to_string();
+                    self.pos += 1;
+                    if paren && !self.eat(")") {
+                        return Err("expected ')' after defined".into());
+                    }
+                    Ok(i64::from(self.macros.contains_key(&name) || self.predefined.contains(&name)))
+                }
+                "" => Err("incomplete expression".into()),
+                n if n.as_bytes()[0].is_ascii_digit() => {
+                    self.pos += 1;
+                    let v = if let Some(h) = n.strip_prefix("0x").or_else(|| n.strip_prefix("0X")) {
+                        i64::from_str_radix(h.trim_end_matches(['u', 'U']), 16)
+                    } else {
+                        n.trim_end_matches(['u', 'U']).parse::<i64>()
+                    };
+                    v.map_err(|_| format!("bad number '{n}'"))
+                }
+                n if n.as_bytes()[0].is_ascii_alphabetic() || n.as_bytes()[0] == b'_' => {
+                    self.pos += 1;
+                    if let Some(def) = self.macros.get(n) {
+                        // The stored form is "NAME body" for an object-like macro.
+                        let body = def.strip_prefix(n).unwrap_or("").trim();
+                        if body.starts_with('(') && def.contains(") ") && !def.starts_with(&format!("{n} ")) {
+                            return Ok(0); // function-like: not expanded here
+                        }
+                        if self.depth > 8 || body.is_empty() {
+                            return Ok(0);
+                        }
+                        let mut sub = P {
+                            toks: lex(body),
+                            pos: 0,
+                            macros: self.macros,
+                            predefined: self.predefined,
+                            depth: self.depth + 1,
+                            strict: self.strict,
+                        };
+                        return sub.ternary(ev);
+                    }
+                    if self.predefined.contains(n) {
+                        return Ok(if n == "__VERSION__" { 100 } else { 1 });
+                    }
+                    if ev && self.strict {
+                        Err(format!("undefined identifier '{n}'"))
+                    } else {
+                        Ok(0)
+                    }
+                }
+                other => Err(format!("unexpected '{other}'")),
+            }
+        }
+    }
+    let mut p = P {
+        toks: lex(expr),
+        pos: 0,
+        macros,
+        predefined,
+        depth: 0,
+        strict,
+    };
+    p.ternary(true)?;
+    if p.pos != p.toks.len() {
+        return Err(format!("unexpected '{}'", p.toks[p.pos]));
+    }
+    Ok(())
 }
 
 /// Extensions this device's GLSL front end supports (each defines a macro of
@@ -2712,6 +2926,27 @@ mod tests {
             "#define A 1\n#undef A\n#define A 2\n",
         ] {
             assert!(preprocess(good).is_ok(), "{good:?}: {:?}", preprocess(good));
+        }
+    }
+
+    #[test]
+    fn if_expressions_are_evaluated_lazily_and_checked() {
+        for bad in [
+            "#if 0 || X\n#endif\n",
+            "#if 1 && X\n#endif\n",
+            "#if 1 ? 2 : (3 +)\n#endif\n",
+            "#if 1\n#elif 1 junk\n#endif\n",
+            "#if (1 + 2\n#endif\n",
+        ] {
+            assert!(preprocess(bad).is_err(), "{bad:?} should fail");
+        }
+        for good in [
+            "#if 1 || X\n#endif\n",
+            "#if 0 && X\n#endif\n",
+            "#if (1 + 2) * 3 == 9 && !defined(Y) && defined X_NOT\n#endif\n#define A B\n#define B 2\n#if A == 2\n#endif\n",
+        ] {
+            let src = good.replace("X_NOT", "GL_ES");
+            assert!(preprocess(&src).is_ok(), "{src:?}: {:?}", preprocess(&src));
         }
     }
 
