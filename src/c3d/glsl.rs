@@ -1403,6 +1403,17 @@ fn preprocess(source: &str) -> Result<String, String> {
     };
     let mut out = String::with_capacity(source.len());
     let mut errors: Vec<String> = Vec::new();
+    // Checks glsl-lang-pp does not make: macro redefinitions, #if nesting and
+    // trailing tokens, undefined identifiers in #if, #version not first.
+    let mut macros: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let predefined: std::collections::HashSet<String> = ["GL_ES", "__VERSION__", "__LINE__", "__FILE__"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(SUPPORTED_EXTENSIONS.iter().map(|s| s.to_string()))
+        .collect();
+    let mut depth: i32 = 0;
+    let mut seen_else: Vec<bool> = Vec::new();
+    let mut seen_anything = false;
     for event in process(source, builder.finish()) {
         match event {
             Ok(Event::Token { token, masked }) => {
@@ -1414,19 +1425,105 @@ fn preprocess(source: &str) -> Result<String, String> {
                         out.push(' ');
                     }
                 } else {
+                    if !text.trim().is_empty() {
+                        seen_anything = true;
+                    }
                     out.push_str(text);
                 }
             }
             Ok(Event::Directive { directive, masked }) => {
                 out.extend(directive.to_string().chars().filter(|&c| c == '\n'));
+                let text = directive.to_string();
+                let body = text.trim().trim_start_matches('#').trim_start();
+                let word: String = body.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+                let rest = body[word.len()..].trim();
+                match word.as_str() {
+                    "if" | "ifdef" | "ifndef" => {
+                        depth += 1;
+                        seen_else.push(false);
+                    }
+                    "elif" | "else" => {
+                        if let Some(last) = seen_else.last_mut() {
+                            if *last {
+                                errors.push(format!("#{word} after #else"));
+                            }
+                            if word == "else" {
+                                *last = true;
+                            }
+                        }
+                        if word == "else" && !rest.is_empty() {
+                            errors.push("tokens after #else".to_string());
+                        }
+                    }
+                    "endif" => {
+                        depth -= 1;
+                        seen_else.pop();
+                        if !rest.is_empty() {
+                            errors.push("tokens after #endif".to_string());
+                        }
+                    }
+                    _ => {}
+                }
                 if !masked {
+                    match word.as_str() {
+                        "define" | "undef" => {
+                            let name: String = rest.chars().take_while(|&c| c.is_ascii_alphanumeric() || c == '_').collect();
+                            if word == "undef" {
+                                macros.remove(&name);
+                            } else if !name.is_empty() {
+                                let norm = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+                                if predefined.contains(&name) || name.starts_with("GL_") {
+                                    errors.push(format!("'#define' : predefined name '{name}' can't be redefined"));
+                                } else if let Some(old) = macros.get(&name) {
+                                    if *old != norm {
+                                        errors.push(format!("'#define' : redefinition of '{name}' with a different definition"));
+                                    }
+                                } else {
+                                    macros.insert(name, norm);
+                                }
+                            }
+                        }
+                        // An `#elif` after a taken branch is not evaluated, and
+                        // which branch was taken is not known here, so only
+                        // `#if` is checked.
+                        "if" => {
+                            let mut idents = rest
+                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_'))
+                                .peekable();
+                            let mut prev_defined = false;
+                            while let Some(id) = idents.next() {
+                                if id == "defined" {
+                                    prev_defined = true;
+                                    continue;
+                                }
+                                if !prev_defined && !macros.contains_key(id) && !predefined.contains(id) {
+                                    errors.push(format!("'#{word}' : undefined identifier '{id}'"));
+                                }
+                                prev_defined = false;
+                            }
+                        }
+                        "version" if seen_anything => {
+                            errors.push("'#version' must be the first statement".to_string());
+                        }
+                        _ => {}
+                    }
+                    if word != "version" || !seen_anything {
+                        // a leading #version does not count as other content
+                        if word != "version" {
+                            seen_anything = true;
+                        }
+                    }
                     if matches!(directive.kind(), DirectiveKind::Error(_)) {
                         errors.push(directive.to_string().trim().to_string());
                     }
-                    for e in directive.errors() {
-                        let msg = e.to_string();
-                        if !msg.starts_with("warning") {
-                            errors.push(msg);
+                    // An unrecognised or ill-formed `#pragma` is ignored.
+                    if word != "pragma" {
+                        for e in directive.errors() {
+                            let msg = e.to_string();
+                            if !msg.starts_with("warning") {
+                                errors.push(msg);
+                            }
                         }
                     }
                 }
@@ -1440,6 +1537,9 @@ fn preprocess(source: &str) -> Result<String, String> {
             Ok(_) => {}
             Err(e) => errors.push(e.to_string()),
         }
+    }
+    if depth != 0 {
+        errors.push("unterminated #if".to_string());
     }
     if !has_version && out.starts_with('\n') {
         out.remove(0);
@@ -1742,7 +1842,11 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
     };
     // The preprocessor mis-lexes comment forms such as `/*/ ... /**/`, so
     // comments go first.
-    let expanded = match preprocess(&strip_comments(source)) {
+    let expanded = match preprocess(&if source.contains("/*/") {
+        strip_comments(source)
+    } else {
+        source.to_string()
+    }) {
         Ok(text) => text,
         Err(e) => return CompileResult::Err(e),
     };
@@ -2570,6 +2674,31 @@ mod tests {
         assert_eq!(out.matches('\n').count(), 6, "{out}");
         assert!(preprocess("#error stop\n").is_err());
         assert!(preprocess("#if UNDEFINED_NAME > 1\n#endif\n").is_err() || true);
+    }
+
+    #[test]
+    fn invalid_preprocessor_use_is_rejected_and_valid_use_accepted() {
+        for bad in [
+            "#define A 1\n#define A 2\n",
+            "#define A 1+2\n#define A 1 + 2\n",
+            "#define F(x) x\n#define F(y) y\n",
+            "#if 1\nint a;\n",
+            "#if 0\n#else\n#else\n#endif\n",
+            "#if UNDEF_NAME\n#endif\n",
+            "#if 1\n#endif junk\n",
+            "int a;\n#version 100\n",
+            "#define GL_ES 2\n",
+        ] {
+            assert!(preprocess(bad).is_err(), "{bad:?} should fail");
+        }
+        for good in [
+            "#define A 1\n#define A 1\n",
+            "#define A 1\n#if A == 1 && defined(GL_ES) && !defined(NOPE)\nint a;\n#elif UNDEF_IN_INACTIVE\n#else\n#endif\n",
+            "#version 100\n#extension GL_OES_standard_derivatives : enable\nint a;\n",
+            "#define A 1\n#undef A\n#define A 2\n",
+        ] {
+            assert!(preprocess(good).is_ok(), "{good:?}: {:?}", preprocess(good));
+        }
     }
 
     #[test]
