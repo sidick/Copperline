@@ -1471,7 +1471,21 @@ fn preprocess(source: &str) -> Result<String, String> {
                             if word == "undef" {
                                 macros.remove(&name);
                             } else if !name.is_empty() {
-                                let norm = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+                                // Two definitions are the same if their token
+                                // sequences match; whitespace amounts and comments
+                                // do not matter, and neither does whitespace inside
+                                // a function-like macro's parameter list or ahead of
+                                // its body.
+                                let clean = strip_comments(rest);
+                                let after_name = clean.trim_start()[name.len()..].to_string();
+                                let norm = if after_name.starts_with('(') {
+                                    let close = after_name.find(')').map_or(after_name.len(), |i| i + 1);
+                                    let params: String = after_name[..close].split_whitespace().collect();
+                                    let body = after_name[close..].split_whitespace().collect::<Vec<_>>().join(" ");
+                                    format!("{name}{params} {body}")
+                                } else {
+                                    format!("{name} {}", after_name.split_whitespace().collect::<Vec<_>>().join(" "))
+                                };
                                 if predefined.contains(&name) || name.starts_with("GL_") {
                                     errors.push(format!("'#define' : predefined name '{name}' can't be redefined"));
                                 } else if let Some(old) = macros.get(&name) {
@@ -1486,7 +1500,8 @@ fn preprocess(source: &str) -> Result<String, String> {
                         // An `#elif` after a taken branch is not evaluated, and
                         // which branch was taken is not known here, so only
                         // `#if` is checked.
-                        "if" => {
+                        // `#if 1 || X` need not evaluate `X`; those are left alone.
+                        "if" if !rest.contains("||") && !rest.contains("&&") && !rest.contains('?') => {
                             let idents = rest
                                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                                 .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_'));
@@ -1529,7 +1544,7 @@ fn preprocess(source: &str) -> Result<String, String> {
             }
             Ok(Event::Error { error, masked: false }) => {
                 let msg = error.to_string();
-                if !msg.starts_with("warning") {
+                if !msg.contains("warning") && !msg.contains("'#pragma'") {
                     errors.push(msg);
                 }
             }
