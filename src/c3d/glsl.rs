@@ -1714,6 +1714,11 @@ fn eval_if(
                     self.pos += 1;
                     let paren = self.eat("(");
                     let name = self.peek().to_string();
+                    if name.is_empty()
+                        || !(name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
+                    {
+                        return Err("expected an identifier after 'defined'".into());
+                    }
                     self.pos += 1;
                     if paren && !self.eat(")") {
                         return Err("expected ')' after defined".into());
@@ -1773,7 +1778,7 @@ fn eval_if(
         strict,
     };
     p.ternary(true)?;
-    if p.pos != p.toks.len() {
+    if p.pos < p.toks.len() {
         return Err(format!("unexpected '{}'", p.toks[p.pos]));
     }
     Ok(())
@@ -2947,6 +2952,26 @@ mod tests {
         ] {
             let src = good.replace("X_NOT", "GL_ES");
             assert!(preprocess(&src).is_ok(), "{src:?}: {:?}", preprocess(&src));
+        }
+    }
+
+    #[test]
+    fn a_malformed_defined_does_not_panic() {
+        for bad in ["#if defined\n#endif\n", "#if defined(\n#endif\n", "#if defined 3\n#endif\n", "#if\n#endif\n"] {
+            assert!(preprocess(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn no_short_if_expression_panics_the_preprocessor() {
+        let toks = ["defined", "(", ")", "1", "X", "!", "&&", "||", "+", "?", ":", "0x", "-", "~", "/", "0"];
+        for a in toks {
+            for b in toks {
+                for c in toks {
+                    let _ = preprocess(&format!("#if {a} {b} {c}\n#endif\n"));
+                    let _ = preprocess(&format!("#define M {a} {b}\n#if M {c}\n#endif\n"));
+                }
+            }
         }
     }
 
