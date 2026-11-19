@@ -146,6 +146,8 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     for q in ["lowp", "mediump", "highp"] {
         out = replace_word(&out, q, "");
     }
+    out = drop_const_before_in(&out);
+    out = add_matrix_comp_mult(&out);
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
     out = flatten_struct_uniforms(&out);
@@ -691,6 +693,16 @@ fn inject_varying_locations(source: &str, direction: &str) -> String {
             break;
         };
         out.push_str(&rest[..at]);
+        // `invariant varying T x;`: the qualifier is moved to a redeclaration.
+        let invariant = out.trim_end().ends_with("invariant")
+            && !out
+                .trim_end()
+                .strip_suffix("invariant")
+                .is_some_and(|h| h.as_bytes().last().is_some_and(|&c| is_ident_char(c)));
+        if invariant {
+            let keep = out.trim_end().len() - "invariant".len();
+            out.truncate(keep);
+        }
         let after = &rest[at + "varying".len()..];
         let Some(end) = after.find(';') else {
             out.push_str(&rest[at..]);
@@ -717,6 +729,12 @@ fn inject_varying_locations(source: &str, direction: &str) -> String {
             out.push_str(&format!(
                 "layout(location = {next}) {direction} {type_prefix} {name};"
             ));
+            // naga rejects `invariant` as a qualifier here but accepts the
+            // redeclaration form, which only means anything on an output.
+            if invariant && direction == "out" {
+                let ident: String = name.chars().take_while(|&c| is_ident_char(c as u8)).collect();
+                out.push_str(&format!(" invariant {ident};"));
+            }
             next += 1;
         }
         rest = &after[end + 1..];
@@ -1307,6 +1325,43 @@ fn add_builtin_constants(source: &str) -> String {
     format!("{head}{out}")
 }
 
+/// `const in T x` (a GLSL ES parameter qualifier pair) -> `in T x`: naga's
+/// parser does not accept `const` ahead of `in`, and a by-value `in`
+/// parameter is already not writable through the caller.
+fn drop_const_before_in(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = find_word(rest, "const") {
+        let after = &rest[at + "const".len()..];
+        let t = after.trim_start();
+        if t.starts_with("in") && !t[2..].starts_with(is_ident_char_char) {
+            out.push_str(&rest[..at]);
+            rest = t;
+        } else {
+            out.push_str(&rest[..at + "const".len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_ident_char_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// naga's GLSL front end has no `matrixCompMult`. When a shader calls it,
+/// the three square overloads are defined ahead of use.
+fn add_matrix_comp_mult(source: &str) -> String {
+    if !contains_word(source, "matrixCompMult") {
+        return source.to_string();
+    }
+    let defs = "mat2 matrixCompMult(mat2 a, mat2 b) { return mat2(a[0] * b[0], a[1] * b[1]); }\n\
+                mat3 matrixCompMult(mat3 a, mat3 b) { return mat3(a[0] * b[0], a[1] * b[1], a[2] * b[2]); }\n\
+                mat4 matrixCompMult(mat4 a, mat4 b) { return mat4(a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]); }\n";
+    format!("{defs}{source}")
+}
+
 /// One GLSL ES struct: member (type, name, array length).
 type StructDef = Vec<(String, String, Option<u32>)>;
 
@@ -1586,6 +1641,9 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         default_version: 100,
         ..Default::default()
     };
+    // glsl_lang mis-lexes comment forms such as `/*/ ... /**/`.
+    let stripped = strip_comments(source);
+    let source = stripped.as_str();
     if let Err(e) = TranslationUnit::parse_with_options(source, &parse_options) {
         return CompileResult::Err(e.to_string());
     }
@@ -2383,6 +2441,14 @@ mod tests {
         let out = rewrite_to_core_profile(src, ShaderStage::Vertex);
         assert!(out.contains("const int gl_MaxVertexAttribs = 8;"), "{out}");
         assert!(out.contains("const int gl_MaxDrawBuffers = 4;"), "{out}");
+    }
+
+    #[test]
+    fn invariant_varyings_const_in_params_matrixcompmult_and_comment_tricks_compile() {
+        let vs = "attribute vec4 p;\ninvariant varying float x0;\nvoid main() {\n/**/\nx0 = 1.0;\n/*/\nx0 = 0.0;\n/**/\ngl_Position = p; }\n";
+        assert!(matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)), "{:?}", compile(vs, ShaderStage::Vertex));
+        let fs = "precision mediump float;\nvarying lowp float x0;\nuniform mat2 m;\nfloat f(const in float a) { return a + 1.0; }\nvoid main() { mat2 r = matrixCompMult(m, m); gl_FragColor = vec4(f(x0), r[0][0], 0.0, 1.0); }\n";
+        assert!(matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(fs, ShaderStage::Fragment));
     }
 
     #[test]
