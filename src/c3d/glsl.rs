@@ -151,6 +151,7 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
     out = flatten_struct_uniforms(&out);
+    out = widen_uniform_arrays(&out);
     for (name, replacement, ctor) in [
         ("texture2D", "texture", "sampler2D"),
         ("texture2DLod", "textureLod", "sampler2D"),
@@ -1794,6 +1795,116 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
     "GL_OES_texture_3D",
 ];
 
+/// A uniform buffer's array elements sit on 16-byte strides, which a
+/// `float[N]`, `int[N]` or `vec2[N]` (stride 4 or 8) does not satisfy, and a
+/// `bool` cannot live in one at all. Such arrays are declared as `vec4[N]` /
+/// `ivec4[N]` under a `c3d_w<kind><n>__<name>` name, and every `name[i]` use
+/// becomes `c3d_w..__name[i].x` (or `.xy`, wrapped in `bool(...)` for bools).
+/// Reflection decodes the name, type and size again.
+fn widen_uniform_arrays(source: &str) -> String {
+    let mut renames: Vec<(String, String, &'static str, bool)> = Vec::new();
+    let mut rest_start = 0;
+    let mut result = String::with_capacity(source.len());
+    let src = source;
+    while let Some(rel) = find_word(&src[rest_start..], "uniform") {
+        let at = rest_start + rel;
+        result.push_str(&src[rest_start..at]);
+        let after = &src[at + "uniform".len()..];
+        let t = after.trim_start();
+        let ty_len = t.bytes().take_while(|&c| is_ident_char(c)).count();
+        let ty = &t[..ty_len];
+        let t2 = t[ty_len..].trim_start();
+        let nlen = t2.bytes().take_while(|&c| is_ident_char(c)).count();
+        let name = &t2[..nlen];
+        let tail = t2[nlen..].trim_start();
+        let kind = match ty {
+            "float" => Some(("f1", "vec4", "x", false)),
+            "vec2" => Some(("f2", "vec4", "xy", false)),
+            "int" => Some(("i1", "ivec4", "x", false)),
+            "ivec2" => Some(("i2", "ivec4", "xy", false)),
+            "bool" => Some(("b1", "ivec4", "x", true)),
+            "bvec2" => Some(("b2", "ivec4", "xy", true)),
+            "bvec3" => Some(("b3", "ivec4", "xyz", true)),
+            "bvec4" => Some(("b4", "ivec4", "xyzw", true)),
+            _ => None,
+        };
+        let is_decl = tail.starts_with('[');
+        match (kind, is_decl, nlen > 0) {
+            (Some((code, wide, swz, is_bool)), true, true) => {
+                let close = tail.find(']').map_or(tail.len(), |i| i + 1);
+                let size = &tail[..close];
+                let after_arr = &tail[close..];
+                let wname = format!("c3d_w{code}__{name}");
+                result.push_str(&format!("uniform {wide} {wname}{size}"));
+                renames.push((name.to_string(), wname, swz, is_bool));
+                rest_start = src.len() - after_arr.len();
+            }
+            _ => {
+                result.push_str("uniform");
+                rest_start = at + "uniform".len();
+            }
+        }
+    }
+    result.push_str(&src[rest_start..]);
+    if renames.is_empty() {
+        return source.to_string();
+    }
+    let mut out = result;
+    for (name, wname, swz, is_bool) in renames {
+        let mut rewritten = String::with_capacity(out.len() + 32);
+        let mut rest = out.as_str();
+        while let Some(at) = find_word(rest, &name) {
+            rewritten.push_str(&rest[..at]);
+            let after = &rest[at + name.len()..];
+            if after.starts_with('[') {
+                let Some(close) = matching_bracket(after) else {
+                    rewritten.push_str(&name);
+                    rest = after;
+                    continue;
+                };
+                let idx = &after[..close];
+                let ty = match (swz.len(), is_bool) {
+                    (1, true) => "bool",
+                    (2, true) => "bvec2",
+                    (3, true) => "bvec3",
+                    (4, true) => "bvec4",
+                    _ => "",
+                };
+                if is_bool {
+                    rewritten.push_str(&format!("{ty}({wname}{idx}.{swz})"));
+                } else {
+                    rewritten.push_str(&format!("{wname}{idx}.{swz}"));
+                }
+                rest = &after[close..];
+            } else {
+                rewritten.push_str(&name);
+                rest = after;
+            }
+        }
+        rewritten.push_str(rest);
+        out = rewritten;
+    }
+    out
+}
+
+/// Byte length of the leading `[...]` of `s` (brackets nested), or `None`.
+fn matching_bracket(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// One GLSL ES struct: member (type, name, array length).
 type StructDef = Vec<(String, String, Option<u32>)>;
 
@@ -1872,23 +1983,23 @@ fn struct_leaves(
     defs: &std::collections::HashMap<String, StructDef>,
     ty: &str,
     prefix: &str,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<(String, String, Option<u32>)>,
 ) {
     let Some(members) = defs.get(ty) else {
         return;
     };
     for (mty, mname, len) in members {
-        let count = len.unwrap_or(1);
-        for i in 0..count {
+        if !defs.contains_key(mty) {
+            // A plain member, or an array of one: a single leaf.
+            out.push((mty.clone(), format!("{prefix}{mname}"), *len));
+            continue;
+        }
+        for i in 0..len.unwrap_or(1) {
             let path = match len {
                 Some(_) => format!("{prefix}{mname}[{i}]"),
                 None => format!("{prefix}{mname}"),
             };
-            if defs.contains_key(mty) {
-                struct_leaves(defs, mty, &format!("{path}."), out);
-            } else {
-                out.push((mty.clone(), path));
-            }
+            struct_leaves(defs, mty, &format!("{path}."), out);
         }
     }
 }
@@ -1918,21 +2029,48 @@ fn flatten_struct_uniforms(source: &str) -> String {
         let nlen = t2.bytes().take_while(|&c| is_ident_char(c)).count();
         let var = &t2[..nlen];
         let tail = t2[nlen..].trim_start();
-        if defs.contains_key(ty) && !var.is_empty() && tail.starts_with(';') {
-            let mut leaves = Vec::new();
-            struct_leaves(&defs, ty, "", &mut leaves);
-            out.push_str(&format!("{ty} {var};\n"));
-            for (lty, path) in &leaves {
-                let mangled = path
-                    .replace('.', "__")
-                    .replace('[', "__ix")
-                    .replace(']', "");
-                let leaf = format!("c3d_s__{var}__{mangled}");
-                out.push_str(&format!("uniform {lty} {leaf};\n"));
-                inits.push_str(&format!("    {var}.{path} = {leaf};\n"));
+        // `uniform S u;` or an array of structs, `uniform S u[N];`.
+        let array_len: Option<u32> = tail
+            .strip_prefix('[')
+            .and_then(|r| r.split_once(']'))
+            .and_then(|(n, after)| {
+                after.trim_start().starts_with(';').then(|| n.trim().parse().ok()).flatten()
+            });
+        let plain = tail.starts_with(';');
+        if defs.contains_key(ty) && !var.is_empty() && (plain || array_len.is_some()) {
+            match array_len {
+                Some(n) => out.push_str(&format!("{ty} {var}[{n}];\n")),
+                None => out.push_str(&format!("{ty} {var};\n")),
+            }
+            for k in 0..array_len.unwrap_or(1) {
+                let (access, mangled_var) = match array_len {
+                    Some(_) => (format!("{var}[{k}]"), format!("{var}__ix{k}")),
+                    None => (var.to_string(), var.to_string()),
+                };
+                let mut leaves = Vec::new();
+                struct_leaves(&defs, ty, "", &mut leaves);
+                for (lty, path, len) in &leaves {
+                    let mangled = path.replace('.', "__").replace('[', "__ix").replace(']', "");
+                    let leaf = format!("c3d_s__{mangled_var}__{mangled}");
+                    match len {
+                        Some(n) => {
+                            out.push_str(&format!("uniform {lty} {leaf}[{n}];\n"));
+                            for e in 0..*n {
+                                inits.push_str(&format!("    {access}.{path}[{e}] = {leaf}[{e}];\n"));
+                            }
+                        }
+                        None => {
+                            out.push_str(&format!("uniform {lty} {leaf};\n"));
+                            inits.push_str(&format!("    {access}.{path} = {leaf};\n"));
+                        }
+                    }
+                }
             }
             flattened = true;
-            rest = &tail[1..];
+            rest = match array_len {
+                Some(_) => &tail[tail.find(';').map_or(0, |i| i + 1)..],
+                None => &tail[1..],
+            };
         } else {
             out.push_str("uniform");
             rest = after;
@@ -2845,8 +2983,7 @@ mod tests {
         let out = rewrite_to_core_profile(src, ShaderStage::Fragment);
         for leaf in [
             "c3d_s__u_var__m0",
-            "c3d_s__u_var__a__ix0",
-            "c3d_s__u_var__a__ix1",
+            "c3d_s__u_var__a",
             "c3d_s__u_var__in___x",
             "c3d_s__u_var__in___y",
         ] {
@@ -2973,6 +3110,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn struct_array_members_and_arrays_of_structs_are_flattened() {
+        let src = "precision mediump float;\n\
+                   struct S { float a[2]; vec4 v; };\n\
+                   uniform S one;\n\
+                   uniform S many[2];\n\
+                   void main() { gl_FragColor = one.v + many[1].v + vec4(one.a[1] + many[0].a[0]); }\n";
+        let out = rewrite_to_core_profile(src, ShaderStage::Fragment);
+        for leaf in ["c3d_s__one__a", "c3d_s__one__v", "c3d_s__many__ix0__a", "c3d_s__many__ix1__v"] {
+            assert!(out.contains(leaf), "{leaf} in {out}");
+        }
+        assert!(matches!(compile(src, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(src, ShaderStage::Fragment));
     }
 
     #[test]

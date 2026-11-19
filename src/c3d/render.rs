@@ -4158,6 +4158,31 @@ fn gl_type_byte_size(gl_type: u32) -> Option<usize> {
     }
 }
 
+/// How one uniform lives in its GPU buffer: `(elem_in, elem_stride, components)`:
+/// the bytes one element occupies as GL packs it (`glUniform*v`), the stride
+/// between elements in the buffer, and the component count. An array's
+/// elements are 16-byte aligned (a uniform-buffer rule), and a `mat3`'s
+/// columns are padded from 12 to 16 bytes whether or not it is an array.
+fn uniform_layout(gl_type: u32, is_array: bool) -> Option<(usize, usize, usize)> {
+    let elem_in = gl_type_byte_size(gl_type)?;
+    let comps = elem_in / 4;
+    let stride = if gl_type == GL_FLOAT_MAT3 {
+        48
+    } else if is_array && elem_in < 16 {
+        16
+    } else {
+        elem_in
+    };
+    Some((elem_in, stride, comps))
+}
+
+/// The zeroed value buffer of one uniform entry.
+fn default_uniform_blob(entry: &InterfaceEntry) -> Vec<u8> {
+    let is_array = entry.name.ends_with("[0]");
+    let (_, stride, _) = uniform_layout(entry.gl_type, is_array).unwrap_or((0, 0, 0));
+    vec![0u8; stride * entry.array_size.max(1) as usize]
+}
+
 /// A naga type's GL enumerant, for `PROGRAM_INTERFACE`'s `type` field.
 /// Covers exactly `UNIFORM`'s accepted set (`FLOAT`/`FLOAT_VECn`,
 /// `INT`/`INT_VECn`, square `FLOAT_MATn`) plus plain scalar/vector/
@@ -4277,7 +4302,27 @@ fn fragment_output_locations(module: &naga::Module) -> Vec<u32> {
 /// Uniform` -- excludes samplers/textures, which live in `AddressSpace::
 /// Handle` instead and are picked up separately by [`module_samplers`]),
 /// as `(name, naga binding, GL type)`.
-fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
+/// One plain (non-sampler) uniform global as reflected from a compiled module.
+struct UniformDecl {
+    name: String,
+    binding: u32,
+    gl_type: u32,
+    /// `Some(n)` for an array uniform (even `n == 1`).
+    array_len: Option<u32>,
+}
+
+impl UniformDecl {
+    /// GL's name for the uniform: an array reports as `name[0]`.
+    fn display_name(&self) -> String {
+        if self.array_len.is_some() {
+            format!("{}[0]", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+fn module_uniforms(module: &naga::Module) -> Vec<UniformDecl> {
     module
         .global_variables
         .iter()
@@ -4288,7 +4333,15 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
                 return None;
             }
             let binding = gv.binding.as_ref()?.binding;
-            let mut gl_type = naga_type_to_gl_enum(module, gv.ty)?;
+            let (elem_ty, array_len) = match &module.types[gv.ty].inner {
+                naga::TypeInner::Array {
+                    base,
+                    size: naga::ArraySize::Constant(n),
+                    ..
+                } => (*base, Some(n.get())),
+                _ => (gv.ty, None),
+            };
+            let mut gl_type = naga_type_to_gl_enum(module, elem_ty)?;
             // `glsl.rs` stores bool uniforms as ints under a `c3d_b<n>_` name.
             let mut name = name;
             if let Some(rest) = name.strip_prefix("c3d_b") {
@@ -4306,6 +4359,26 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
                     }
                 }
             }
+            // Widened arrays (see `glsl::widen_uniform_arrays`): `c3d_w<kind><n>__<name>`.
+            if let Some(rest) = name.strip_prefix("c3d_w") {
+                if let Some((code, real)) = rest.split_once("__") {
+                    let t = match code {
+                        "f1" => Some(GL_FLOAT),
+                        "f2" => Some(GL_FLOAT_VEC2),
+                        "i1" => Some(GL_INT),
+                        "i2" => Some(GL_INT_VEC2),
+                        "b1" => Some(GL_BOOL),
+                        "b2" => Some(GL_BOOL + 1),
+                        "b3" => Some(GL_BOOL + 2),
+                        "b4" => Some(GL_BOOL + 3),
+                        _ => None,
+                    };
+                    if let Some(t) = t {
+                        gl_type = t;
+                        name = real.to_string();
+                    }
+                }
+            }
             // ... and a struct uniform's members as `c3d_s__<path>` leaves.
             if let Some(path) = name.strip_prefix("c3d_s__") {
                 let mut out = String::new();
@@ -4313,7 +4386,7 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
                     match part.strip_prefix("ix").filter(|d| {
                         !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
                     }) {
-                        Some(d) if i > 1 => {
+                        Some(d) if i >= 1 => {
                             out.push('[');
                             out.push_str(d);
                             out.push(']');
@@ -4328,7 +4401,12 @@ fn module_uniforms(module: &naga::Module) -> Vec<(String, u32, u32)> {
                 }
                 name = out;
             }
-            Some((name, binding, gl_type))
+            Some(UniformDecl {
+                name,
+                binding,
+                gl_type,
+                array_len,
+            })
         })
         .collect()
 }
@@ -4419,11 +4497,12 @@ fn compute_uniform_interface(
         binding: UniformBinding,
     }
     let mut merged: Vec<Merged> = Vec::new();
-    for (name, binding, gl_type) in module_uniforms(vs) {
+    for d in module_uniforms(vs) {
+        let (name, binding, gl_type) = (d.display_name(), d.binding, d.gl_type);
         merged.push(Merged {
             name,
             gl_type,
-            array_len: 1,
+            array_len: d.array_len.unwrap_or(1),
             binding: UniformBinding {
                 vertex_binding: Some(binding),
                 fragment_binding: None,
@@ -4431,7 +4510,8 @@ fn compute_uniform_interface(
             },
         });
     }
-    for (name, binding, gl_type) in module_uniforms(fs) {
+    for d in module_uniforms(fs) {
+        let (name, binding, gl_type) = (d.display_name(), d.binding, d.gl_type);
         if let Some(existing) = merged.iter_mut().find(|m| m.name == name) {
             // A uniform declared in both stages: trust the GLSL source
             // to agree on its type (not cross-validated) and just add
@@ -4441,7 +4521,7 @@ fn compute_uniform_interface(
             merged.push(Merged {
                 name,
                 gl_type,
-                array_len: 1,
+                array_len: d.array_len.unwrap_or(1),
                 binding: UniformBinding {
                     vertex_binding: None,
                     fragment_binding: Some(binding),
@@ -4451,6 +4531,7 @@ fn compute_uniform_interface(
         }
     }
     for (name, tex_binding, samp_binding, gl_type, array_len) in module_samplers(vs) {
+        let name = if array_len > 1 { format!("{name}[0]") } else { name };
         merged.push(Merged {
             name,
             gl_type,
@@ -4464,6 +4545,7 @@ fn compute_uniform_interface(
         });
     }
     for (name, tex_binding, samp_binding, gl_type, array_len) in module_samplers(fs) {
+        let name = if array_len > 1 { format!("{name}[0]") } else { name };
         if let Some(existing) = merged.iter_mut().find(|m| m.name == name) {
             existing.binding.fragment_binding = Some(tex_binding);
             existing.binding.fragment_sampler_binding = Some(samp_binding);
@@ -4482,13 +4564,16 @@ fn compute_uniform_interface(
             });
         }
     }
+    // An array takes one location per element, consecutively.
+    let mut next_location = 0u32;
     merged
         .into_iter()
-        .enumerate()
-        .map(|(i, m)| {
+        .map(|m| {
+            let location = next_location;
+            next_location += m.array_len.max(1);
             (
                 InterfaceEntry {
-                    location: i as u32,
+                    location,
                     gl_type: m.gl_type,
                     array_size: m.array_len,
                     name: m.name,
@@ -11220,8 +11305,7 @@ impl Renderer {
             .skip(slot.attrib_count as usize)
             .enumerate()
         {
-            let size = gl_type_byte_size(entry.gl_type).unwrap_or(0);
-            slot.uniform_values.insert(i as u32, vec![0u8; size]);
+            slot.uniform_values.insert(i as u32, default_uniform_blob(entry));
         }
         slot.sampler_bindings.clear();
         Ok(())
@@ -11302,8 +11386,7 @@ impl Renderer {
             .skip(slot.attrib_count as usize)
             .enumerate()
         {
-            let size = gl_type_byte_size(entry.gl_type).unwrap_or(0);
-            slot.uniform_values.insert(i as u32, vec![0u8; size]);
+            slot.uniform_values.insert(i as u32, default_uniform_blob(entry));
         }
         slot.sampler_bindings.clear();
         Ok(())
@@ -11388,8 +11471,8 @@ impl Renderer {
         &mut self,
         program: u32,
         location: u32,
-        _type_: u32,
-        _count: u32,
+        type_: u32,
+        count: u32,
         values: &[u8],
         namespace: Namespace,
     ) -> Result<(), RenderError> {
@@ -11400,31 +11483,60 @@ impl Renderer {
             .programs
             .get_mut(&(namespace, program))
             .expect("checked above");
-        let is_bool = slot.interface[slot.attrib_count as usize..]
+        let attribs = slot.attrib_count as usize;
+        let Some((idx, entry)) = slot.interface[attribs..]
             .iter()
-            .find(|e| location >= e.location && location < e.location + e.array_size.max(1))
-            .is_some_and(|e| (GL_BOOL..=GL_BOOL + 3).contains(&e.gl_type));
-        let native: Vec<u8> = if is_bool {
-            // A bool uniform is held as ints; floats and ints alike become 0/1.
-            values
-                .chunks_exact(4)
-                .flat_map(|w| {
-                    let word = [w[0], w[1], w[2], w[3]];
-                    let nonzero = if _type_ == GL_FLOAT {
-                        f32::from_bits(u32::from_be_bytes(word)) != 0.0
+            .enumerate()
+            .find(|(_, e)| location >= e.location && location < e.location + e.array_size.max(1))
+        else {
+            return Ok(());
+        };
+        let first = (location - entry.location) as usize;
+        let is_array = entry.name.ends_with("[0]");
+        let is_bool = (GL_BOOL..=GL_BOOL + 3).contains(&entry.gl_type);
+        let Some((elem_in, stride, comps)) = uniform_layout(entry.gl_type, is_array) else {
+            return Ok(());
+        };
+        let array_size = entry.array_size.max(1) as usize;
+        let total = default_uniform_blob(entry).len();
+        let blob = slot.uniform_values.entry(idx as u32).or_default();
+        if blob.len() < total {
+            blob.resize(total, 0);
+        }
+        let words: Vec<[u8; 4]> = values
+            .chunks_exact(4)
+            .map(|w| [w[0], w[1], w[2], w[3]])
+            .collect();
+        let per_elem = if count == 0 { comps } else { (words.len() / count as usize).min(comps) };
+        for j in 0..count as usize {
+            let element = first + j;
+            if element >= array_size {
+                break;
+            }
+            let src = &words[j * (words.len() / count as usize)..][..per_elem];
+            let mut native: Vec<u8> = Vec::with_capacity(stride);
+            for (w, word) in src.iter().enumerate() {
+                let v = if is_bool {
+                    // A bool uniform is held as ints; floats and ints alike become 0/1.
+                    let nonzero = if type_ == GL_FLOAT {
+                        f32::from_bits(u32::from_be_bytes(*word)) != 0.0
                     } else {
-                        u32::from_be_bytes(word) != 0
+                        u32::from_be_bytes(*word) != 0
                     };
                     u32::from(nonzero).to_ne_bytes()
-                })
-                .collect()
-        } else {
-            values
-                .chunks_exact(4)
-                .flat_map(|w| w.iter().rev().copied())
-                .collect()
-        };
-        slot.uniform_values.insert(location, native);
+                } else {
+                    [word[3], word[2], word[1], word[0]]
+                };
+                native.extend_from_slice(&v);
+                // A mat3's 12-byte columns are padded to 16.
+                if entry.gl_type == GL_FLOAT_MAT3 && w % 3 == 2 {
+                    native.extend_from_slice(&[0u8; 4]);
+                }
+            }
+            native.resize(stride.max(elem_in.min(stride)), 0);
+            let at = element * stride;
+            blob[at..at + stride.min(native.len())].copy_from_slice(&native[..stride.min(native.len())]);
+        }
         Ok(())
     }
 
@@ -11824,7 +11936,8 @@ impl Renderer {
                     return None;
                 }
                 let binding = b.fragment_binding?;
-                let unit = sampler_bindings.get(&(i as u32)).copied().unwrap_or(0);
+                let loc = interface.get(attrib_count as usize + i).map_or(i as u32, |e| e.location);
+                let unit = sampler_bindings.get(&loc).copied().unwrap_or(0);
                 let bias = state
                     .texture_units
                     .get(unit as usize)
@@ -12094,8 +12207,9 @@ impl Renderer {
             }
             let mut texture_ids = Vec::with_capacity(array_len as usize);
             for elem in 0..array_len {
+                let base_loc = interface.get(attrib_count as usize + i).map_or(i as u32, |e| e.location);
                 let unit = sampler_bindings
-                    .get(&(i as u32 + elem))
+                    .get(&(base_loc + elem))
                     .copied()
                     .unwrap_or(0);
                 let texture_id = state
@@ -12246,23 +12360,11 @@ impl Renderer {
         let mut uniform_gpu_buffers = Vec::with_capacity(uniform_bindings.len());
         let mut bind_group_layout_entries = Vec::new();
         let mut bind_group_slot_buffers: Vec<(u32, usize)> = Vec::new();
-        for (i, (binding, value)) in uniform_bindings.iter().zip(&uniform_values).enumerate() {
+        for (binding, value) in uniform_bindings.iter().zip(&uniform_values) {
             if binding.is_sampler {
                 continue;
             }
-            let gl_type = interface.get(attrib_count as usize + i).map(|e| e.gl_type);
-            // GL packs a mat3 as nine floats; WGSL's `mat3x3<f32>` has
-            // three 16-byte columns, so each 12-byte column is padded.
-            let padded;
-            let contents: &[u8] = if gl_type == Some(GL_FLOAT_MAT3) && value.len() == 36 {
-                padded = value
-                    .chunks_exact(12)
-                    .flat_map(|col| col.iter().copied().chain([0u8; 4]))
-                    .collect::<Vec<u8>>();
-                &padded
-            } else {
-                value
-            };
+            let contents: &[u8] = value;
             let buf_index = uniform_gpu_buffers.len();
             uniform_gpu_buffers.push(self.device.create_buffer_init(
                 &wgpu::util::BufferInitDescriptor {
@@ -14859,6 +14961,152 @@ mod tests {
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
         assert!(near(px[0], 64) && near(px[1], 191) && near(px[2], 128) && near(px[3], 255), "{px:?}");
+    }
+
+    /// A uniform array is reflected as one `name[0]` entry spanning N locations
+    /// and takes `glUniform*v` uploads per element.
+    #[test]
+    fn a_uniform_array_is_reflected_and_set_per_element() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"precision mediump float;\nuniform float w[3];\nuniform vec2 v[2];\nuniform float tail;\nvoid main() { gl_FragColor = vec4(w[0], w[2], v[1].y, tail); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(0x1000), vs);
+        mem.write(MemLoc::Aperture(0x1200), fs);
+        mem.write(MemLoc::Aperture(0x2000), &vb);
+        let f = |x: f32| x.to_bits();
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, 0x1200, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            // w: locations 0..3, whole array in one call
+            cmd(proto::OP_UNIFORM, &[1, 0, GL_FLOAT, 3, f(1.0), f(0.0), f(0.5)]),
+            // v: locations 3..5; set only element 1 (location 4)
+            cmd(proto::OP_UNIFORM, &[1, 4, 0x8B50, 1, f(0.0), f(1.0)]),
+            // tail: location 5
+            cmd(proto::OP_UNIFORM, &[1, 5, GL_FLOAT, 1, f(1.0)]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let slot = &renderer.programs[&(Namespace::Private(0), 1)];
+        assert!(slot.link_status, "{}", slot.info_log);
+        let uniforms: Vec<_> = slot
+            .interface
+            .iter()
+            .skip(slot.attrib_count as usize)
+            .map(|e| (e.name.as_str(), e.location, e.array_size, e.gl_type))
+            .collect();
+        assert_eq!(
+            uniforms,
+            [("w[0]", 0, 3, GL_FLOAT), ("v[0]", 3, 2, 0x8B50), ("tail", 5, 1, GL_FLOAT)]
+        );
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let px = &pixels[(4 * 8 + 4) * 4..][..4];
+        let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
+        assert!(near(px[0], 255) && near(px[1], 128) && near(px[2], 255) && near(px[3], 255), "{px:?}");
+    }
+
+    /// Arrays of vec4, mat3, int and bool take the right bytes per element.
+    #[test]
+    fn vec4_mat3_int_and_bool_uniform_arrays_lay_out_correctly() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"precision mediump float;\nuniform vec4 c[2];\nuniform mat3 m[2];\nuniform int n[2];\nuniform bool b[2];\nvoid main() { gl_FragColor = vec4(c[1].x, m[1][1][1], float(n[1]) / 10.0, b[1] ? 1.0 : 0.0); }\n";
+        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(0x1000), vs);
+        mem.write(MemLoc::Aperture(0x1200), fs);
+        mem.write(MemLoc::Aperture(0x2000), &vb);
+        let f = |x: f32| x.to_bits();
+        let mut mats = vec![0u32; 18];
+        mats[9 + 4] = f(1.0); // m[1] element (col 1, row 1)
+        let mut mat_cmd = vec![1u32, 2, 0x8B5B, 2];
+        mat_cmd.extend(&mats);
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, 0x1200, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            // c: locations 0..2; m: 2..4; n: 4..6; b: 6..8
+            cmd(proto::OP_UNIFORM, &[1, 0, 0x8B52, 2, f(0.0), f(0.0), f(0.0), f(0.0), f(1.0), f(0.0), f(0.0), f(0.0)]),
+            cmd(proto::OP_UNIFORM, &mat_cmd[..]),
+            cmd(proto::OP_UNIFORM, &[1, 4, 0x1404, 2, 0, 5]),
+            cmd(proto::OP_UNIFORM, &[1, 6, 0x1404, 2, 0, 1]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
+        ];
+        let mut ring: Vec<u8> = commands.concat();
+        let total = ring.len() as u32;
+        ring.resize(ring.len() + 4, 0);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+        let errs = renderer.execute(&out, &mut mem);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+        let px = &pixels[(4 * 8 + 4) * 4..][..4];
+        let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
+        assert!(near(px[0], 255) && near(px[1], 255) && near(px[2], 128) && near(px[3], 255), "{px:?}");
     }
 
     /// A wgpu validation error must be logged, not panic the emulator.
@@ -21064,7 +21312,7 @@ mod tests {
             panic!("fragment shader failed to compile");
         };
         let (entries, bindings) = compute_uniform_interface(&vs, &fs);
-        let tex = entries.iter().position(|e| e.name == "tex").unwrap();
+        let tex = entries.iter().position(|e| e.name == "tex[0]").unwrap();
         assert_eq!(entries[tex].gl_type, GL_SAMPLER_2D);
         assert!(bindings[tex].is_sampler);
         assert!(bindings[tex].fragment_binding.is_some());
