@@ -2452,6 +2452,14 @@ mod tests {
     }
 
     #[test]
+    fn the_full_preprocessor_handles_defines_in_functions_and_operator_macro_arguments() {
+        let vs = "attribute vec4 p;\nvarying float o;\nvoid main() {\n#define VAL 4\no = 0.0;\n#if VAL >= 4\no = 1.0;\n#endif\ngl_Position = p; }\n";
+        assert!(matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)), "{:?}", compile(vs, ShaderStage::Vertex));
+        let fs = "precision mediump float;\n#define FOO(a, b) (1 a 9) b 2\nvoid main() { float x = float(FOO(+, *)); gl_FragColor = vec4(x / 30.0); }\n";
+        assert!(matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(fs, ShaderStage::Fragment));
+    }
+
+    #[test]
     fn es100_reserved_operators_and_stage_rules_are_rejected() {
         let ok = "precision mediump float;\nvoid main() { bool b = true && false || true ^^ false; gl_FragColor = vec4(1.0); } // % & | << >>\n";
         assert!(matches!(compile(ok, ShaderStage::Fragment), CompileResult::Ok(_)));

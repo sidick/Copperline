@@ -272,7 +272,7 @@ naga = { version = "=29.0.4", optional = true, features = ["glsl-in", "serialize
 # Real GLSL ES 1.00 parsing/validation ahead of the naga::front::glsl
 # bridge below (naga's own GLSL front end only accepts core-profile
 # syntax -- no `attribute`/`varying`/`gl_FragColor` -- see src/c3d/glsl.rs).
-glsl-lang = { version = "0.8", optional = true }
+glsl-lang = { version = "0.8", optional = true, features = ["lexer-full"] }
 pollster = { version = "0.4", optional = true }
 winit = { version = "0.30", optional = true }
 # egui 0.35 shares pixels 0.17's wgpu 29 device and command encoder.
