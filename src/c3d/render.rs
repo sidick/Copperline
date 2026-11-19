@@ -4634,6 +4634,36 @@ fn vertex_attrib_wgpu_format(
     }
 }
 
+/// [`vertex_attrib_wgpu_format`], widening a combination wgpu has no format
+/// for (1- or 3-component 8/16-bit data) to the next size it does have.
+/// Returns the format and the component count actually uploaded; the extra
+/// components are filled with GL's defaults for a missing component
+/// (0, 0, 0 for x/y/z and 1 for w, see [`vertex_attrib_pad_value`]).
+fn vertex_attrib_format_padded(
+    type_: VertexAttribType,
+    size: u32,
+    normalized: bool,
+) -> Option<(wgpu::VertexFormat, u32)> {
+    (size..=4).find_map(|n| vertex_attrib_wgpu_format(type_, n, normalized).map(|f| (f, n)))
+}
+
+/// The value, in the attribute's own integer type, that fills component `c`
+/// when widening: GL's default `(0, 0, 0, 1)`, where "1" is the type's
+/// maximum for a normalized attribute and the integer 1 otherwise.
+fn vertex_attrib_pad_value(type_: VertexAttribType, normalized: bool, c: usize) -> u32 {
+    if c != 3 {
+        return 0;
+    }
+    match (type_, normalized) {
+        (VertexAttribType::UnsignedByte, true) => 0xFF,
+        (VertexAttribType::Byte, true) => 0x7F,
+        (VertexAttribType::UnsignedShort, true) => 0xFFFF,
+        (VertexAttribType::Short, true) => 0x7FFF,
+        (VertexAttribType::Float, _) => 1.0f32.to_bits(),
+        _ => 1,
+    }
+}
+
 /// The wgpu vertex format and component count used to fill a constant
 /// buffer for a disabled vertex-attribute slot (`VERTEX_ATTRIB_CONSTANT`),
 /// keyed by the shader input's own declared type (`naga_type_to_gl_enum`'s
@@ -12026,8 +12056,8 @@ impl Renderer {
                 .filter(|a| a.enabled)
                 .and_then(|a| a.pointer.as_ref());
             let (stride, format, gpu_buffer) = if let Some(pointer) = pointer {
-                let Some(format) =
-                    vertex_attrib_wgpu_format(pointer.type_, pointer.size, pointer.normalized)
+                let Some((format, upload_size)) =
+                    vertex_attrib_format_padded(pointer.type_, pointer.size, pointer.normalized)
                 else {
                     return Err(RenderError::Unimplemented(
                         "VERTEX_ATTRIB_POINTER type/size/normalized combination with no direct wgpu vertex format",
@@ -12077,7 +12107,7 @@ impl Renderer {
                     }
                 }
                 let mut gpu_bytes =
-                    Vec::with_capacity(vertex_count * pointer.size as usize * component_bytes);
+                    Vec::with_capacity(vertex_count * upload_size as usize * component_bytes);
                 for v in 0..vertex_count {
                     let base = pointer.offset as usize + v * read_stride;
                     for c in 0..pointer.size as usize {
@@ -12089,6 +12119,10 @@ impl Renderer {
                         };
                         gpu_bytes.extend(src.iter().rev());
                     }
+                    for c in pointer.size as usize..upload_size as usize {
+                        let pad = vertex_attrib_pad_value(pointer.type_, pointer.normalized, c);
+                        gpu_bytes.extend_from_slice(&pad.to_le_bytes()[..component_bytes]);
+                    }
                 }
                 let gpu_buffer =
                     self.device
@@ -12098,7 +12132,7 @@ impl Renderer {
                             usage: wgpu::BufferUsages::VERTEX,
                         });
                 (
-                    (pointer.size as usize * component_bytes) as u64,
+                    (upload_size as usize * component_bytes) as u64,
                     format,
                     gpu_buffer,
                 )
@@ -21194,6 +21228,26 @@ mod tests {
             vertex_attrib_wgpu_format(VertexAttribType::Float, 4, false),
             Some(wgpu::VertexFormat::Float32x4)
         );
+    }
+
+    #[test]
+    fn unsupported_vertex_attribute_sizes_widen_with_gl_defaults() {
+        use VertexAttribType as T;
+        assert_eq!(
+            vertex_attrib_format_padded(T::UnsignedByte, 3, true),
+            Some((wgpu::VertexFormat::Unorm8x4, 4))
+        );
+        assert_eq!(
+            vertex_attrib_format_padded(T::Short, 1, false),
+            Some((wgpu::VertexFormat::Sint16x2, 2))
+        );
+        assert_eq!(
+            vertex_attrib_format_padded(T::Float, 3, false),
+            Some((wgpu::VertexFormat::Float32x3, 3))
+        );
+        assert_eq!(vertex_attrib_pad_value(T::UnsignedByte, true, 3), 255);
+        assert_eq!(vertex_attrib_pad_value(T::UnsignedByte, false, 3), 1);
+        assert_eq!(vertex_attrib_pad_value(T::UnsignedShort, true, 2), 0);
     }
 
     #[test]
