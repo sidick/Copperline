@@ -16715,6 +16715,111 @@ mod tests {
         );
     }
 
+    /// Draws, in ONE programmable draw, a front-facing quad over column 0
+    /// and a back-facing quad over column 3 of a 4x4 surface with
+    /// `STENCIL_FUNC_SEPARATE(ALWAYS, ref)` / `STENCIL_OP_SEPARATE(.., REPLACE)`
+    /// per face, then reads the stencil buffer back (row-major, 4x4). `None`
+    /// when no wgpu adapter is available.
+    fn two_sided_stencil_replace(front_ref: u32, back_ref: u32) -> Option<Vec<u8>> {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return None;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const GL_FRONT: u32 = 0x0404;
+        const GL_BACK: u32 = 0x0405;
+        const GL_ALWAYS: u32 = 0x0207;
+        const GL_KEEP: u32 = 0x1E00;
+        const GL_REPLACE: u32 = 0x1E01;
+        const GL_STENCIL_TEST: u32 = 0x0B90;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"void main() { gl_FragColor = vec4(1.0); }\n";
+        // Column 0 spans NDC x in [-1, -0.5], column 3 spans [0.5, 1]. The
+        // left quad is counter-clockwise (front under the default
+        // front-face), the right quad clockwise (back).
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,   -0.5, -1.0, 0.0, 1.0,   -0.5,  1.0, 0.0, 1.0,
+            -1.0, -1.0, 0.0, 1.0,   -0.5,  1.0, 0.0, 1.0,   -1.0,  1.0, 0.0, 1.0,
+             0.5, -1.0, 0.0, 1.0,    0.5,  1.0, 0.0, 1.0,    1.0,  1.0, 0.0, 1.0,
+             0.5, -1.0, 0.0, 1.0,    1.0,  1.0, 0.0, 1.0,    1.0, -1.0, 0.0, 1.0,
+        ];
+        let vert_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_verts, a_out) = (0x1000u32, 0x1100u32, 0x2000u32, 0x6000u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs);
+        mem.write(MemLoc::Aperture(a_fs), fs);
+        mem.write(MemLoc::Aperture(a_verts), &vert_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, 5, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VIEWPORT, &[0, 0, 4, 4]),
+            cmd(proto::OP_CLEAR_STENCIL, &[0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_STENCIL]),
+            cmd(proto::OP_ENABLE, &[GL_STENCIL_TEST]),
+            cmd(proto::OP_STENCIL_FUNC_SEPARATE, &[GL_FRONT, GL_ALWAYS, front_ref, 0xFF]),
+            cmd(proto::OP_STENCIL_FUNC_SEPARATE, &[GL_BACK, GL_ALWAYS, back_ref, 0xFF]),
+            cmd(proto::OP_STENCIL_OP_SEPARATE, &[GL_FRONT, GL_KEEP, GL_KEEP, GL_REPLACE]),
+            cmd(proto::OP_STENCIL_OP_SEPARATE, &[GL_BACK, GL_KEEP, GL_KEEP, GL_REPLACE]),
+            cmd(proto::OP_STENCIL_MASK_SEPARATE, &[GL_FRONT, 0xFF]),
+            cmd(proto::OP_STENCIL_MASK_SEPARATE, &[GL_BACK, 0xFF]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 12]), // GL_TRIANGLES
+            cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_STENCIL, 4, 0, a_out, 16]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        Some(mem.read(MemLoc::Aperture(a_out), 16).unwrap().to_vec())
+    }
+
+    /// A programmable draw containing both a front- and a back-facing
+    /// triangle must apply each face's own stencil reference. The renderer
+    /// used to use the front face's values for both (wgpu has a single
+    /// reference/mask pair), so the back-facing column read 3, not 7.
+    #[test]
+    fn programmable_draw_applies_each_faces_own_stencil_reference() {
+        let Some(got) = two_sided_stencil_replace(3, 7) else {
+            return; // no adapter
+        };
+        for row in 0..4 {
+            assert_eq!(&got[row * 4..row * 4 + 4], &[3, 0, 0, 7], "row {row}: {got:?}");
+        }
+    }
+
+    /// The stencil reference is clamped to the buffer's 0..=255 range, not
+    /// wrapped: ref 260 stores 255 (dEQP `depth_stencil.random.20`).
+    #[test]
+    fn stencil_reference_is_clamped_not_wrapped() {
+        let Some(got) = two_sided_stencil_replace(260, 9) else {
+            return; // no adapter
+        };
+        assert_eq!(&got[0..4], &[255, 0, 0, 9], "{got:?}");
+    }
+
     /// `STENCIL_TEST` must actually gate a *later*, unrelated draw's
     /// colour writes -- not just decode and store without effect. Two
     /// passes on an 8x8 surface: the first (scissored to the left half,
