@@ -6589,7 +6589,9 @@ impl Renderer {
             flat_shading: raster.shade_model == ShadeModel::Flat,
             alpha_test,
             depth_test,
-            depth_write: raster.depth_mask,
+            // GL: with the depth test disabled the depth buffer is not
+            // written either, whatever the depth mask says.
+            depth_write: raster.depth_mask && depth_test.is_some(),
             stencil,
             blend: state.is_enabled(state::Capability::Blend),
             blend_src: raster.blend_src_rgb.into(),
@@ -9075,7 +9077,9 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_stencil_reference(state.raster.stencil_ref & 0xFF);
+            // GL clamps the reference to the stencil buffer's range, it does
+            // not wrap it.
+            pass.set_stencil_reference(state.raster.stencil_ref.min(0xFF));
             pass.set_blend_constant(Self::blend_constant(state));
             if let Some((x, y, sw, sh)) = Self::clamped_scissor_rect(state, def.width, def.height) {
                 pass.set_scissor_rect(x, y, sw, sh);
@@ -12835,7 +12839,8 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: self.depth_format,
-                    depth_write_enabled: Some(state.raster.depth_mask),
+                    // GL: no depth writes while the depth test is disabled.
+                    depth_write_enabled: Some(state.raster.depth_mask && state.enables.depth_test),
                     depth_compare: Some(if state.enables.depth_test {
                         CompareFuncKey::from(state.raster.depth_func).to_wgpu()
                     } else {
@@ -12900,12 +12905,12 @@ impl Renderer {
         }
         let raster = &state.raster;
         let front_vals = (
-            raster.stencil_ref & 0xFF,
+            raster.stencil_ref.min(0xFF),
             (raster.stencil_read_mask & 0xFF) as u8,
             (raster.stencil_write_mask & 0xFF) as u8,
         );
         let back_vals = (
-            raster.stencil_ref_back & 0xFF,
+            raster.stencil_ref_back.min(0xFF),
             (raster.stencil_read_mask_back & 0xFF) as u8,
             (raster.stencil_write_mask_back & 0xFF) as u8,
         );
@@ -17448,6 +17453,9 @@ mod tests {
         );
         state.set_draw_surface(1);
         state.set_clear_depth(0.0);
+        // Depth is only written with the depth test enabled (GL).
+        state.enable(state::Capability::DepthTest);
+        state.set_depth_func(state::CompareFunc::Always);
         set_extra_state(&mut state);
 
         // A large triangle fully covering the whole 16x16 surface, at
@@ -17500,6 +17508,24 @@ mod tests {
         );
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         Some(u32::from_be_bytes(mem.aperture[0..4].try_into().unwrap()))
+    }
+
+    /// GL writes the depth buffer only while the depth test is enabled,
+    /// whatever `DEPTH_MASK` says (dEQP `depth_stencil.random.20`). The
+    /// fixture clears depth to 0 and draws a nearer triangle: with the test
+    /// enabled the depth moves, with it disabled it stays at the clear value.
+    #[test]
+    fn disabled_depth_test_leaves_the_depth_buffer_unwritten() {
+        let Some(enabled) = drawn_depth_at_center(|_| {}) else {
+            return; // no adapter
+        };
+        let Some(disabled) =
+            drawn_depth_at_center(|s| s.disable(state::Capability::DepthTest))
+        else {
+            return;
+        };
+        assert_ne!(enabled, 0, "an enabled test must write the drawn depth");
+        assert_eq!(disabled, 0, "a disabled test must not write depth");
     }
 
     /// `POLYGON_OFFSET` must actually reach the pipeline's depth bias --
@@ -18897,6 +18923,9 @@ mod tests {
             );
             state.set_draw_surface(1);
             state.set_clear_depth(0.0);
+            // Depth is only written with the depth test enabled (GL).
+            state.enable(state::Capability::DepthTest);
+            state.set_depth_func(state::CompareFunc::Always);
             state.set_depth_range(0.25, 0.75);
 
             let tri = [(-16.0f32, -16.0), (-16.0, 48.0), (48.0, -16.0)];
@@ -23751,9 +23780,10 @@ mod tests {
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            // DEPTH_TEST is not enabled, so the compare is `Always` and
-            // the write always proceeds (see the vertex-data comment
-            // above).
+            // GL writes depth only with the depth test enabled; ALWAYS
+            // keeps the draw unconditional.
+            cmd(proto::OP_ENABLE, &[0x0B71]), // DEPTH_TEST
+            cmd(proto::OP_DEPTH_FUNC, &[0x0207]), // ALWAYS
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
             cmd(proto::OP_BIND_FRAMEBUFFER, &[READ_FRAMEBUFFER, 1]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 0]),
@@ -23826,8 +23856,8 @@ mod tests {
         let vs_write = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs_write = b"void main() { gl_FragColor = vec4(1.0); }\n";
         // A nearer NDC z than the "far" (1.0) baseline TEX_IMAGE
-        // initialises the depth texture to below -- DEPTH_TEST is left
-        // disabled (compare always, write always, same reasoning as
+        // initialises the depth texture to below -- DEPTH_TEST is enabled
+        // with func ALWAYS (compare always, write always, same reasoning as
         // `blit_framebuffer_resolves_a_multisample_depth_target_to_a_
         // real_depth_value` above), so this is unconditionally written.
         #[rustfmt::skip]
@@ -23938,7 +23968,12 @@ mod tests {
             // (state::State's own default is Rect::ZERO) -- set
             // explicitly, or this draw's triangle is clipped to nothing.
             cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
+            // GL writes depth only with the depth test enabled; ALWAYS
+            // keeps the draw unconditional.
+            cmd(proto::OP_ENABLE, &[0x0B71]), // DEPTH_TEST
+            cmd(proto::OP_DEPTH_FUNC, &[0x0207]), // ALWAYS
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
+            cmd(proto::OP_DISABLE, &[0x0B71]),
             // --- Program B: samples the depth texture's centre texel
             // into a plain surface. ---
             cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 0]),
@@ -24118,6 +24153,10 @@ mod tests {
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            // GL writes depth only with the depth test enabled; ALWAYS
+            // keeps the draw unconditional.
+            cmd(proto::OP_ENABLE, &[0x0B71]), // DEPTH_TEST
+            cmd(proto::OP_DEPTH_FUNC, &[0x0207]), // ALWAYS
             cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &setup);
