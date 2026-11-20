@@ -2599,6 +2599,11 @@ impl StencilFaceKey {
 /// guest side still answers correctly either way (`state.rs`'s
 /// `RasterState::stencil_*_back` fields), since that only needs the
 /// shadow, not the render.
+///
+/// `draw_prog` (the `CAP_PROGRAMMABLE` path) works around this by drawing
+/// front and back faces as two passes with each face's own reference and
+/// masks when they differ; the fixed-function path still takes the front
+/// face's values for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StencilKey {
     front: StencilFaceKey,
@@ -4599,8 +4604,16 @@ fn component_byte_size(type_: VertexAttribType) -> usize {
     match type_ {
         VertexAttribType::Byte | VertexAttribType::UnsignedByte => 1,
         VertexAttribType::Short | VertexAttribType::UnsignedShort => 2,
-        VertexAttribType::Float => 4,
+        VertexAttribType::Float | VertexAttribType::Fixed => 4,
     }
+}
+
+/// Whether the draw repack converts this attribute to f32 itself: Float
+/// already is, Fixed is 16.16, and a non-normalized byte/short is GL's
+/// plain integer-to-float conversion (wgpu's integer formats would feed an
+/// integer shader input, which GLSL ES 1.00 attributes never are).
+fn vertex_attrib_converts_to_float(type_: VertexAttribType, normalized: bool) -> bool {
+    matches!(type_, VertexAttribType::Float | VertexAttribType::Fixed) || !normalized
 }
 
 fn vertex_attrib_wgpu_format(
@@ -4610,26 +4623,21 @@ fn vertex_attrib_wgpu_format(
 ) -> Option<wgpu::VertexFormat> {
     use wgpu::VertexFormat as F;
     match (type_, size, normalized) {
-        (VertexAttribType::Float, 1, _) => Some(F::Float32),
-        (VertexAttribType::Float, 2, _) => Some(F::Float32x2),
-        (VertexAttribType::Float, 3, _) => Some(F::Float32x3),
-        (VertexAttribType::Float, 4, _) => Some(F::Float32x4),
+        // Float, Fixed and non-normalized integer data reach the shader as
+        // f32 (GLSL ES attributes are float); the draw repack converts, so
+        // they use the float formats at every size.
+        (t, 1, n) if vertex_attrib_converts_to_float(t, n) => Some(F::Float32),
+        (t, 2, n) if vertex_attrib_converts_to_float(t, n) => Some(F::Float32x2),
+        (t, 3, n) if vertex_attrib_converts_to_float(t, n) => Some(F::Float32x3),
+        (t, 4, n) if vertex_attrib_converts_to_float(t, n) => Some(F::Float32x4),
         (VertexAttribType::UnsignedByte, 2, true) => Some(F::Unorm8x2),
         (VertexAttribType::UnsignedByte, 4, true) => Some(F::Unorm8x4),
-        (VertexAttribType::UnsignedByte, 2, false) => Some(F::Uint8x2),
-        (VertexAttribType::UnsignedByte, 4, false) => Some(F::Uint8x4),
         (VertexAttribType::Byte, 2, true) => Some(F::Snorm8x2),
         (VertexAttribType::Byte, 4, true) => Some(F::Snorm8x4),
-        (VertexAttribType::Byte, 2, false) => Some(F::Sint8x2),
-        (VertexAttribType::Byte, 4, false) => Some(F::Sint8x4),
         (VertexAttribType::UnsignedShort, 2, true) => Some(F::Unorm16x2),
         (VertexAttribType::UnsignedShort, 4, true) => Some(F::Unorm16x4),
-        (VertexAttribType::UnsignedShort, 2, false) => Some(F::Uint16x2),
-        (VertexAttribType::UnsignedShort, 4, false) => Some(F::Uint16x4),
         (VertexAttribType::Short, 2, true) => Some(F::Snorm16x2),
         (VertexAttribType::Short, 4, true) => Some(F::Snorm16x4),
-        (VertexAttribType::Short, 2, false) => Some(F::Sint16x2),
-        (VertexAttribType::Short, 4, false) => Some(F::Sint16x4),
         _ => None,
     }
 }
@@ -4659,8 +4667,7 @@ fn vertex_attrib_pad_value(type_: VertexAttribType, normalized: bool, c: usize) 
         (VertexAttribType::Byte, true) => 0x7F,
         (VertexAttribType::UnsignedShort, true) => 0xFFFF,
         (VertexAttribType::Short, true) => 0x7FFF,
-        (VertexAttribType::Float, _) => 1.0f32.to_bits(),
-        _ => 1,
+        _ => 1.0f32.to_bits(),
     }
 }
 
@@ -8295,7 +8302,23 @@ impl Renderer {
     /// constant change without rebuilding the pipeline, same as the
     /// stencil reference.
     fn blend_constant(state: &State) -> wgpu::Color {
-        let [r, g, b, a] = state.raster.blend_color;
+        let [mut r, mut g, mut b, a] = state.raster.blend_color;
+        // wgpu's Constant factor is per-channel (r, g, b, a), where GL's
+        // CONSTANT_ALPHA is (a, a, a, a) in the RGB blend. When the RGB
+        // factors use CONSTANT_ALPHA and never CONSTANT_COLOR, feed wgpu
+        // alpha in the colour channels; the alpha blend only reads `a`.
+        // A draw mixing both in one RGB blend cannot be expressed with one
+        // constant and keeps the colour value.
+        let is_alpha = |f: BlendFactor| {
+            matches!(f, BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha)
+        };
+        let is_color = |f: BlendFactor| {
+            matches!(f, BlendFactor::ConstantColor | BlendFactor::OneMinusConstantColor)
+        };
+        let (s, d) = (state.raster.blend_src_rgb, state.raster.blend_dst_rgb);
+        if (is_alpha(s) || is_alpha(d)) && !is_color(s) && !is_color(d) {
+            (r, g, b) = (a, a, a);
+        }
         wgpu::Color {
             r: r as f64,
             g: g as f64,
@@ -12106,9 +12129,17 @@ impl Renderer {
                         ));
                     }
                 }
-                let mut gpu_bytes =
-                    Vec::with_capacity(vertex_count * upload_size as usize * component_bytes);
+                // wgpu requires a vertex buffer's array stride to be a
+                // multiple of 4 (VERTEX_ALIGNMENT); 8/16-bit attributes of
+                // 1-2 components are narrower, so each vertex is followed
+                // by zero bytes the attribute's format never reads.
+                let to_float =
+                    vertex_attrib_converts_to_float(pointer.type_, pointer.normalized);
+                let out_component_bytes = if to_float { 4 } else { component_bytes };
+                let packed_stride = (upload_size as usize * out_component_bytes + 3) & !3;
+                let mut gpu_bytes = Vec::with_capacity(vertex_count * packed_stride);
                 for v in 0..vertex_count {
+                    let vertex_start = gpu_bytes.len();
                     let base = pointer.offset as usize + v * read_stride;
                     for c in 0..pointer.size as usize {
                         let at = base + c * component_bytes;
@@ -12117,12 +12148,33 @@ impl Renderer {
                                 "programmable draw vertex attribute data",
                             ));
                         };
-                        gpu_bytes.extend(src.iter().rev());
+                        if pointer.type_ == VertexAttribType::Fixed {
+                            // 16.16 signed fixed point, big-endian on the
+                            // wire; exactly representable in an f32 only up
+                            // to 24 significant bits, so this rounds the
+                            // same way GL's own conversion does.
+                            let fixed = i32::from_be_bytes([src[0], src[1], src[2], src[3]]);
+                            gpu_bytes.extend_from_slice(&(fixed as f32 / 65536.0).to_le_bytes());
+                        } else if to_float && pointer.type_ != VertexAttribType::Float {
+                            // GL's plain integer-to-float conversion.
+                            let value = match pointer.type_ {
+                                VertexAttribType::Byte => src[0] as i8 as f32,
+                                VertexAttribType::UnsignedByte => src[0] as f32,
+                                VertexAttribType::Short => {
+                                    i16::from_be_bytes([src[0], src[1]]) as f32
+                                }
+                                _ => u16::from_be_bytes([src[0], src[1]]) as f32,
+                            };
+                            gpu_bytes.extend_from_slice(&value.to_le_bytes());
+                        } else {
+                            gpu_bytes.extend(src.iter().rev());
+                        }
                     }
                     for c in pointer.size as usize..upload_size as usize {
                         let pad = vertex_attrib_pad_value(pointer.type_, pointer.normalized, c);
-                        gpu_bytes.extend_from_slice(&pad.to_le_bytes()[..component_bytes]);
+                        gpu_bytes.extend_from_slice(&pad.to_le_bytes()[..out_component_bytes]);
                     }
+                    gpu_bytes.resize(vertex_start + packed_stride, 0);
                 }
                 let gpu_buffer =
                     self.device
@@ -12132,7 +12184,7 @@ impl Renderer {
                             usage: wgpu::BufferUsages::VERTEX,
                         });
                 (
-                    (upload_size as usize * component_bytes) as u64,
+                    packed_stride as u64,
                     format,
                     gpu_buffer,
                 )
@@ -12756,8 +12808,13 @@ impl Renderer {
             })
             .collect();
 
-        let pipeline = self
-            .device
+        // Built through a closure because wgpu has ONE stencil read mask,
+        // write mask and reference per pipeline/pass, where GL has one of
+        // each per face: a draw whose two faces disagree is submitted as
+        // two passes over the same triangles, front faces then back faces
+        // (see `face_passes` below), each with its own face's values.
+        let build_pipeline = |cull: Option<wgpu::Face>, stencil_read_mask: u8, stencil_write_mask: u8| {
+            self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("c3d programmable pipeline"),
                 layout: Some(&pipeline_layout),
@@ -12771,12 +12828,7 @@ impl Renderer {
                     topology: topology.to_wgpu(),
                     strip_index_format: None,
                     front_face: front_face_to_wgpu(state.raster.front_face),
-                    cull_mode: if state.enables.cull_face && topology == PrimTopologyKey::Triangles
-                    {
-                        cull_to_wgpu(Some(FaceKey::from(state.raster.cull_face_mode)))
-                    } else {
-                        None
-                    },
+                    cull_mode: cull,
                     unclipped_depth: false,
                     polygon_mode: wgpu::PolygonMode::Fill,
                     conservative: false,
@@ -12803,8 +12855,8 @@ impl Renderer {
                                 zfail: state.raster.stencil_zfail_op_back.into(),
                                 zpass: state.raster.stencil_zpass_op_back.into(),
                             },
-                            read_mask: (state.raster.stencil_read_mask & 0xFF) as u8,
-                            write_mask: (state.raster.stencil_write_mask & 0xFF) as u8,
+                            read_mask: stencil_read_mask,
+                            write_mask: stencil_write_mask,
                         }
                         .to_wgpu()
                     } else {
@@ -12832,7 +12884,70 @@ impl Renderer {
                 }),
                 multiview_mask: None,
                 cache: None,
+            })
+        };
+
+        // Which faces this draw can produce, and the stencil values each
+        // is tested with. GL keeps a reference, read mask and write mask
+        // per face; wgpu keeps one of each, so when both faces are
+        // visible and their values differ the draw becomes two passes
+        // (front faces culling back, then back faces culling front).
+        // Triangle order across the two is the one thing this cannot keep
+        // for overlapping triangles of opposite facing in a single draw.
+        struct FacePass {
+            pipeline: wgpu::RenderPipeline,
+            reference: u32,
+        }
+        let raster = &state.raster;
+        let front_vals = (
+            raster.stencil_ref & 0xFF,
+            (raster.stencil_read_mask & 0xFF) as u8,
+            (raster.stencil_write_mask & 0xFF) as u8,
+        );
+        let back_vals = (
+            raster.stencil_ref_back & 0xFF,
+            (raster.stencil_read_mask_back & 0xFF) as u8,
+            (raster.stencil_write_mask_back & 0xFF) as u8,
+        );
+        let culling = state.enables.cull_face && topology == PrimTopologyKey::Triangles;
+        let (front_visible, back_visible) = if culling {
+            match FaceKey::from(raster.cull_face_mode) {
+                FaceKey::Front => (false, true),
+                FaceKey::Back => (true, false),
+                // GL_FRONT_AND_BACK culls every triangle: nothing is drawn.
+                FaceKey::FrontAndBack => (false, false),
+            }
+        } else {
+            (true, true)
+        };
+        let separate_stencil = state.enables.stencil_test
+            && topology == PrimTopologyKey::Triangles
+            && front_visible
+            && back_visible
+            && front_vals != back_vals;
+        let mut face_passes: Vec<FacePass> = Vec::with_capacity(2);
+        if separate_stencil {
+            face_passes.push(FacePass {
+                pipeline: build_pipeline(Some(wgpu::Face::Back), front_vals.1, front_vals.2),
+                reference: front_vals.0,
             });
+            face_passes.push(FacePass {
+                pipeline: build_pipeline(Some(wgpu::Face::Front), back_vals.1, back_vals.2),
+                reference: back_vals.0,
+            });
+        } else if front_visible || back_visible {
+            // Only back faces survive: use the back face's values.
+            let vals = if !front_visible { back_vals } else { front_vals };
+            let cull = if culling {
+                cull_to_wgpu(Some(FaceKey::from(raster.cull_face_mode)))
+            } else {
+                None
+            };
+            face_passes.push(FacePass {
+                pipeline: build_pipeline(cull, vals.1, vals.2),
+                reference: vals.0,
+            });
+        }
 
         let index_bytes: Vec<u8> = final_indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let index_buffer = self
@@ -12875,27 +12990,29 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&pipeline);
-            pass.set_stencil_reference(state.raster.stencil_ref & 0xFF);
-            pass.set_blend_constant(Self::blend_constant(state));
-            if let Some((_, bind_group)) = &uniform_bind_group {
-                pass.set_bind_group(0, bind_group, &[]);
+            for face_pass in &face_passes {
+                pass.set_pipeline(&face_pass.pipeline);
+                pass.set_stencil_reference(face_pass.reference);
+                pass.set_blend_constant(Self::blend_constant(state));
+                if let Some((_, bind_group)) = &uniform_bind_group {
+                    pass.set_bind_group(0, bind_group, &[]);
+                }
+                if let Some((x, y, sw, sh)) =
+                    Self::clamped_scissor_rect(state, target_width, target_height)
+                {
+                    pass.set_scissor_rect(x, y, sw, sh);
+                }
+                if let Some((x, y, w, h, near, far)) =
+                    Self::clamped_viewport_for_programmable_draw(state, target_width, target_height)
+                {
+                    pass.set_viewport(x, y, w, h, near, far);
+                }
+                for (i, buffer) in gpu_buffers.iter().enumerate() {
+                    pass.set_vertex_buffer(i as u32, buffer.slice(..));
+                }
+                pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..final_indices.len() as u32, 0, 0..1);
             }
-            if let Some((x, y, sw, sh)) =
-                Self::clamped_scissor_rect(state, target_width, target_height)
-            {
-                pass.set_scissor_rect(x, y, sw, sh);
-            }
-            if let Some((x, y, w, h, near, far)) =
-                Self::clamped_viewport_for_programmable_draw(state, target_width, target_height)
-            {
-                pass.set_viewport(x, y, w, h, near, far);
-            }
-            for (i, buffer) in gpu_buffers.iter().enumerate() {
-                pass.set_vertex_buffer(i as u32, buffer.slice(..));
-            }
-            pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..final_indices.len() as u32, 0, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
         // G8, depth textures: this draw may have written depth (depth
@@ -21216,6 +21333,7 @@ mod tests {
         assert_eq!(component_byte_size(VertexAttribType::Short), 2);
         assert_eq!(component_byte_size(VertexAttribType::UnsignedShort), 2);
         assert_eq!(component_byte_size(VertexAttribType::Float), 4);
+        assert_eq!(component_byte_size(VertexAttribType::Fixed), 4);
     }
 
     #[test]
@@ -21231,6 +21349,21 @@ mod tests {
     }
 
     #[test]
+    fn fixed_vertex_attributes_use_float_formats_at_every_size() {
+        use VertexAttribType as T;
+        for n in 1..=4u32 {
+            assert_eq!(
+                vertex_attrib_format_padded(T::Fixed, n, false),
+                vertex_attrib_format_padded(T::Float, n, false)
+            );
+        }
+        // 0x00010000 is 1.0, 0xFFFF8000 is -0.5, 0x00000001 is 2^-16.
+        for (fixed, want) in [(0x0001_0000i32, 1.0f32), (-0x8000, -0.5), (1, 1.0 / 65536.0)] {
+            assert_eq!(fixed as f32 / 65536.0, want);
+        }
+    }
+
+    #[test]
     fn unsupported_vertex_attribute_sizes_widen_with_gl_defaults() {
         use VertexAttribType as T;
         assert_eq!(
@@ -21239,14 +21372,22 @@ mod tests {
         );
         assert_eq!(
             vertex_attrib_format_padded(T::Short, 1, false),
-            Some((wgpu::VertexFormat::Sint16x2, 2))
+            Some((wgpu::VertexFormat::Float32, 1))
         );
         assert_eq!(
             vertex_attrib_format_padded(T::Float, 3, false),
             Some((wgpu::VertexFormat::Float32x3, 3))
         );
         assert_eq!(vertex_attrib_pad_value(T::UnsignedByte, true, 3), 255);
-        assert_eq!(vertex_attrib_pad_value(T::UnsignedByte, false, 3), 1);
+        assert_eq!(vertex_attrib_pad_value(T::UnsignedByte, false, 3), 1.0f32.to_bits());
+        // Non-normalized integers are converted to f32 (GLSL ES attributes
+        // are float), never fed to a shader through an integer format.
+        assert_eq!(
+            vertex_attrib_wgpu_format(T::UnsignedByte, 2, false),
+            Some(wgpu::VertexFormat::Float32x2)
+        );
+        assert!(vertex_attrib_converts_to_float(T::Short, false));
+        assert!(!vertex_attrib_converts_to_float(T::Short, true));
         assert_eq!(vertex_attrib_pad_value(T::UnsignedShort, true, 2), 0);
     }
 

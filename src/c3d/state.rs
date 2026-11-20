@@ -1844,6 +1844,9 @@ gl_enum! {
         Short = 0x1402,         // GL_SHORT
         UnsignedShort = 0x1403, // GL_UNSIGNED_SHORT
         Float = 0x1406,         // GL_FLOAT
+        // 16.16 signed fixed point; the device converts it to float at draw
+        // time. Never normalised, `normalized` is ignored for it.
+        Fixed = 0x140C,         // GL_FIXED
     }
 }
 
