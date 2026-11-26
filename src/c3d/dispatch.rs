@@ -150,6 +150,13 @@ use serde::{Deserialize, Serialize};
 /// `submit` and never pay a copy at all.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderOp<'a> {
+    /// An object's id changed or was dropped; see [`state::Rekey`]. Storage
+    /// the renderer holds under `rekey.old` moves to `rekey.new` (released
+    /// when that is `0`).
+    Rekey {
+        namespace: state::Namespace,
+        rekey: state::Rekey,
+    },
     /// `CLEAR`. `mask` is `CLEAR_MASK_COLOR`/`CLEAR_MASK_DEPTH`/
     /// `CLEAR_MASK_STENCIL` as decoded; the colour/depth/stencil values,
     /// and whether scissor/colour-mask apply, come from `state.raster`
@@ -1015,6 +1022,22 @@ impl Context {
     /// [`state::State`]-detected protocol error (`ring.rs`'s own errors
     /// already carry their offset in [`ring::ProtoError`]).
     fn apply<'a>(
+        &mut self,
+        cmd: Command<'a>,
+        start: u32,
+        config: &DeviceConfig,
+        out: &mut Vec<RenderOp<'a>>,
+    ) {
+        self.apply_command(cmd, start, config, out);
+        // Object ids the command moved (a delete of a still-attached
+        // texture/renderbuffer): the renderer's storage follows, in order.
+        let namespace = self.state.namespace();
+        for rekey in self.state.take_rekeys() {
+            out.push(RenderOp::Rekey { namespace, rekey });
+        }
+    }
+
+    fn apply_command<'a>(
         &mut self,
         cmd: Command<'a>,
         start: u32,

@@ -6678,8 +6678,39 @@ impl Renderer {
         errors
     }
 
+    /// Follows an object's id move (see [`state::Rekey`]): GPU storage is
+    /// keyed by id, so the storage of an object that moved to a retired id
+    /// moves with it, and a dropped object's storage is released so a new
+    /// object reusing the id does not inherit its pixels.
+    fn apply_rekey(&mut self, namespace: Namespace, rekey: state::Rekey) {
+        let (old, new) = ((namespace, rekey.old), (namespace, rekey.new));
+        fn relocate<V>(map: &mut HashMap<PartKey, V>, old: PartKey, new: PartKey, keep: bool) {
+            if let Some(v) = map.remove(&old) {
+                if keep {
+                    map.insert(new, v);
+                }
+            }
+        }
+        let keep = rekey.new != 0;
+        match rekey.kind {
+            state::RekeyKind::Renderbuffer => {
+                relocate(&mut self.renderbuffers, old, new, keep);
+                relocate(&mut self.renderbuffer_depth, old, new, keep);
+            }
+            state::RekeyKind::Texture => {
+                relocate(&mut self.textures, old, new, keep);
+                relocate(&mut self.palettes, old, new, keep);
+                relocate(&mut self.texture_depth, old, new, keep);
+            }
+        }
+    }
+
     fn execute_op(&mut self, op: &RenderOp<'_>, mem: &mut dyn Memory) -> Result<(), RenderError> {
         match op {
+            RenderOp::Rekey { namespace, rekey } => {
+                self.apply_rekey(*namespace, *rekey);
+                Ok(())
+            }
             RenderOp::Fence { .. } => Ok(()), // no GPU work; the caller tracks completion
             RenderOp::Clear { mask, state } => self.op_clear(*mask, state),
             RenderOp::Draw {
@@ -8253,15 +8284,34 @@ impl Renderer {
     /// scissored, i.e. the caller draws (or clears) unrestricted. Shared
     /// by ordinary scissor-tested draws and [`Renderer::op_clear`]'s
     /// scissored-clear path, so the two can never clamp differently.
-    /// The draw target is the default framebuffer in a surface format with no
-    /// alpha channel. The internal colour target always has one, so such a
+    /// Alpha bits of the colour attachment `slot` of framebuffer object `fb`
+    /// when it is a renderbuffer (`None` for a texture, which keeps its RGBA8
+    /// storage's alpha, or no attachment).
+    fn framebuffer_alpha_bits(state: &State, fb: u32, slot: Option<usize>) -> Option<u32> {
+        let attachment = state.framebuffer(fb)?.colors.get(slot?).copied().flatten()?;
+        let state::FramebufferAttachment::Renderbuffer(rb) = attachment else {
+            return None;
+        };
+        match state.renderbuffer(rb)?.storage? {
+            state::RenderbufferStorage::Color { format, .. } => Some(surface_format_alpha_bits(format)),
+            _ => None,
+        }
+    }
+
+    /// The draw target has no alpha channel: the default framebuffer in a
+    /// surface format without one, or a framebuffer object whose colour
+    /// renderbuffer is. The internal colour target always has one, so such a
     /// target keeps alpha at 1.0: clears write 1.0 and draws never touch it,
     /// which is what blend factors reading destination alpha must see.
     fn draw_target_lacks_alpha(state: &State) -> bool {
-        state.draw_framebuffer() == 0
-            && state
+        let fb = state.draw_framebuffer();
+        if fb == 0 {
+            return state
                 .surface(state.draw_surface())
-                .is_some_and(|s| surface_format_alpha_bits(s.format) == 0)
+                .is_some_and(|s| surface_format_alpha_bits(s.format) == 0);
+        }
+        let slot = state.framebuffer(fb).and_then(|f| f.draw_buffers.first().copied().flatten());
+        Self::framebuffer_alpha_bits(state, fb, slot) == Some(0)
     }
 
     /// The colour write mask draws use: `COLOR_MASK`, minus alpha on a target
@@ -11019,16 +11069,19 @@ impl Renderer {
                 // alpha 1.0 whatever the shader wrote (the internal colour
                 // target is RGBA8 regardless), and a 1-bit alpha reads
                 // back 0 or 1.
-                if state.read_framebuffer() == 0 {
-                    if let Some(surf) = state.surface(state.draw_surface()) {
-                        match surface_format_alpha_bits(surf.format) {
-                            0 => bytes.chunks_exact_mut(4).for_each(|p| p[3] = 255),
-                            1 => bytes
-                                .chunks_exact_mut(4)
-                                .for_each(|p| p[3] = if p[3] >= 128 { 255 } else { 0 }),
-                            _ => {}
-                        }
-                    }
+                let read_fb = state.read_framebuffer();
+                let alpha_bits = if read_fb == 0 {
+                    state.surface(state.draw_surface()).map(|s| surface_format_alpha_bits(s.format))
+                } else {
+                    let slot = state.framebuffer(read_fb).and_then(|f| f.read_buffer);
+                    Self::framebuffer_alpha_bits(state, read_fb, slot)
+                };
+                match alpha_bits {
+                    Some(0) => bytes.chunks_exact_mut(4).for_each(|p| p[3] = 255),
+                    Some(1) => bytes
+                        .chunks_exact_mut(4)
+                        .for_each(|p| p[3] = if p[3] >= 128 { 255 } else { 0 }),
+                    _ => {}
                 }
                 (bytes, src_width, src_height)
             }
@@ -23327,6 +23380,95 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             got, red,
             "the far corner, outside the 1x1 scissor rect, must still be blitted -- BLIT_FRAMEBUFFER ignores the scissor: {got:?}"
         );
+    }
+
+    /// Deleting the colour renderbuffer of the bound framebuffer, creating a
+    /// new one under the same id and attaching it must give a target that a
+    /// later clear reaches -- not the old storage, and not stale pixels.
+    #[test]
+    fn a_recreated_colour_renderbuffer_is_cleared_by_a_later_clear() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const FRAMEBUFFER: u32 = 0x8D40;
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        let mut mem = TestMemory::new(65536);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let dest = 0x4000u32;
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER, 1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, A8R8G8B8]),
+            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 1.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            // Recreate under the same id.
+            cmd(proto::OP_RENDERBUFFER_DESTROY, &[1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, A8R8G8B8]),
+            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 0.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_READ_PIXELS, &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        let got = mem.read(MemLoc::Aperture(dest), 4).unwrap().to_vec();
+        let blue = encode_pixel(WireSurfaceFormat::A8r8g8b8, [0, 0, 255, 0]).unwrap();
+        assert_eq!(got, blue, "{got:?}");
+    }
+
+    /// The same, for an RGB565 target: no alpha, so a cleared pixel reads
+    /// back opaque.
+    #[test]
+    fn a_recreated_rgb565_renderbuffer_is_cleared_by_a_later_clear() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const FRAMEBUFFER: u32 = 0x8D40;
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        let mut mem = TestMemory::new(65536);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let dest = 0x4000u32;
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER, 1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, 1]),
+            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 1.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            // Recreate under the same id.
+            cmd(proto::OP_RENDERBUFFER_DESTROY, &[1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, 1]),
+            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 0.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_READ_PIXELS, &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        let got = mem.read(MemLoc::Aperture(dest), 4).unwrap().to_vec();
+        // A, R, G, B: opaque blue.
+        assert_eq!(got, [255, 0, 0, 255], "{got:?}");
     }
 
     /// `BLIT_FRAMEBUFFER` resolving a multisample colour renderbuffer into

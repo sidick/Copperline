@@ -2127,6 +2127,13 @@ pub struct State {
     framebuffers: BTreeMap<u32, Framebuffer>,
     /// Shareable; see [`Shared`].
     renderbuffers: Shared<BTreeMap<u32, Renderbuffer>>,
+    /// Object ids moved or dropped by `RENDERBUFFER_DESTROY`/`TEX_DESTROY`
+    /// while still attached to a framebuffer, in order. The renderer keys its
+    /// GPU storage by id and must follow; `dispatch` drains this after each
+    /// command into [`crate::c3d::dispatch::RenderOp::Rekey`]. Transient:
+    /// never saved.
+    #[serde(skip)]
+    rekeys: Vec<Rekey>,
     draw_framebuffer: u32,
     read_framebuffer: u32,
 
@@ -2147,6 +2154,29 @@ pub struct State {
 /// other members of the same share group, exactly as it must never see
 /// a later mutation by this same context (the original, single-context
 /// staleness bug this snapshot discipline exists to prevent).
+/// Which object namespace a [`Rekey`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RekeyKind {
+    Renderbuffer,
+    Texture,
+}
+
+/// An object whose storage the renderer holds by id moved to a new id
+/// (`new != 0`) or was dropped (`new == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rekey {
+    pub kind: RekeyKind,
+    pub old: u32,
+    pub new: u32,
+}
+
+/// Renderbuffer ids at or above this are objects deleted while still attached
+/// to a framebuffer; see [`State::renderbuffer_destroy`]. The wire limit
+/// (`MAX_RENDERBUFFERS`) is far below it.
+const RETIRED_RENDERBUFFER_BASE: u32 = 0x8000_0000;
+/// Likewise for textures; see [`State::tex_destroy`].
+const RETIRED_TEXTURE_BASE: u32 = 0x8000_0000;
+
 impl Clone for State {
     fn clone(&self) -> Self {
         State {
@@ -2179,6 +2209,7 @@ impl Clone for State {
             vertex_attribs: self.vertex_attribs.clone(),
             framebuffers: self.framebuffers.clone(),
             renderbuffers: Rc::new(RefCell::new(self.renderbuffers.borrow().clone())),
+            rekeys: Vec::new(),
             draw_framebuffer: self.draw_framebuffer,
             read_framebuffer: self.read_framebuffer,
             sync_objects: Rc::new(RefCell::new(self.sync_objects.borrow().clone())),
@@ -2224,6 +2255,7 @@ impl State {
                 .collect(),
             framebuffers: BTreeMap::new(),
             renderbuffers: Rc::new(RefCell::new(BTreeMap::new())),
+            rekeys: Vec::new(),
             draw_framebuffer: 0,
             read_framebuffer: 0,
             sync_objects: Rc::new(RefCell::new(BTreeMap::new())),
@@ -3008,25 +3040,66 @@ impl State {
     /// dangling reference) rather than the correct `FRAMEBUFFER_
     /// INCOMPLETE_MISSING_ATTACHMENT` (no attachment at all).
     pub fn tex_destroy(&mut self, id: u32) {
-        self.textures.borrow_mut().remove(&id);
         for unit in &mut self.texture_units {
             if unit.bound_texture == id {
                 unit.bound_texture = 0;
             }
         }
-        for fb in self.framebuffers.values_mut() {
-            for color in &mut fb.colors {
-                let attached = matches!(color, Some(FramebufferAttachment::Texture { id: tex, .. }) if *tex == id)
-                    || matches!(color, Some(FramebufferAttachment::TextureFace { id: tex, .. }) if *tex == id);
-                if attached {
-                    *color = None;
+        // Same GL rule as `renderbuffer_destroy`: only the bound
+        // framebuffers lose it; any other keeps the storage alive under a
+        // retired id.
+        let bound = [self.draw_framebuffer, self.read_framebuffer];
+        let holds = |a: &Option<FramebufferAttachment>| {
+            matches!(a, Some(FramebufferAttachment::Texture { id: t, .. }) if *t == id)
+                || matches!(a, Some(FramebufferAttachment::TextureFace { id: t, .. }) if *t == id)
+        };
+        let mut kept = false;
+        for (fb_id, fb) in self.framebuffers.iter_mut() {
+            let is_bound = bound.contains(fb_id);
+            for slot in fb.colors.iter_mut().chain(std::iter::once(&mut fb.depth_stencil)) {
+                if holds(slot) {
+                    if is_bound {
+                        *slot = None;
+                    } else {
+                        kept = true;
+                    }
                 }
             }
-            let depth_attached = matches!(fb.depth_stencil, Some(FramebufferAttachment::Texture { id: tex, .. }) if tex == id);
-            if depth_attached {
-                fb.depth_stencil = None;
-            }
         }
+        if kept {
+            let retired = {
+                let mut textures = self.textures.borrow_mut();
+                let retired = textures
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0)
+                    .max(RETIRED_TEXTURE_BASE - 1)
+                    + 1;
+                if let Some(object) = textures.remove(&id) {
+                    textures.insert(retired, object);
+                }
+                retired
+            };
+            for fb in self.framebuffers.values_mut() {
+                for slot in fb.colors.iter_mut().chain(std::iter::once(&mut fb.depth_stencil)) {
+                    match slot {
+                        Some(FramebufferAttachment::Texture { id: t, .. })
+                        | Some(FramebufferAttachment::TextureFace { id: t, .. })
+                            if *t == id =>
+                        {
+                            *t = retired;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: id, new: retired });
+        } else {
+            self.textures.borrow_mut().remove(&id);
+            self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: id, new: 0 });
+        }
+        self.collect_retired_renderbuffers();
     }
 
     /// Returns a clone, not a reference: `textures` is shareable
@@ -3549,6 +3622,7 @@ impl State {
         if self.read_framebuffer == id {
             self.read_framebuffer = 0;
         }
+        self.collect_retired_renderbuffers();
     }
 
     /// `BIND_FRAMEBUFFER`. A no-op (leaving the previous binding in
@@ -3579,18 +3653,113 @@ impl State {
     /// `RENDERBUFFER_DESTROY`: detaches it from every framebuffer
     /// attachment point that held it, per the spec.
     pub fn renderbuffer_destroy(&mut self, id: u32) {
-        self.renderbuffers.borrow_mut().remove(&id);
+        // GL: deleting a renderbuffer detaches it from the *currently
+        // bound* framebuffers only; any other framebuffer keeps using the
+        // storage until it is detached or deleted. The object is moved to
+        // a retired id for that, which frees `id` for a new object.
+        let bound = [self.draw_framebuffer, self.read_framebuffer];
         let target = FramebufferAttachment::Renderbuffer(id);
-        for fb in self.framebuffers.values_mut() {
+        let mut kept = false;
+        for (fb_id, fb) in self.framebuffers.iter_mut() {
+            let is_bound = bound.contains(fb_id);
             for color in &mut fb.colors {
                 if *color == Some(target) {
-                    *color = None;
+                    if is_bound {
+                        *color = None;
+                    } else {
+                        kept = true;
+                    }
                 }
             }
             if fb.depth_stencil == Some(target) {
-                fb.depth_stencil = None;
+                if is_bound {
+                    fb.depth_stencil = None;
+                } else {
+                    kept = true;
+                }
             }
         }
+        if kept {
+            let retired = {
+                let mut renderbuffers = self.renderbuffers.borrow_mut();
+                let retired = renderbuffers
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0)
+                    .max(RETIRED_RENDERBUFFER_BASE - 1)
+                    + 1;
+                if let Some(object) = renderbuffers.remove(&id) {
+                    renderbuffers.insert(retired, object);
+                }
+                retired
+            };
+            let moved = FramebufferAttachment::Renderbuffer(retired);
+            for fb in self.framebuffers.values_mut() {
+                for color in &mut fb.colors {
+                    if *color == Some(target) {
+                        *color = Some(moved);
+                    }
+                }
+                if fb.depth_stencil == Some(target) {
+                    fb.depth_stencil = Some(moved);
+                }
+            }
+            self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: id, new: retired });
+        } else {
+            self.renderbuffers.borrow_mut().remove(&id);
+            self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: id, new: 0 });
+        }
+        self.collect_retired_renderbuffers();
+    }
+
+    /// Drops every retired renderbuffer and texture no framebuffer attaches
+    /// any more.
+    fn collect_retired_renderbuffers(&mut self) {
+        let mut referenced_rb = BTreeSet::new();
+        let mut referenced_tex = BTreeSet::new();
+        for fb in self.framebuffers.values() {
+            for attachment in fb.colors.iter().chain(std::iter::once(&fb.depth_stencil)) {
+                match attachment {
+                    Some(FramebufferAttachment::Renderbuffer(id)) => {
+                        referenced_rb.insert(*id);
+                    }
+                    Some(FramebufferAttachment::Texture { id, .. })
+                    | Some(FramebufferAttachment::TextureFace { id, .. }) => {
+                        referenced_tex.insert(*id);
+                    }
+                    None => {}
+                }
+            }
+        }
+        let dead_rb: Vec<u32> = self
+            .renderbuffers
+            .borrow()
+            .keys()
+            .copied()
+            .filter(|&k| k >= RETIRED_RENDERBUFFER_BASE && !referenced_rb.contains(&k))
+            .collect();
+        for key in dead_rb {
+            self.renderbuffers.borrow_mut().remove(&key);
+            self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: key, new: 0 });
+        }
+        let dead_tex: Vec<u32> = self
+            .textures
+            .borrow()
+            .keys()
+            .copied()
+            .filter(|&k| k >= RETIRED_TEXTURE_BASE && !referenced_tex.contains(&k))
+            .collect();
+        for key in dead_tex {
+            self.textures.borrow_mut().remove(&key);
+            self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: key, new: 0 });
+        }
+    }
+
+    /// Takes the id moves recorded since the last call (see the `rekeys`
+    /// field).
+    pub fn take_rekeys(&mut self) -> Vec<Rekey> {
+        std::mem::take(&mut self.rekeys)
     }
 
     pub fn renderbuffer_storage_color(
@@ -3718,6 +3887,7 @@ impl State {
             }
             FramebufferAttachmentPoint::DepthStencil => fb.depth_stencil = value,
         }
+        self.collect_retired_renderbuffers();
         Ok(())
     }
 
@@ -3786,6 +3956,7 @@ impl State {
             }
             None => fb.depth_stencil = value,
         }
+        self.collect_retired_renderbuffers();
         Ok(())
     }
 
@@ -3833,6 +4004,7 @@ impl State {
                 level,
             });
         }
+        self.collect_retired_renderbuffers();
         Ok(())
     }
 
@@ -6275,7 +6447,7 @@ mod tests {
     }
 
     #[test]
-    fn destroying_a_bound_renderbuffer_detaches_it_from_every_framebuffer() {
+    fn destroying_a_renderbuffer_attached_to_the_bound_framebuffer_detaches_it() {
         let mut s = state();
         s.framebuffer_create(1);
         s.bind_framebuffer(FramebufferTarget::Both, 1);
@@ -6288,6 +6460,92 @@ mod tests {
         )
         .unwrap();
         s.renderbuffer_destroy(1);
+        assert_eq!(s.framebuffer(1).unwrap().colors[0], None);
+    }
+
+    #[test]
+    fn destroying_a_renderbuffer_attached_to_an_unbound_framebuffer_keeps_it_alive() {
+        let mut s = state();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.renderbuffer_create(1);
+        s.renderbuffer_storage_color(1, 64, 64, SurfaceFormat::A8r8g8b8);
+        s.framebuffer_attach_renderbuffer(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::Color(0),
+            1,
+        )
+        .unwrap();
+        s.bind_framebuffer(FramebufferTarget::Both, 0);
+        s.renderbuffer_destroy(1);
+        // The framebuffer still has storage, under a retired id, and id 1 is free.
+        let Some(FramebufferAttachment::Renderbuffer(kept)) = s.framebuffer(1).unwrap().colors[0]
+        else {
+            panic!("the attachment must survive");
+        };
+        assert_ne!(kept, 1);
+        assert!(s.renderbuffer(kept).is_some());
+        assert!(s.renderbuffer(1).is_none());
+        s.renderbuffer_create(1);
+        s.renderbuffer_storage_color(1, 8, 8, SurfaceFormat::A8r8g8b8);
+        assert_eq!(s.framebuffer(1).unwrap().colors[0], Some(FramebufferAttachment::Renderbuffer(kept)));
+        assert!(matches!(
+            s.renderbuffer(kept).unwrap().storage,
+            Some(RenderbufferStorage::Color { width: 64, .. })
+        ));
+        // The move is reported once.
+        assert_eq!(s.take_rekeys(), vec![Rekey { kind: RekeyKind::Renderbuffer, old: 1, new: kept }]);
+        assert!(s.take_rekeys().is_empty());
+        // Detaching releases the retired object.
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.framebuffer_attach_renderbuffer(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::Color(0),
+            0,
+        )
+        .unwrap();
+        assert!(s.renderbuffer(kept).is_none());
+    }
+
+    #[test]
+    fn destroying_a_texture_attached_to_an_unbound_framebuffer_keeps_it_alive() {
+        let mut s = state();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.tex_create(1);
+        s.framebuffer_attach_texture(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::Color(0),
+            1,
+            0,
+        )
+        .unwrap();
+        s.bind_framebuffer(FramebufferTarget::Both, 0);
+        s.tex_destroy(1);
+        let Some(FramebufferAttachment::Texture { id: kept, level: 0 }) =
+            s.framebuffer(1).unwrap().colors[0]
+        else {
+            panic!("the attachment must survive");
+        };
+        assert_ne!(kept, 1);
+        assert!(s.texture(kept).is_some());
+        assert!(s.texture(1).is_none());
+        assert_eq!(
+            s.take_rekeys(),
+            vec![Rekey { kind: RekeyKind::Texture, old: 1, new: kept }]
+        );
+        // Bound framebuffer: the same delete detaches instead.
+        s.tex_create(2);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.framebuffer_attach_texture(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::Color(0),
+            2,
+            0,
+        )
+        .unwrap();
+        assert!(s.texture(kept).is_none(), "replacing the attachment releases the retired texture");
+        s.tex_destroy(2);
         assert_eq!(s.framebuffer(1).unwrap().colors[0], None);
     }
 
