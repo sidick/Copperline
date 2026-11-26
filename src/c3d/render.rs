@@ -4385,26 +4385,8 @@ fn module_uniforms(module: &naga::Module) -> Vec<UniformDecl> {
                 }
             }
             // ... and a struct uniform's members as `c3d_s__<path>` leaves.
-            if let Some(path) = name.strip_prefix("c3d_s__") {
-                let mut out = String::new();
-                for (i, part) in path.split("__").enumerate() {
-                    match part.strip_prefix("ix").filter(|d| {
-                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                    }) {
-                        Some(d) if i >= 1 => {
-                            out.push('[');
-                            out.push_str(d);
-                            out.push(']');
-                        }
-                        _ => {
-                            if i > 0 {
-                                out.push('.');
-                            }
-                            out.push_str(part);
-                        }
-                    }
-                }
-                name = out;
+            if let Some(decoded) = decode_struct_leaf_name(&name) {
+                name = decoded;
             }
             Some(UniformDecl {
                 name,
@@ -4414,6 +4396,32 @@ fn module_uniforms(module: &naga::Module) -> Vec<UniformDecl> {
             })
         })
         .collect()
+}
+
+/// Turns a `c3d_s__<path>` struct-member leaf name (see
+/// `glsl::flatten_struct_uniforms`) back into the GLSL path, `s.a[1].x`.
+fn decode_struct_leaf_name(name: &str) -> Option<String> {
+    let path = name.strip_prefix("c3d_s__")?;
+    let mut out = String::new();
+    for (i, part) in path.split("__").enumerate() {
+        match part
+            .strip_prefix("ix")
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            Some(d) if i >= 1 => {
+                out.push('[');
+                out.push_str(d);
+                out.push(']');
+            }
+            _ => {
+                if i > 0 {
+                    out.push('.');
+                }
+                out.push_str(part);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// A compiled module's sampler-uniform globals, paired back up from the
@@ -4476,7 +4484,7 @@ fn module_samplers(module: &naga::Module) -> Vec<(String, u32, u32, u32, u32)> {
                 .as_ref()?
                 .binding;
             Some((
-                base.to_string(),
+                decode_struct_leaf_name(base).unwrap_or_else(|| base.to_string()),
                 tex_binding,
                 samp_binding,
                 gl_type,

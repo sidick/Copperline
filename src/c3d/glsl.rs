@@ -2392,6 +2392,80 @@ fn struct_leaves(
     }
 }
 
+/// Replaces each whole-token occurrence of the member path `access`
+/// (`s.c`, `s[1].b.a`) with `leaf`, tolerating spaces around `.`, `[`, `]`.
+fn replace_access_path(source: &str, access: &str, leaf: &str) -> String {
+    let squash = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let want = squash(access);
+    let b = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < b.len() {
+        let boundary = i == 0 || !(is_ident_char(b[i - 1]) || b[i - 1] == b'.');
+        if boundary && is_ident_char(b[i]) {
+            // Try to match `want` here, skipping whitespace in the source.
+            let mut j = i;
+            let mut k = 0;
+            let w = want.as_bytes();
+            while k < w.len() && j < b.len() {
+                if b[j].is_ascii_whitespace() {
+                    j += 1;
+                } else if b[j] == w[k] {
+                    j += 1;
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            if k == w.len() && !(j < b.len() && (is_ident_char(b[j]) || b[j] == b'.')) {
+                out.push_str(leaf);
+                i = j;
+                continue;
+            }
+        }
+        let ch_len = source[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&source[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Drops sampler members from every struct body. A struct left empty keeps
+/// one dummy member, since an empty struct is not valid GLSL.
+fn strip_struct_sampler_members(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = find_word(rest, "struct") {
+        let after = &rest[at + "struct".len()..];
+        let Some(open) = after.find('{') else { break };
+        let Some(close) = after[open..].find('}').map(|c| open + c) else { break };
+        out.push_str(&rest[..at + "struct".len()]);
+        out.push_str(&after[..open + 1]);
+        let kept: Vec<&str> = after[open + 1..close]
+            .split(';')
+            .filter(|d| !d.trim().is_empty())
+            .filter(|d| {
+                !matches!(
+                    d.split_whitespace().find(|t| !matches!(*t, "lowp" | "mediump" | "highp")),
+                    Some("sampler2D" | "samplerCube")
+                )
+            })
+            .collect();
+        if kept.is_empty() {
+            out.push_str(" int c3d_pad; ");
+        } else {
+            for d in kept {
+                out.push_str(d);
+                out.push(';');
+            }
+        }
+        out.push('}');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// GLES2 reports a struct uniform one active uniform per member
 /// (`u.m0`, `u.a[1]`, `u.s.x`). A struct uniform is therefore split into one
 /// plain uniform per leaf (named `c3d_s__<path>`, `.` as `__` and `[i]` as
@@ -2407,6 +2481,7 @@ fn flatten_struct_uniforms(source: &str) -> String {
     let mut rest = src.as_str();
     let mut inits = String::new();
     let mut flattened = false;
+    let mut sampler_leaves: Vec<(String, String)> = Vec::new();
     while let Some(at) = find_word(rest, "uniform") {
         out.push_str(&rest[..at]);
         let after = &rest[at + "uniform".len()..];
@@ -2440,6 +2515,17 @@ fn flatten_struct_uniforms(source: &str) -> String {
                 for (lty, path, len) in &leaves {
                     let mangled = path.replace('.', "__").replace('[', "__ix").replace(']', "");
                     let leaf = format!("c3d_s__{mangled_var}__{mangled}");
+                    // A sampler cannot live in the private struct copy, so
+                    // it stays a free sampler uniform and uses of
+                    // `access.path` are redirected to it below.
+                    if matches!(lty.as_str(), "sampler2D" | "samplerCube") {
+                        match len {
+                            Some(n) => out.push_str(&format!("uniform {lty} {leaf}[{n}];\n")),
+                            None => out.push_str(&format!("uniform {lty} {leaf};\n")),
+                        }
+                        sampler_leaves.push((format!("{access}.{path}"), leaf));
+                        continue;
+                    }
                     match len {
                         Some(n) => {
                             out.push_str(&format!("uniform {lty} {leaf}[{n}];\n"));
@@ -2467,6 +2553,12 @@ fn flatten_struct_uniforms(source: &str) -> String {
     out.push_str(rest);
     if !flattened {
         return source.to_string();
+    }
+    if !sampler_leaves.is_empty() {
+        for (access, leaf) in &sampler_leaves {
+            out = replace_access_path(&out, access, leaf);
+        }
+        out = strip_struct_sampler_members(&out);
     }
     // Rename the user's `main` and wrap it.
     let mut renamed = String::with_capacity(out.len() + 64);
@@ -2591,6 +2683,45 @@ fn check_es100_rules(source: &str, stage: ShaderStage) -> Option<String> {
     None
 }
 
+/// Replaces each struct `==`/`!=` with one comparison per member, joined
+/// with `&&` (`!(...)` for `!=`). naga's GLSL front end cannot compare
+/// structs. An operand is written once per member, which is only a cost
+/// for a side-effect-free operand and acceptable for the rest.
+fn lower_struct_equalities(source: &str, eqs: &[super::glsl_check::StructEq]) -> String {
+    if eqs.is_empty() {
+        return source.to_string();
+    }
+    let mut edits: Vec<(usize, usize, String)> = eqs
+        .iter()
+        .filter(|e| e.left.1 <= e.right.0 && e.right.1 <= source.len())
+        .map(|e| {
+            let (l, r) = (&source[e.left.0..e.left.1], &source[e.right.0..e.right.1]);
+            let body = e
+                .leaves
+                .iter()
+                .map(|p| format!("(({l}){p} == ({r}){p})"))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            let body = if body.is_empty() { "true".to_string() } else { body };
+            let text = if e.negate { format!("!({body})") } else { format!("({body})") };
+            (e.left.0, e.right.1, text)
+        })
+        .collect();
+    // Apply from the end so earlier offsets stay valid; a comparison nested
+    // inside another's operand is skipped (the outer one wins).
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = source.to_string();
+    let mut floor = usize::MAX;
+    for (start, end, text) in edits {
+        if end > floor {
+            continue;
+        }
+        out.replace_range(start..end, &text);
+        floor = start;
+    }
+    out
+}
+
 pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
     use glsl_lang::ast::TranslationUnit;
     use glsl_lang::parse::{DefaultParse, ParseOptions};
@@ -2614,14 +2745,16 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         Ok((tu, _, _)) => tu,
         Err(e) => return CompileResult::Err(e.to_string()),
     };
-    if let Some(msg) = super::glsl_check::check(&tu, stage) {
+    let (error, struct_eqs) = super::glsl_check::check_with_struct_eqs(&tu, stage);
+    if let Some(msg) = error {
         return CompileResult::Err(msg);
     }
     if let Some(msg) = check_es100_rules(source, stage) {
         return CompileResult::Err(msg);
     }
 
-    let rewritten = rewrite_to_core_profile(source, stage);
+    let lowered = lower_struct_equalities(source, &struct_eqs);
+    let rewritten = rewrite_to_core_profile(&lowered, stage);
     let mut frontend = naga::front::glsl::Frontend::default();
     let options = naga::front::glsl::Options::from(stage);
     match frontend.parse(&options, &rewritten) {
@@ -3757,6 +3890,25 @@ mod tests {
             ShaderStage::Vertex,
         ) else {
             panic!("texture2D must compile in a vertex shader");
+        };
+    }
+
+    #[test]
+    fn a_sampler_member_of_a_struct_uniform_becomes_a_free_sampler_uniform() {
+        let fs = "precision mediump float;\nstruct T { sampler2D a; vec2 b; };\nstruct S { float a; T b; };\nuniform S s;\nuniform S u[2];\nvarying vec2 uv;\nvoid main() { gl_FragColor = vec4(texture2D(s.b.a, uv * s.b.b + s.a).rgb, texture2D(u[1].b.a, uv).r); }\n";
+        let out = rewrite_to_core_profile(fs, ShaderStage::Fragment);
+        assert!(out.contains("c3d_s__s__b__a_tex"), "{out}");
+        assert!(!out.contains("s.b.a"), "{out}");
+        let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
+            panic!("a struct uniform with a sampler member must compile: {out}");
+        };
+    }
+
+    #[test]
+    fn struct_equality_is_lowered_to_member_comparisons() {
+        let fs = "precision mediump float;\nstruct T { vec2 x; ivec2 m; bool k; };\nstruct S { float a; vec3 b; T t; };\nuniform float f;\nvoid main() {\n  S p = S(f, vec3(1.0), T(vec2(1.0), ivec2(1), true));\n  S q = S(f, vec3(1.0), T(vec2(1.0), ivec2(1), true));\n  if (p == q && !(p != q)) gl_FragColor = vec4(1.0); else gl_FragColor = vec4(0.0);\n}\n";
+        let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
+            panic!("{:?}", compile(fs, ShaderStage::Fragment));
         };
     }
 

@@ -160,11 +160,32 @@ struct Checker {
     ret: Option<Ty>,
     in_function: bool,
     last_cond_const: bool,
+    struct_eqs: Vec<StructEq>,
+}
+
+/// A `==`/`!=` between two structs, which naga cannot compile: byte ranges
+/// into the parsed source for both operands and the member paths to compare
+/// (`.a`, `.b.x`; nested structs expanded), so the caller can replace the
+/// comparison with one per member.
+#[derive(Clone, Debug)]
+pub struct StructEq {
+    pub left: (usize, usize),
+    pub right: (usize, usize),
+    pub negate: bool,
+    pub leaves: Vec<String>,
 }
 
 /// Runs the checks over a parsed translation unit; `Some(message)` is the
 /// first error.
 pub fn check(tu: &TranslationUnit, stage: ShaderStage) -> Option<String> {
+    check_with_struct_eqs(tu, stage).0
+}
+
+/// [`check`], plus every struct comparison found (see [`StructEq`]).
+pub fn check_with_struct_eqs(
+    tu: &TranslationUnit,
+    stage: ShaderStage,
+) -> (Option<String>, Vec<StructEq>) {
     let mut c = Checker {
         stage,
         scopes: vec![HashMap::new()],
@@ -176,6 +197,7 @@ pub fn check(tu: &TranslationUnit, stage: ShaderStage) -> Option<String> {
         ret: None,
         in_function: false,
         last_cond_const: false,
+        struct_eqs: Vec::new(),
     };
     c.declare_builtins();
     for decl in &tu.0 {
@@ -188,7 +210,7 @@ pub fn check(tu: &TranslationUnit, stage: ShaderStage) -> Option<String> {
             break;
         }
     }
-    c.err
+    (c.err, c.struct_eqs)
 }
 
 impl Checker {
@@ -760,6 +782,18 @@ impl Checker {
 
     // ---- expressions ----------------------------------------------------
 
+    /// Member paths of struct `name` whose values must match for two
+    /// instances to be equal; nested structs are expanded.
+    fn struct_leaves(&self, name: &str, prefix: &str, out: &mut Vec<String>) {
+        let Some(members) = self.structs.get(name) else { return };
+        for (m, ty) in members {
+            match ty {
+                Ty::Struct(n) => self.struct_leaves(n, &format!("{prefix}.{m}"), out),
+                _ => out.push(format!("{prefix}.{m}")),
+            }
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> E {
         if self.err.is_some() {
             return E::unknown();
@@ -801,7 +835,27 @@ impl Checker {
                     return E::unknown();
                 }
                 match binary(op, &a.ty, &b.ty) {
-                    Ok(ty) => E { ty, ce: a.ce && b.ce, lv: false, readonly: false },
+                    Ok(ty) => {
+                        if let (BinaryOpData::Equal | BinaryOpData::NonEqual, Ty::Struct(name)) = (&**op, &a.ty) {
+                            let mut leaves = Vec::new();
+                            self.struct_leaves(name, "", &mut leaves);
+                            let range = |n: &Expr| {
+                                n.span.map(|s| {
+                                    let r = s.range();
+                                    (usize::from(r.start()), usize::from(r.end()))
+                                })
+                            };
+                            if let (Some(left), Some(right)) = (range(l), range(r)) {
+                                self.struct_eqs.push(StructEq {
+                                    left,
+                                    right,
+                                    negate: matches!(&**op, BinaryOpData::NonEqual),
+                                    leaves,
+                                });
+                            }
+                        }
+                        E { ty, ce: a.ce && b.ce, lv: false, readonly: false }
+                    }
                     Err(()) => {
                         self.fail(format!("invalid operands '{}' and '{}' to a binary operator", a.ty.name(), b.ty.name()));
                         E::unknown()
