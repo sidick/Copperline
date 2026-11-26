@@ -3333,6 +3333,21 @@ impl State {
         Ok(())
     }
 
+    /// `TEX_IMAGE`/`TEX_IMAGE_FACE` with a zero size: GL's zero-size image
+    /// makes the level undefined, so its recorded shape is dropped and the
+    /// texture's completeness sees it as missing. The pixels the GPU still
+    /// holds are overwritten when the level is next defined.
+    pub fn undefine_tex_level(&mut self, id: u32, face: u32, level: u32) -> Result<(), GlError> {
+        if !self.textures.borrow().contains_key(&id) {
+            self.raise_gl_error(GlError::InvalidOperation);
+            return Err(GlError::InvalidOperation);
+        }
+        if let Some(tex) = self.textures.borrow_mut().get_mut(&id) {
+            tex.levels.remove(&(face, level));
+        }
+        Ok(())
+    }
+
     /// `TEX_PALETTE`. `entries == 0` unbinds, per the spec.
     pub fn set_tex_palette(&mut self, id: u32, entries: u32) -> Result<(), GlError> {
         if !self.textures.borrow().contains_key(&id) {
@@ -6612,6 +6627,25 @@ mod tests {
         )
         .unwrap();
         assert!(s.renderbuffer(kept).is_none());
+    }
+
+    #[test]
+    fn a_zero_size_image_undefines_the_level_and_breaks_completeness() {
+        let mut s = state();
+        s.tex_create(1);
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear)).unwrap();
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 4, 4).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(true));
+        s.undefine_tex_level(1, 0, 0).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(false));
+        s.tex_create_cube(2);
+        for face in 0..6 {
+            s.define_tex_level_face(2, face, 0, TexFormat::Rgba8, 4, 4).unwrap();
+        }
+        s.set_tex_param(2, TexParam::MinFilter(TexFilter::Nearest)).unwrap();
+        assert_eq!(s.texture_is_complete(2), Some(true));
+        s.undefine_tex_level(2, 3, 0).unwrap();
+        assert_eq!(s.texture_is_complete(2), Some(false));
     }
 
     #[test]

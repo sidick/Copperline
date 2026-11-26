@@ -1416,6 +1416,11 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                if width == 0 && height == 0 {
+                    // GL's zero-size image: the level becomes undefined.
+                    let _ = self.state.undefine_tex_level(id, 0, level);
+                    return;
+                }
                 if self
                     .state
                     .define_tex_level(id, level, fmt, width, height)
@@ -1715,6 +1720,10 @@ impl Context {
                 }
                 if let Err(code) = self.state.check_texture_kind(id, state::TextureKind::Cube) {
                     self.latch_protocol_error(code, start);
+                    return;
+                }
+                if width == 0 && height == 0 {
+                    let _ = self.state.undefine_tex_level(id, face, level);
                     return;
                 }
                 if self
@@ -3557,6 +3566,21 @@ mod tests {
         ));
         let tex = ctx.state.texture(1).unwrap();
         assert_eq!(tex.levels.get(&(0, 0)).unwrap().width, 4);
+    }
+
+    #[test]
+    fn a_zero_size_tex_image_undefines_the_level_without_an_op_or_an_error() {
+        let mut ctx = context();
+        let create = cmd(OP_TEX_CREATE, &[1]);
+        let define = cmd(OP_TEX_IMAGE, &[1, 0, 0, 4, 4, 16, 0, 16]);
+        let undefine = cmd(OP_TEX_IMAGE, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        let ring = ring_of(&[create.clone(), define.clone(), undefine.clone()]);
+        let mut out = Vec::new();
+        let total = (create.len() + define.len() + undefine.len()) as u32;
+        ctx.submit(&ring, total, &config(), &mut out);
+        assert_eq!(ctx.error_code, 0, "a zero-size image is not a protocol error");
+        assert_eq!(out.len(), 1, "only the real definition emits an op");
+        assert!(ctx.state.texture(1).unwrap().levels.is_empty());
     }
 
     // -- Reset ---------------------------------------------------------

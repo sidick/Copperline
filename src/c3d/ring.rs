@@ -1208,12 +1208,19 @@ impl<'a> RingCursor<'a> {
                 let width = w32(body, 3);
                 let height = w32(body, 4);
                 check!(self.check_id(id, self.config.max_textures, start));
-                check!(self.check_nonzero_dims(width, height, start));
-                check!(self.check_texture_size(width, height, start));
+                // `width == height == 0` undefines the level (GL's
+                // zero-size image); the row stride and data ref are ignored.
+                let undefine = width == 0 && height == 0;
+                if !undefine {
+                    check!(self.check_nonzero_dims(width, height, start));
+                    check!(self.check_texture_size(width, height, start));
+                }
                 check!(self.check_texfmt(format, start));
-                check!(self.check_texture_row_bytes(w32(body, 5), start));
                 let data = Ref::decode(w32(body, 6), w32(body, 7));
-                check!(self.validate_ref(data, start));
+                if !undefine {
+                    check!(self.check_texture_row_bytes(w32(body, 5), start));
+                    check!(self.validate_ref(data, start));
+                }
                 Command::TexImage {
                     id,
                     level: w32(body, 1),
@@ -1356,15 +1363,22 @@ impl<'a> RingCursor<'a> {
                 let format = w32(body, 3);
                 check!(self.check_id(id, self.config.max_textures, start));
                 check!(self.check_face(face, start));
-                check!(self.check_nonzero_dims(width, height, start));
-                if width != height {
-                    return self.raise(ErrorCode::BadArg, start);
+                // `width == height == 0` undefines the face's level, as for
+                // `TEX_IMAGE`.
+                let undefine = width == 0 && height == 0;
+                if !undefine {
+                    check!(self.check_nonzero_dims(width, height, start));
+                    if width != height {
+                        return self.raise(ErrorCode::BadArg, start);
+                    }
+                    check!(self.check_texture_size(width, height, start));
                 }
-                check!(self.check_texture_size(width, height, start));
                 check!(self.check_texfmt(format, start));
-                check!(self.check_texture_row_bytes(w32(body, 6), start));
                 let data = Ref::decode(w32(body, 7), w32(body, 8));
-                check!(self.validate_ref(data, start));
+                if !undefine {
+                    check!(self.check_texture_row_bytes(w32(body, 6), start));
+                    check!(self.validate_ref(data, start));
+                }
                 Command::TexImageFace {
                     id,
                     face,
