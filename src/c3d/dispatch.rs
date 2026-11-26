@@ -1683,6 +1683,7 @@ impl Context {
                     return;
                 }
                 if self.state.texture(id).is_some() {
+                    self.state.tex_generate_mip_shapes(id);
                     out.push(RenderOp::TexGenerateMips {
                         id,
                         namespace: self.state.namespace(),

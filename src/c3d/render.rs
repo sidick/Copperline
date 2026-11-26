@@ -3455,6 +3455,8 @@ impl TexKind {
 /// Renderer-private texture id of the 1x1 opaque black texture an unbound or
 /// undefined 2D sampler reads; no guest id can reach it (ids are `1..MAX`).
 const DEFAULT_BLACK_TEXTURE_ID: u32 = u32::MAX;
+/// The cube-map counterpart: six 1x1 opaque-black faces.
+const DEFAULT_BLACK_CUBE_TEXTURE_ID: u32 = u32::MAX - 1;
 
 struct GpuTexture {
     texture: wgpu::Texture,
@@ -12428,11 +12430,23 @@ impl Renderer {
                 if feedback && want_kind != TexKind::Flat {
                     return Ok(());
                 }
-                let texture_id = if want_kind == TexKind::Flat
-                    && (feedback
-                        || !self
-                            .textures
-                            .contains_key(&(state.namespace(), texture_id)))
+                // GLES2: a texture that is incomplete (see
+                // `TextureObject::is_complete`) samples (0, 0, 0, 1), as does
+                // an unbound or missing one. Only when the texture is of the
+                // kind the sampler wants: a 2D/cube mismatch keeps its own
+                // no-op handling below.
+                let kind_matches = |k: state::TextureKind| match want_kind {
+                    TexKind::Flat => k == state::TextureKind::Flat,
+                    _ => k == state::TextureKind::Cube,
+                };
+                let incomplete = match state.texture_kind_and_completeness(texture_id) {
+                    Some((kind, complete)) => kind_matches(kind) && !complete,
+                    None => false,
+                };
+                let missing = !self
+                    .textures
+                    .contains_key(&(state.namespace(), texture_id));
+                let texture_id = if want_kind == TexKind::Flat && (feedback || missing || incomplete)
                 {
                     let key = (state.namespace(), DEFAULT_BLACK_TEXTURE_ID);
                     if !self.textures.contains_key(&key) {
@@ -12446,6 +12460,22 @@ impl Renderer {
                         )?;
                     }
                     DEFAULT_BLACK_TEXTURE_ID
+                } else if want_kind != TexKind::Flat && (missing || incomplete) {
+                    let key = (state.namespace(), DEFAULT_BLACK_CUBE_TEXTURE_ID);
+                    if !self.textures.contains_key(&key) {
+                        for face in 0..6 {
+                            self.define_texture_level_face(
+                                state.namespace(),
+                                DEFAULT_BLACK_CUBE_TEXTURE_ID,
+                                face,
+                                0,
+                                1,
+                                1,
+                                &[0, 0, 0, 255],
+                            )?;
+                        }
+                    }
+                    DEFAULT_BLACK_CUBE_TEXTURE_ID
                 } else {
                     texture_id
                 };
@@ -15500,6 +15530,7 @@ mod tests {
             cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 1.0]), // blue background
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
             cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             {
                 let r = reference(a_tex_init, tex_init.len() as u32);
                 cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 4, 4, 16, r[0], r[1]])
@@ -15832,6 +15863,7 @@ mod tests {
             cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
             cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32]),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
@@ -15929,6 +15961,7 @@ mod tests {
             cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
             cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32]),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
@@ -16178,8 +16211,10 @@ mod tests {
             cmd(proto::OP_SURFACE_DEFINE, &[1, 16, 16, 64, A8R8G8B8, 0, 0]),
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 2, 2, 8, a_t1, 16]),
             cmd(proto::OP_TEX_CREATE, &[2]),
+            cmd(proto::OP_TEX_PARAM, &[2, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             cmd(proto::OP_TEX_IMAGE, &[2, 0, RGBA8, 2, 2, 8, a_t2, 16]),
             cmd(proto::OP_TEX_BIND, &[0, 1]),
             cmd(proto::OP_TEX_BIND, &[1, 2]),
@@ -21962,11 +21997,13 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 0.0, 1.0]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
             cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             {
                 let r = reference(a_tex_red, tex_red.len() as u32);
                 cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 4, 4, 16, r[0], r[1]])
             },
             cmd(proto::OP_TEX_CREATE, &[2]),
+            cmd(proto::OP_TEX_PARAM, &[2, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             {
                 let r = reference(a_tex_green, tex_green.len() as u32);
                 cmd(proto::OP_TEX_IMAGE, &[2, 0, RGBA8, 4, 4, 16, r[0], r[1]])
@@ -26600,6 +26637,8 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 proto::OP_TEX_IMAGE,
                 &[1, 1, RGBA8, 2, 2, 8, a_level1, green_2x2.len() as u32],
             ),
+            // Level 2 (1x1) completes the chain; it is never the one sampled.
+            cmd(proto::OP_TEX_IMAGE, &[1, 2, RGBA8, 1, 1, 4, a_level1, 4]),
             cmd(
                 proto::OP_TEX_PARAM,
                 &[1, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST],

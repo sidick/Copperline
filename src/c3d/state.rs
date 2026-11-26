@@ -1726,6 +1726,60 @@ impl Default for TextureObject {
     }
 }
 
+impl TextureObject {
+    /// GLES2 texture completeness (ES 2.0 section 3.7.10), as far as this
+    /// device can see it: level 0 of every face is defined, non-empty, the
+    /// same size and format (a cube map's faces also square), and, when
+    /// `MIN_FILTER` is a mipmap filter, every level down to
+    /// `floor(log2(max(width, height)))` is defined at its halved size and
+    /// the same format. Levels beyond that are ignored. NPOT is complete
+    /// (`GL_OES_texture_npot` is advertised). A sampler reading an
+    /// incomplete texture in a programmable draw gets `(0, 0, 0, 1)`.
+    pub fn is_complete(&self) -> bool {
+        let mipmapped = matches!(
+            self.min_filter,
+            TexFilter::NearestMipmapNearest
+                | TexFilter::LinearMipmapNearest
+                | TexFilter::NearestMipmapLinear
+                | TexFilter::LinearMipmapLinear
+        );
+        let faces: &[u32] = match self.kind {
+            TextureKind::Flat => &[0],
+            TextureKind::Cube => &[0, 1, 2, 3, 4, 5],
+        };
+        let Some(base) = self.levels.get(&(0, 0)) else {
+            return false;
+        };
+        if base.width == 0 || base.height == 0 {
+            return false;
+        }
+        if self.kind == TextureKind::Cube && base.width != base.height {
+            return false;
+        }
+        let mut top = 0;
+        while (base.width.max(base.height) >> (top + 1)) > 0 {
+            top += 1;
+        }
+        for &face in faces {
+            match self.levels.get(&(face, 0)) {
+                Some(l) if l == base => {}
+                _ => return false,
+            }
+            if mipmapped {
+                for level in 1..=top {
+                    let want = ((base.width >> level).max(1), (base.height >> level).max(1));
+                    match self.levels.get(&(face, level)) {
+                        Some(l)
+                            if (l.width, l.height) == want && l.format == base.format => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// One texture unit's `TEX_ENV` state and current binding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextureUnit {
@@ -3100,6 +3154,59 @@ impl State {
             self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: id, new: 0 });
         }
         self.collect_retired_renderbuffers();
+    }
+
+    /// [`TextureObject::is_complete`] for texture `id`, `None` if there is
+    /// no such texture. Borrows rather than cloning, for the draw path.
+    pub fn texture_is_complete(&self, id: u32) -> Option<bool> {
+        self.textures.borrow().get(&id).map(TextureObject::is_complete)
+    }
+
+    /// Texture `id`'s kind and completeness, `None` if it does not exist.
+    pub fn texture_kind_and_completeness(&self, id: u32) -> Option<(TextureKind, bool)> {
+        self.textures
+            .borrow()
+            .get(&id)
+            .map(|t| (t.kind, t.is_complete()))
+    }
+
+    /// `TEX_GENERATE_MIPS`: records the shape of every level the renderer
+    /// is about to generate, for each face whose level 0 is defined (the
+    /// halved sizes, down to 1x1, in level 0's format), so completeness
+    /// sees the chain.
+    pub fn tex_generate_mip_shapes(&mut self, id: u32) {
+        let mut textures = self.textures.borrow_mut();
+        let Some(tex) = textures.get_mut(&id) else {
+            return;
+        };
+        let faces: &[u32] = match tex.kind {
+            TextureKind::Flat => &[0],
+            TextureKind::Cube => &[0, 1, 2, 3, 4, 5],
+        };
+        for &face in faces {
+            let Some(base) = tex.levels.get(&(face, 0)).copied() else {
+                continue;
+            };
+            if base.width == 0 || base.height == 0 {
+                continue;
+            }
+            let mut level = 1;
+            loop {
+                let (w, h) = ((base.width >> level).max(1), (base.height >> level).max(1));
+                tex.levels.insert(
+                    (face, level),
+                    TexLevel {
+                        width: w,
+                        height: h,
+                        format: base.format,
+                    },
+                );
+                if w == 1 && h == 1 {
+                    break;
+                }
+                level += 1;
+            }
+        }
     }
 
     /// Returns a clone, not a reference: `textures` is shareable
@@ -6505,6 +6612,48 @@ mod tests {
         )
         .unwrap();
         assert!(s.renderbuffer(kept).is_none());
+    }
+
+    #[test]
+    fn texture_completeness_follows_the_gles2_rules() {
+        let mut s = state();
+        s.tex_create(1);
+        assert_eq!(s.texture_is_complete(1), Some(false), "no images");
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 16, 16).unwrap();
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear)).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(true), "level 0 alone, no mipmap filter");
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::LinearMipmapLinear)).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(false), "mipmap filter, chain missing");
+        for (l, size) in [(1, 8), (2, 4), (3, 2), (4, 1)] {
+            s.define_tex_level(1, l, TexFormat::Rgba8, size, size).unwrap();
+        }
+        assert_eq!(s.texture_is_complete(1), Some(true));
+        s.define_tex_level(1, 2, TexFormat::Rgba8, 3, 3).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(false), "wrong level size");
+        s.define_tex_level(1, 2, TexFormat::Rgb8, 4, 4).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(false), "wrong level format");
+        s.define_tex_level(1, 2, TexFormat::Rgba8, 4, 4).unwrap();
+        s.define_tex_level(1, 9, TexFormat::Rgba8, 3, 3).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(true), "an extra level is ignored");
+    }
+
+    #[test]
+    fn cube_completeness_needs_every_face_to_agree() {
+        let mut s = state();
+        s.tex_create_cube(1);
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear)).unwrap();
+        for face in 0..5 {
+            s.define_tex_level_face(1, face, 0, TexFormat::Rgba8, 8, 8).unwrap();
+        }
+        assert_eq!(s.texture_is_complete(1), Some(false), "a face is missing");
+        s.define_tex_level_face(1, 5, 0, TexFormat::Rgba8, 7, 7).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(false), "a face differs in size");
+        s.define_tex_level_face(1, 5, 0, TexFormat::Rgba8, 8, 8).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(true));
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::NearestMipmapNearest)).unwrap();
+        assert_eq!(s.texture_is_complete(1), Some(false), "no mip levels");
+        s.tex_generate_mip_shapes(1);
+        assert_eq!(s.texture_is_complete(1), Some(true), "generated chain on every face");
     }
 
     #[test]
