@@ -151,6 +151,7 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     out = lower_unsupported_constructs(&out, stage);
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
+    out = split_uniform_declarators(&out);
     out = flatten_struct_uniforms(&out);
     out = widen_uniform_arrays(&out);
     for (name, replacement, ctor) in [
@@ -934,7 +935,13 @@ fn inject_varying_locations(source: &str, direction: &str) -> String {
                 let ident: String = name.chars().take_while(|&c| is_ident_char(c as u8)).collect();
                 out.push_str(&format!(" invariant {ident};"));
             }
-            next += 1;
+            // An array varying occupies one location per element.
+            next += name
+                .split_once('[')
+                .and_then(|(_, n)| n.trim_end().strip_suffix(']'))
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .unwrap_or(1)
+                .max(1);
         }
         rest = &after[end + 1..];
     }
@@ -966,6 +973,9 @@ pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
         }
     }
     let mut next_free = by_name.iter().map(|(_, l)| l + 1).max().unwrap_or(0);
+    // naga expands an array varying into one same-named member per element,
+    // so the k-th fragment input of a name pairs with its k-th vertex output.
+    let mut seen: Vec<(String, usize)> = Vec::new();
     for ep in fs
         .entry_points
         .iter_mut()
@@ -975,10 +985,22 @@ pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
             let Some(naga::Binding::Location { location, .. }) = &mut arg.binding else {
                 continue;
             };
+            let nth = arg.name.as_ref().map_or(0, |n| {
+                match seen.iter_mut().find(|(m, _)| m == n) {
+                    Some((_, c)) => {
+                        *c += 1;
+                        *c
+                    }
+                    None => {
+                        seen.push((n.clone(), 0));
+                        0
+                    }
+                }
+            });
             let matched = arg
                 .name
                 .as_ref()
-                .and_then(|n| by_name.iter().find(|(m, _)| m == n));
+                .and_then(|n| by_name.iter().filter(|(m, _)| m == n).nth(nth));
             *location = match matched {
                 Some((_, l)) => *l,
                 None => {
@@ -1018,6 +1040,76 @@ pub const VFLIP_BINDING: u32 = 510;
 /// storage behind GLSL's `gl_DepthRange`, shared by both stages.
 pub const DEPTH_RANGE_BINDING: u32 = 509;
 pub const VFLIP_SLOTS: u32 = 64;
+
+/// Splits `uniform mediump int a, b, c;` into one `uniform` declaration per
+/// name. Every later pass (binding injection, array widening, struct
+/// flattening, reflection) looks at a single declarator after the type, so
+/// without this only the first name of a list would be handled and naga
+/// would reject the rest as plain uniforms without a binding.
+fn split_uniform_declarators(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = find_word(rest, "uniform") {
+        out.push_str(&rest[..at]);
+        let body_start = at + "uniform".len();
+        let after = &rest[body_start..];
+        // Statement end and top-level commas (outside (), [] and {}).
+        let mut depth = 0i32;
+        let mut commas = Vec::new();
+        let mut end = None;
+        for (i, c) in after.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => commas.push(i),
+                ';' if depth <= 0 => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end.filter(|_| !commas.is_empty()) else {
+            out.push_str("uniform");
+            rest = after;
+            continue;
+        };
+        let mut bounds = vec![0];
+        bounds.extend(commas.iter().map(|&c| c + 1));
+        let mut segments: Vec<&str> = Vec::new();
+        for (k, &b) in bounds.iter().enumerate() {
+            let e = commas.get(k).copied().unwrap_or(end);
+            segments.push(after[b..e].trim());
+        }
+        // The first segment is "<type> name[suffix]"; peel off the name and
+        // any array suffix to get the shared type prefix.
+        let first = segments[0];
+        let suffix_at = first.find('[').unwrap_or(first.len());
+        let head = first[..suffix_at].trim_end();
+        let name_len = head.bytes().rev().take_while(|&c| is_ident_char(c)).count();
+        let prefix = &head[..head.len() - name_len];
+        if name_len == 0 || prefix.trim().is_empty() {
+            out.push_str("uniform");
+            rest = after;
+            continue;
+        }
+        out.push_str("uniform ");
+        out.push_str(prefix.trim_end());
+        out.push(' ');
+        out.push_str(first[head.len() - name_len..].trim());
+        out.push(';');
+        for seg in &segments[1..] {
+            out.push_str(" uniform ");
+            out.push_str(prefix.trim_end());
+            out.push(' ');
+            out.push_str(seg);
+            out.push(';');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
 
 /// Replaces each `uniform` with `layout(binding = N) uniform` (keeping
 /// the word itself, unlike [`inject_attribute_locations`]'s `attribute`
@@ -3566,6 +3658,41 @@ mod tests {
              layout(location = 1) in vec3 normal;\n\
              layout(location = 2) in vec2 uv;\n"
         );
+    }
+
+    #[test]
+    fn a_uniform_declarator_list_gets_one_binding_per_name() {
+        let src = "uniform mediump int a, b, c;\nuniform float f[2], g;\nvoid main() { gl_FragColor = vec4(float(a + b + c) + f[1] + g); }\n";
+        let split = split_uniform_declarators(src);
+        assert!(split.contains("uniform mediump int a; uniform mediump int b; uniform mediump int c;"), "{split}");
+        assert!(split.contains("uniform float f[2]; uniform float g;"), "{split}");
+        let result = compile(src, ShaderStage::Fragment);
+        assert!(matches!(result, CompileResult::Ok(_)), "{result:?}");
+    }
+
+    #[test]
+    fn an_array_varying_pairs_elements_and_reserves_a_location_per_element() {
+        let vs_src = "attribute vec4 a_position;\nvarying float var[4];\nvarying float after;\nvoid main() { gl_Position = a_position; var[0] = 1.0; var[1] = 2.0; var[2] = 3.0; var[3] = 4.0; after = 5.0; }\n";
+        let fs_src = "precision mediump float;\nvarying float after;\nvarying float var[4];\nvoid main() { gl_FragColor = vec4(var[0] + var[1], var[2], var[3], after); }\n";
+        let (CompileResult::Ok(vs), CompileResult::Ok(mut fs)) = (
+            compile(vs_src, ShaderStage::Vertex),
+            compile(fs_src, ShaderStage::Fragment),
+        ) else {
+            panic!("compile failed");
+        };
+        align_varyings(&vs, &mut fs);
+        let mut locs: Vec<(String, u32)> = Vec::new();
+        for ep in &fs.entry_points {
+            for a in &ep.function.arguments {
+                if let Some(naga::Binding::Location { location, .. }) = a.binding {
+                    locs.push((a.name.clone().unwrap_or_default(), location));
+                }
+            }
+        }
+        let mut all: Vec<u32> = locs.iter().map(|l| l.1).collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 5, "every element and `after` get distinct locations: {locs:?}");
     }
 
     #[test]
