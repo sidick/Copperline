@@ -11991,6 +11991,7 @@ impl Renderer {
         glsl::apply_clip_control_remap(
             &mut vs_module,
             state.raster.clip_control == state::ClipControl::ZeroToOne,
+            state.raster.depth_range.0 > state.raster.depth_range.1,
         );
         let bound_attrib_locations: std::collections::BTreeMap<String, u32> = prog
             .interface

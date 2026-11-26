@@ -2813,8 +2813,14 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
 /// synthesized entry-point wrapper (the only place that ever reads it,
 /// to build the final output struct) is the only site this needs to
 /// touch; the user's own `main()` function never loads it at all.
-pub fn apply_clip_control_remap(module: &mut naga::Module, zero_to_one: bool) {
-    if zero_to_one {
+///
+/// `reverse` is for `glDepthRange(near, far)` with `near > far`: `wgpu`'s
+/// viewport needs `min <= max`, so the caller gives it the sorted range and
+/// the vertex stage mirrors the final depth (`z' = w - z`, i.e. NDC
+/// `1 - z`), which lands on the same window-space depth and leaves
+/// clipping unchanged since `0 <= z <= w` maps onto itself.
+pub fn apply_clip_control_remap(module: &mut naga::Module, zero_to_one: bool, reverse: bool) {
+    if zero_to_one && !reverse {
         return;
     }
     let Some(gl_position_global) = module
@@ -2827,7 +2833,7 @@ pub fn apply_clip_control_remap(module: &mut naga::Module, zero_to_one: bool) {
     let types = &module.types;
     let vec4_ty = module.global_variables[gl_position_global].ty;
     for ep in module.entry_points.iter_mut() {
-        remap_gl_position_z(types, &mut ep.function, gl_position_global, vec4_ty);
+        remap_gl_position_z(types, &mut ep.function, gl_position_global, vec4_ty, !zero_to_one, reverse);
     }
 }
 
@@ -2850,6 +2856,8 @@ fn remap_gl_position_z(
     func: &mut naga::Function,
     gl_position_global: naga::Handle<naga::GlobalVariable>,
     vec4_ty: naga::Handle<naga::Type>,
+    halve: bool,
+    reverse: bool,
 ) {
     let Some(result) = &func.result else {
         return;
@@ -2907,14 +2915,26 @@ fn remap_gl_position_z(
         naga::Expression::AccessIndex { base: orig_handle, index: 3 },
         naga::Span::UNDEFINED,
     );
-    let sum = func.expressions.append(
-        naga::Expression::Binary { op: naga::BinaryOperator::Add, left: z_old, right: w },
-        naga::Span::UNDEFINED,
-    );
-    let new_z = func.expressions.append(
-        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: sum, right: half },
-        naga::Span::UNDEFINED,
-    );
+    let mapped_z = if halve {
+        let sum = func.expressions.append(
+            naga::Expression::Binary { op: naga::BinaryOperator::Add, left: z_old, right: w },
+            naga::Span::UNDEFINED,
+        );
+        func.expressions.append(
+            naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: sum, right: half },
+            naga::Span::UNDEFINED,
+        )
+    } else {
+        z_old
+    };
+    let new_z = if reverse {
+        func.expressions.append(
+            naga::Expression::Binary { op: naga::BinaryOperator::Subtract, left: w, right: mapped_z },
+            naga::Span::UNDEFINED,
+        )
+    } else {
+        mapped_z
+    };
     let new_vec = func.expressions.append(
         naga::Expression::Compose { ty: vec4_ty, components: vec![x, y, new_z, w] },
         naga::Span::UNDEFINED,
@@ -4148,7 +4168,7 @@ mod clip_control_remap_tests {
             CompileResult::Err(e) => panic!("shader rejected: {e}"),
         };
         validate(&module).expect("baseline module must validate before any remap");
-        apply_clip_control_remap(&mut module, false);
+        apply_clip_control_remap(&mut module, false, false);
         validate(&module).expect("remapped module must still validate");
     }
 
@@ -4162,8 +4182,32 @@ mod clip_control_remap_tests {
             CompileResult::Ok(m) => *m,
             CompileResult::Err(e) => panic!("shader rejected: {e}"),
         };
-        apply_clip_control_remap(&mut module, true);
+        apply_clip_control_remap(&mut module, true, false);
         validate(&module).expect("untouched module must still validate");
+    }
+
+    /// A reversed depth range mirrors z in the vertex stage, with and
+    /// without the GL `[-1, 1]` remap, and the result still validates.
+    #[test]
+    fn a_reversed_depth_range_mirrors_z_and_still_validates() {
+        let src = "attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        for zero_to_one in [false, true] {
+            let mut module = match compile(src, naga::ShaderStage::Vertex) {
+                CompileResult::Ok(m) => *m,
+                CompileResult::Err(e) => panic!("shader rejected: {e}"),
+            };
+            apply_clip_control_remap(&mut module, zero_to_one, true);
+            validate(&module).expect("reversed module must still validate");
+            let subtracts = module.entry_points[0]
+                .function
+                .expressions
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(e, naga::Expression::Binary { op: naga::BinaryOperator::Subtract, .. })
+                })
+                .count();
+            assert_eq!(subtracts, 1);
+        }
     }
 }
 
