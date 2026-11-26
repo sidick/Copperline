@@ -151,6 +151,9 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     out = lower_unsupported_constructs(&out, stage);
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
+    if stage == ShaderStage::Vertex {
+        out = vertex_lookups_use_lod_zero(&out);
+    }
     out = split_uniform_declarators(&out);
     out = flatten_struct_uniforms(&out);
     out = widen_uniform_arrays(&out);
@@ -659,6 +662,51 @@ fn inject_attribute_locations(source: &str) -> String {
         out.push_str(&format!("layout(location = {next_location}) in"));
         next_location += 1;
         rest = &rest[at + "attribute".len()..];
+    }
+    out
+}
+
+/// A vertex shader has no screen-space derivatives, so GLSL ES defines
+/// `texture2D`/`texture2DProj`/`textureCube` there as a lookup at LOD 0
+/// (the bias argument, if any, is not allowed). naga's implicit-LOD sample
+/// is not valid in a vertex stage, so each such call becomes its explicit-LOD
+/// form with a trailing `0.0`.
+fn vertex_lookups_use_lod_zero(source: &str) -> String {
+    let mut out = source.to_string();
+    for (name, lod_name) in [
+        ("texture2D", "texture2DLod"),
+        ("texture2DProj", "texture2DProjLod"),
+        ("textureCube", "textureCubeLod"),
+    ] {
+        let mut from = 0;
+        while let Some(rel) = find_word(&out[from..], name) {
+            let at = from + rel;
+            let after = at + name.len();
+            let Some(open) = out[after..].find('(').map(|i| after + i).filter(|&o| out[after..o].trim().is_empty())
+            else {
+                from = after;
+                continue;
+            };
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, b) in out.bytes().enumerate().skip(open) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else { break };
+            out.insert_str(close, ", 0.0");
+            out.replace_range(at..after, lod_name);
+            from = at + lod_name.len();
+        }
     }
     out
 }
@@ -3693,6 +3741,23 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), 5, "every element and `after` get distinct locations: {locs:?}");
+    }
+
+    #[test]
+    fn vertex_stage_lookups_become_lod_zero() {
+        let out = vertex_lookups_use_lod_zero(
+            "v = texture2D(t, p.xy) + texture2DProj(t, p.xyz) + textureCube(c, texture2D(t, p.xy).xyz);",
+        );
+        assert_eq!(
+            out,
+            "v = texture2DLod(t, p.xy, 0.0) + texture2DProjLod(t, p.xyz, 0.0) + textureCubeLod(c, texture2DLod(t, p.xy, 0.0).xyz, 0.0);"
+        );
+        let CompileResult::Ok(_) = compile(
+            "uniform sampler2D t;\nattribute vec4 p;\nvarying vec4 v;\nvoid main() { gl_Position = p; v = texture2D(t, p.xy); }\n",
+            ShaderStage::Vertex,
+        ) else {
+            panic!("texture2D must compile in a vertex shader");
+        };
     }
 
     #[test]
