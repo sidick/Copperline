@@ -161,6 +161,7 @@ struct Checker {
     in_function: bool,
     last_cond_const: bool,
     struct_eqs: Vec<StructEq>,
+    bare_declarations: Vec<(usize, usize)>,
 }
 
 /// A `==`/`!=` between two structs, which naga cannot compile: byte ranges
@@ -178,14 +179,22 @@ pub struct StructEq {
 /// Runs the checks over a parsed translation unit; `Some(message)` is the
 /// first error.
 pub fn check(tu: &TranslationUnit, stage: ShaderStage) -> Option<String> {
-    check_with_struct_eqs(tu, stage).0
+    check_with_rewrites(tu, stage).0
 }
 
-/// [`check`], plus every struct comparison found (see [`StructEq`]).
-pub fn check_with_struct_eqs(
-    tu: &TranslationUnit,
-    stage: ShaderStage,
-) -> (Option<String>, Vec<StructEq>) {
+/// Source edits a valid shader needs before naga can take it.
+#[derive(Default)]
+pub struct Rewrites {
+    /// Struct comparisons (see [`StructEq`]).
+    pub struct_eqs: Vec<StructEq>,
+    /// Declarations that are the whole body of an `if`/`else`/loop with no
+    /// braces. The declaration is scoped to that statement alone, which naga
+    /// does not model, so it must be wrapped in a block.
+    pub bare_declarations: Vec<(usize, usize)>,
+}
+
+/// [`check`], plus the edits naga needs (see [`Rewrites`]).
+pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<String>, Rewrites) {
     let mut c = Checker {
         stage,
         scopes: vec![HashMap::new()],
@@ -198,6 +207,7 @@ pub fn check_with_struct_eqs(
         in_function: false,
         last_cond_const: false,
         struct_eqs: Vec::new(),
+        bare_declarations: Vec::new(),
     };
     c.declare_builtins();
     for decl in &tu.0 {
@@ -210,7 +220,7 @@ pub fn check_with_struct_eqs(
             break;
         }
     }
-    (c.err, c.struct_eqs)
+    (c.err, Rewrites { struct_eqs: c.struct_eqs, bare_declarations: c.bare_declarations })
 }
 
 impl Checker {
@@ -676,7 +686,15 @@ impl Checker {
         }
     }
 
+    fn note_bare_declaration(&mut self, s: &Statement) {
+        if let (StatementData::Declaration(_), Some(span)) = (&**s, s.span) {
+            let r = span.range();
+            self.bare_declarations.push((usize::from(r.start()), usize::from(r.end())));
+        }
+    }
+
     fn scoped(&mut self, s: &Statement) {
+        self.note_bare_declaration(s);
         self.push();
         self.statement(s);
         self.pop();
@@ -685,6 +703,7 @@ impl Checker {
     /// A loop body: a compound body shares the scope of the loop's own
     /// declarations, as GLSL ES 1.00 specifies.
     fn loop_body(&mut self, body: &Statement) {
+        self.note_bare_declaration(body);
         self.loop_depth += 1;
         match &**body {
             StatementData::Compound(c) => {

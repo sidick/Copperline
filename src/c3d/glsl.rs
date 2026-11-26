@@ -1020,7 +1020,6 @@ pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
             }
         }
     }
-    let mut next_free = by_name.iter().map(|(_, l)| l + 1).max().unwrap_or(0);
     // naga expands an array varying into one same-named member per element,
     // so the k-th fragment input of a name pairs with its k-th vertex output.
     let mut seen: Vec<(String, usize)> = Vec::new();
@@ -1029,7 +1028,11 @@ pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
         .iter_mut()
         .filter(|e| e.stage == naga::ShaderStage::Fragment)
     {
-        for arg in &mut ep.function.arguments {
+        // Inputs the vertex stage never writes read as undefined in GL, but
+        // a pipeline cannot take an input its previous stage does not
+        // provide: they are dropped and read as zero.
+        let mut unmatched: Vec<usize> = Vec::new();
+        for (index, arg) in ep.function.arguments.iter_mut().enumerate() {
             let Some(naga::Binding::Location { location, .. }) = &mut arg.binding else {
                 continue;
             };
@@ -1049,13 +1052,24 @@ pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
                 .name
                 .as_ref()
                 .and_then(|n| by_name.iter().filter(|(m, _)| m == n).nth(nth));
-            *location = match matched {
-                Some((_, l)) => *l,
-                None => {
-                    next_free += 1;
-                    next_free - 1
+            match matched {
+                Some((_, l)) => *location = *l,
+                None => unmatched.push(index),
+            }
+        }
+        for &index in unmatched.iter().rev() {
+            let ty = ep.function.arguments[index].ty;
+            ep.function.arguments.remove(index);
+            for (_, e) in ep.function.expressions.iter_mut() {
+                if let naga::Expression::FunctionArgument(i) = e {
+                    let i = *i as usize;
+                    if i == index {
+                        *e = naga::Expression::ZeroValue(ty);
+                    } else if i > index {
+                        *e = naga::Expression::FunctionArgument((i - 1) as u32);
+                    }
                 }
-            };
+            }
         }
     }
 }
@@ -1396,6 +1410,100 @@ impl CompileResult {
     pub fn is_ok(&self) -> bool {
         matches!(self, CompileResult::Ok(_))
     }
+}
+
+/// Visits every statement in `block`, nested blocks included.
+fn for_each_statement_mut(block: &mut naga::Block, f: &mut impl FnMut(&mut naga::Statement)) {
+    for stmt in block.iter_mut() {
+        f(stmt);
+        match stmt {
+            naga::Statement::Block(b) => for_each_statement_mut(b, f),
+            naga::Statement::If { accept, reject, .. } => {
+                for_each_statement_mut(accept, f);
+                for_each_statement_mut(reject, f);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases {
+                    for_each_statement_mut(&mut case.body, f);
+                }
+            }
+            naga::Statement::Loop { body, continuing, .. } => {
+                for_each_statement_mut(body, f);
+                for_each_statement_mut(continuing, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// naga's GLSL front end allocates a function when its *definition* is
+/// reached, but a call through a forward declaration can name a function
+/// defined later, which the validator rejects ("depends on ..., which has
+/// not been processed yet"). Rebuilds the function arena callee-first and
+/// repoints every call.
+fn order_functions_callee_first(module: &mut naga::Module) {
+    let count = module.functions.len();
+    if count < 2 {
+        return;
+    }
+    let handles: Vec<_> = module.functions.iter().map(|(h, _)| h).collect();
+    let mut callees: Vec<Vec<usize>> = Vec::with_capacity(count);
+    for h in &handles {
+        let mut f = module.functions[*h].clone();
+        let mut found = Vec::new();
+        for_each_statement_mut(&mut f.body, &mut |s| {
+            if let naga::Statement::Call { function, .. } = s {
+                found.push(function.index());
+            }
+        });
+        callees.push(found);
+    }
+    // Depth-first so each function follows everything it calls.
+    let mut order: Vec<usize> = Vec::with_capacity(count);
+    let mut state = vec![0u8; count];
+    fn visit(i: usize, callees: &[Vec<usize>], state: &mut [u8], order: &mut Vec<usize>) {
+        if state[i] != 0 {
+            return;
+        }
+        state[i] = 1;
+        for &c in &callees[i] {
+            visit(c, callees, state, order);
+        }
+        state[i] = 2;
+        order.push(i);
+    }
+    for i in 0..count {
+        visit(i, &callees, &mut state, &mut order);
+    }
+    if order.iter().enumerate().all(|(pos, &i)| pos == i) {
+        return;
+    }
+    let mut new_functions = naga::Arena::new();
+    let mut new_handle = vec![None; count];
+    for &i in &order {
+        let func = module.functions[handles[i]].clone();
+        new_handle[i] = Some(new_functions.append(func, naga::Span::UNDEFINED));
+    }
+    let remap = |old: naga::Handle<naga::Function>| new_handle[old.index()].unwrap_or(old);
+    let fix = |f: &mut naga::Function| {
+        for_each_statement_mut(&mut f.body, &mut |s| {
+            if let naga::Statement::Call { function, .. } = s {
+                *function = remap(*function);
+            }
+        });
+        for (_, e) in f.expressions.iter_mut() {
+            if let naga::Expression::CallResult(function) = e {
+                *function = remap(*function);
+            }
+        }
+    };
+    for (_, f) in new_functions.iter_mut() {
+        fix(f);
+    }
+    for ep in module.entry_points.iter_mut() {
+        fix(&mut ep.function);
+    }
+    module.functions = new_functions;
 }
 
 /// Compiles one shader stage's GLSL ES 1.00 source. Never panics on
@@ -2683,15 +2791,18 @@ fn check_es100_rules(source: &str, stage: ShaderStage) -> Option<String> {
     None
 }
 
-/// Replaces each struct `==`/`!=` with one comparison per member, joined
-/// with `&&` (`!(...)` for `!=`). naga's GLSL front end cannot compare
-/// structs. An operand is written once per member, which is only a cost
-/// for a side-effect-free operand and acceptable for the rest.
-fn lower_struct_equalities(source: &str, eqs: &[super::glsl_check::StructEq]) -> String {
-    if eqs.is_empty() {
-        return source.to_string();
-    }
-    let mut edits: Vec<(usize, usize, String)> = eqs
+/// Applies the edits the checker found (see
+/// [`super::glsl_check::Rewrites`]):
+///
+/// - each struct `==`/`!=` becomes one comparison per member, joined with
+///   `&&` (`!(...)` for `!=`), since naga's GLSL front end cannot compare
+///   structs. An operand is written once per member, which only costs
+///   something for a side-effect-free operand and is acceptable otherwise;
+/// - a declaration that is the whole body of an `if`/`else`/loop is wrapped
+///   in braces so its scope ends with it.
+fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -> String {
+    let mut edits: Vec<(usize, usize, String)> = rewrites
+        .struct_eqs
         .iter()
         .filter(|e| e.left.1 <= e.right.0 && e.right.1 <= source.len())
         .map(|e| {
@@ -2707,9 +2818,19 @@ fn lower_struct_equalities(source: &str, eqs: &[super::glsl_check::StructEq]) ->
             (e.left.0, e.right.1, text)
         })
         .collect();
-    // Apply from the end so earlier offsets stay valid; a comparison nested
-    // inside another's operand is skipped (the outer one wins).
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    for &(start, end) in &rewrites.bare_declarations {
+        if end <= source.len() && start < end {
+            edits.push((end, end, " }".to_string()));
+            edits.push((start, start, "{ ".to_string()));
+        }
+    }
+    if edits.is_empty() {
+        return source.to_string();
+    }
+    // Apply from the end so earlier offsets stay valid. At one offset a
+    // replacement goes before an insertion; a comparison nested inside
+    // another's operand is skipped (the outer one wins).
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let mut out = source.to_string();
     let mut floor = usize::MAX;
     for (start, end, text) in edits {
@@ -2745,7 +2866,7 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         Ok((tu, _, _)) => tu,
         Err(e) => return CompileResult::Err(e.to_string()),
     };
-    let (error, struct_eqs) = super::glsl_check::check_with_struct_eqs(&tu, stage);
+    let (error, rewrites) = super::glsl_check::check_with_rewrites(&tu, stage);
     if let Some(msg) = error {
         return CompileResult::Err(msg);
     }
@@ -2753,13 +2874,14 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         return CompileResult::Err(msg);
     }
 
-    let lowered = lower_struct_equalities(source, &struct_eqs);
+    let lowered = apply_source_rewrites(source, &rewrites);
     let rewritten = rewrite_to_core_profile(&lowered, stage);
     let mut frontend = naga::front::glsl::Frontend::default();
     let options = naga::front::glsl::Options::from(stage);
     match frontend.parse(&options, &rewritten) {
         Ok(mut module) => {
             fix_sampler_binding_array_types(&mut module);
+            order_functions_callee_first(&mut module);
             force_point_size_to_one(&mut module);
             CompileResult::Ok(Box::new(module))
         }
@@ -3930,6 +4052,45 @@ mod tests {
         let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
             panic!("{:?}", compile(fs, ShaderStage::Fragment));
         };
+    }
+
+    #[test]
+    fn a_function_called_through_a_forward_declaration_validates() {
+        let fs = "precision mediump float;\nbool same(float a, float b);\nfloat f(float a, float b) { return same(a, b) ? 1.0 : 0.0; }\nvoid main() { gl_FragColor = vec4(f(1.0, 2.0)); }\nbool same(float a, float b) { return a == b; }\n";
+        let CompileResult::Ok(m) = compile(fs, ShaderStage::Fragment) else { panic!("rejected") };
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&m)
+            .expect("callee must precede caller");
+    }
+
+    #[test]
+    fn a_fragment_varying_the_vertex_stage_never_writes_is_dropped() {
+        let vs = "attribute vec4 p;\nvoid main() { gl_Position = p; }\n";
+        let fs = "precision mediump float;\nvarying float var;\nvarying float other;\nvoid main() { gl_FragColor = vec4(var, other, 0.0, 1.0); }\n";
+        let (CompileResult::Ok(vs), CompileResult::Ok(mut fs)) =
+            (compile(vs, ShaderStage::Vertex), compile(fs, ShaderStage::Fragment))
+        else {
+            panic!("compile failed");
+        };
+        align_varyings(&vs, &mut fs);
+        assert!(fs.entry_points[0].function.arguments.iter().all(|a| a.binding.is_none()
+            || !matches!(a.binding, Some(naga::Binding::Location { .. }))));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&fs)
+            .expect("fragment module must validate after the inputs are dropped");
+    }
+
+    #[test]
+    fn a_bare_declaration_body_gets_its_own_scope() {
+        use glsl_lang::parse::{DefaultParse, ParseOptions};
+        let fs = "precision mediump float;\nint a = 1;\nvoid main() {\n  if (true)\n    int a = 42;\n  gl_FragColor = vec4(float(a));\n}\n";
+        let options = ParseOptions { default_version: 100, ..Default::default() };
+        let tu = glsl_lang::ast::TranslationUnit::parse_with_options(fs, &options).unwrap().0;
+        let (error, r) = super::super::glsl_check::check_with_rewrites(&tu, ShaderStage::Fragment);
+        assert!(error.is_none(), "{error:?}");
+        let rewritten = apply_source_rewrites(fs, &r);
+        assert!(rewritten.contains("{ int a = 42; }"), "{rewritten}");
+        assert!(matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)));
     }
 
     #[test]

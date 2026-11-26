@@ -16937,6 +16937,76 @@ mod tests {
         }
     }
 
+    /// An `in` array parameter is a copy: writing to it inside the callee
+    /// changes neither the caller's array nor another argument aliasing it.
+    #[test]
+    fn draw_prog_copies_in_array_arguments_on_call() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"precision mediump float;
+void set (out float arr[4], vec4 val) { arr[0]=val.x; arr[1]=val.y; arr[2]=val.z; arr[3]=val.w; }
+bool isEqual (in float a[4], in float b[4]) { return a[0]==b[0] && a[1]==b[1] && a[2]==b[2] && a[3]==b[3]; }
+float func (in float a[4], in float b[4]) { a[0] = 2.123; a[2] = -4.123; return isEqual(a, b) ? 1.0 : -1.0; }
+float arr[4];
+void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, arr) * 0.5 + 0.5, arr[0], arr[2], 1.0); }
+";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,   1.0, -1.0, 0.0, 1.0,   -1.0, 1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,   1.0,  1.0, 0.0, 1.0,   -1.0, 1.0, 0.0, 1.0,
+        ];
+        let vert_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_verts, a_out) = (0x1000u32, 0x1100u32, 0x2000u32, 0x6000u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs);
+        mem.write(MemLoc::Aperture(a_fs), fs);
+        mem.write(MemLoc::Aperture(a_verts), &vert_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 2, 2, 8, 5, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
+            cmd(proto::OP_READ_PIXELS, &[0, 0, 1, 1, 5, 4, 0, a_out, 4]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        let px = mem.read(MemLoc::Aperture(a_out), 4).unwrap().to_vec();
+        // A8R8G8B8, big-endian: A, R, G, B. `func` is -1 (a, b distinct
+        // copies), the global `arr` keeps 0.1 and 0.3.
+        let want = [255i32, 0, 26, 77];
+        for (g, w) in px.iter().zip(want) {
+            assert!((*g as i32 - w).abs() <= 2, "pixel {px:?}, wanted about {want:?}");
+        }
+    }
+
     /// `STENCIL_TEST` must actually gate a *later*, unrelated draw's
     /// colour writes -- not just decode and store without effect. Two
     /// passes on an 8x8 surface: the first (scissored to the left half,
