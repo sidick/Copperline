@@ -148,6 +148,7 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     }
     out = drop_const_before_in(&out);
     out = add_matrix_comp_mult(&out);
+    out = lower_unsupported_constructs(&out, stage);
     out = inject_attribute_locations(&out);
     out = rewrite_sampler_params(&out);
     out = flatten_struct_uniforms(&out);
@@ -439,10 +440,207 @@ fn contains_word(source: &str, word: &str) -> bool {
     replace_word(source, word, "").len() != source.len()
 }
 
-/// Drops every `precision <qualifier> <type>;` statement. A small
-/// hand-written scan rather than a regex dependency: the grammar is just
-/// "precision", whitespace, an identifier, whitespace, an identifier,
-/// optional whitespace, `;`.
+/// The name prefix of the column vectors a matrix attribute or varying is
+/// split into: `c3d_m<N>_<name>_<k>` is column `k` of the `matN` called
+/// `name`. See [`split_matrix_interface`] and [`decode_matrix_column`].
+const MATRIX_COLUMN_PREFIX: &str = "c3d_m";
+
+/// Splits a shader-interface name made by [`split_matrix_interface`] back
+/// into `(matrix name, column count, column index)`.
+pub fn decode_matrix_column(name: &str) -> Option<(&str, u32, u32)> {
+    let rest = name.strip_prefix(MATRIX_COLUMN_PREFIX)?;
+    let (cols, rest) = rest.split_once('_')?;
+    let cols: u32 = cols.parse().ok().filter(|n| (2..=4).contains(n))?;
+    let (base, k) = rest.rsplit_once('_')?;
+    let k: u32 = k.parse().ok().filter(|&k| k < cols)?;
+    (!base.is_empty()).then_some((base, cols, k))
+}
+
+/// Replaces each `<keyword> matN a, b;` declaration with one `vecN` per
+/// column plus a plain global `matN a;`, returning the rewritten source and
+/// the `(name, cols)` of every matrix found. Arrays of matrices are left
+/// alone.
+fn split_matrix_declarations(source: &str, keyword: &str) -> (String, Vec<(String, u32)>) {
+    let mut out = String::with_capacity(source.len());
+    let mut found = Vec::new();
+    let mut cursor = source;
+    while let Some(at) = find_word(cursor, keyword) {
+        out.push_str(&cursor[..at]);
+        let after = &cursor[at + keyword.len()..];
+        let Some(end) = after.find(';') else {
+            out.push_str(&cursor[at..]);
+            cursor = "";
+            break;
+        };
+        let decl = after[..end].trim();
+        let ty_len = decl.bytes().take_while(|&c| is_ident_char(c)).count();
+        let ty = &decl[..ty_len];
+        let cols = match ty {
+            "mat2" => 2u32,
+            "mat3" => 3,
+            "mat4" => 4,
+            _ => 0,
+        };
+        let names: Vec<&str> = decl[ty_len..].split(',').map(str::trim).collect();
+        if cols == 0 || names.iter().any(|n| n.is_empty() || n.contains('[')) {
+            out.push_str(&cursor[at..at + keyword.len() + end + 1]);
+        } else {
+            for name in names {
+                for k in 0..cols {
+                    out.push_str(&format!(
+                        "{keyword} vec{cols} {MATRIX_COLUMN_PREFIX}{cols}_{name}_{k}; "
+                    ));
+                }
+                out.push_str(&format!("{ty} {name};"));
+                found.push((name.to_string(), cols));
+            }
+        }
+        cursor = &after[end + 1..];
+    }
+    out.push_str(cursor);
+    (out, found)
+}
+
+/// WGSL has no matrix vertex inputs or inter-stage outputs, so a
+/// `mat2/3/4` attribute or varying becomes one `vecN` per column
+/// (consecutive locations, as GL gives a matrix attribute) and the matrix
+/// itself stays a plain global. Returns the rewritten source plus the
+/// statements to run before the user's `main` (assembling attribute and
+/// fragment-varying matrices) and after it (copying vertex-varying
+/// matrices out); see [`wrap_main`].
+fn split_matrix_interface(source: &str, stage: ShaderStage) -> (String, String, String) {
+    let mut text = source.to_string();
+    let mut prologue = String::new();
+    let mut epilogue = String::new();
+    for keyword in ["attribute", "varying"] {
+        if keyword == "attribute" && stage != ShaderStage::Vertex {
+            continue;
+        }
+        let (rewritten, found) = split_matrix_declarations(&text, keyword);
+        text = rewritten;
+        for (name, cols) in found {
+            let columns: Vec<String> = (0..cols)
+                .map(|k| format!("{MATRIX_COLUMN_PREFIX}{cols}_{name}_{k}"))
+                .collect();
+            if keyword == "attribute" || stage == ShaderStage::Fragment {
+                prologue.push_str(&format!("{name} = mat{cols}({});", columns.join(", ")));
+            } else {
+                for (k, c) in columns.iter().enumerate() {
+                    epilogue.push_str(&format!("{c} = {name}[{k}];"));
+                }
+            }
+        }
+    }
+    (text, prologue, epilogue)
+}
+
+/// Renames the user's `void main` and appends a `main` that runs
+/// `prologue`, the user's code, then `epilogue`. A no-op when both are
+/// empty.
+fn wrap_main(mut text: String, prologue: &str, epilogue: &str) -> String {
+    if prologue.is_empty() && epilogue.is_empty() {
+        return text;
+    }
+    let mut from = 0;
+    while let Some(rel) = find_word(&text[from..], "main") {
+        let at = from + rel;
+        if text[..at].trim_end().ends_with("void") {
+            text.replace_range(at..at + 4, "c3d_matrix_main");
+            text.push_str(&format!(
+                "\nvoid main() {{ {prologue} c3d_matrix_main(); {epilogue} }}\n"
+            ));
+            return text;
+        }
+        from = at + 4;
+    }
+    text
+}
+
+/// Whether `init` calls something that is not a type constructor.
+fn calls_a_function(init: &str) -> bool {
+    const CONSTRUCTORS: &[&str] = &[
+        "float", "int", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "bvec2",
+        "bvec3", "bvec4", "mat2", "mat3", "mat4",
+    ];
+    let b = init.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1;
+            }
+            let word = &init[start..i];
+            if init[i..].trim_start().starts_with('(') && !CONSTRUCTORS.contains(&word) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// naga's constant evaluator does not implement every built-in (`mix` for
+/// one), so a `const` whose initializer calls a function is demoted: a local
+/// loses its `const`, a global becomes a plain global assigned at the start
+/// of `main` (returned as the second value). A `const` built from a demoted
+/// one is demoted too. Array, multi-declarator and parameter `const`s are
+/// left alone.
+fn demote_const_initializers(source: &str) -> (String, String) {
+    let mut out = String::with_capacity(source.len());
+    let mut prologue = String::new();
+    let mut demoted: Vec<String> = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = find_word(&source[cursor..], "const") {
+        let at = cursor + rel;
+        out.push_str(&source[cursor..at]);
+        let after = &source[at + "const".len()..];
+        let head_len = after
+            .find(|c: char| matches!(c, '=' | ';' | ',' | '(' | ')' | '{' | '}' | '['))
+            .unwrap_or(after.len());
+        let simple = after[head_len..].starts_with('=');
+        let end = after.find(';');
+        let (Some(end), true) = (end, simple) else {
+            out.push_str("const");
+            cursor = at + "const".len();
+            continue;
+        };
+        let head = after[..head_len].trim();
+        let init = &after[head_len + 1..end];
+        // `type name`
+        let mut words = head.split_whitespace();
+        let (ty, name) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let extra = words.next().is_some() || name.is_empty() || ty.is_empty();
+        let uses_demoted = demoted.iter().any(|d| contains_word(init, d));
+        if extra || !(calls_a_function(init) || uses_demoted) || init.contains(',') && !init.contains('(') {
+            out.push_str("const");
+            cursor = at + "const".len();
+            continue;
+        }
+        let depth = source[..at].matches('{').count() as i64 - source[..at].matches('}').count() as i64;
+        if depth > 0 {
+            out.push_str(&format!("{ty} {name} ={init};"));
+        } else {
+            out.push_str(&format!("{ty} {name};"));
+            prologue.push_str(&format!("{name} ={init};"));
+            demoted.push(name.to_string());
+        }
+        cursor = at + "const".len() + end + 1;
+    }
+    out.push_str(&source[cursor..]);
+    (out, prologue)
+}
+
+/// Lowers the GLSL ES constructs naga cannot take as written: matrix
+/// attributes and varyings, and `const`s it cannot evaluate.
+fn lower_unsupported_constructs(source: &str, stage: ShaderStage) -> String {
+    let (text, const_init) = demote_const_initializers(source);
+    let (text, mut prologue, epilogue) = split_matrix_interface(&text, stage);
+    prologue.insert_str(0, &const_init);
+    wrap_main(text, &prologue, &epilogue)
+}
+
 /// Replaces each `attribute` with `layout(location = N) in`, `N`
 /// counting occurrences in source order starting at `0`. See
 /// [`rewrite_to_core_profile`]'s doc comment for why this numbering
@@ -1000,6 +1198,10 @@ fn strip_es_version_directive(source: &str) -> String {
     out
 }
 
+/// Drops every `precision <qualifier> <type>;` statement. A small
+/// hand-written scan rather than a regex dependency: the grammar is just
+/// "precision", whitespace, an identifier, whitespace, an identifier,
+/// optional whitespace, `;`.
 fn strip_precision_statements(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -1414,7 +1616,11 @@ fn preprocess(source: &str) -> Result<String, String> {
         .collect();
     let mut depth: i32 = 0;
     let mut seen_else: Vec<bool> = Vec::new();
+    // Per open #if group: has a branch been taken yet? An `#elif` is only
+    // evaluated (so only checked for undefined identifiers) when not.
+    let mut taken: Vec<bool> = Vec::new();
     let mut seen_anything = false;
+    let mut seen_tokens = false;
     for event in process(source, builder.finish()) {
         match event {
             Ok(Event::Token { token, masked }) => {
@@ -1428,6 +1634,7 @@ fn preprocess(source: &str) -> Result<String, String> {
                 } else {
                     if !text.trim().is_empty() {
                         seen_anything = true;
+                        seen_tokens = true;
                     }
                     out.push_str(text);
                 }
@@ -1442,8 +1649,15 @@ fn preprocess(source: &str) -> Result<String, String> {
                     "if" | "ifdef" | "ifndef" => {
                         depth += 1;
                         seen_else.push(false);
+                        // Inside an inactive region nothing is evaluated.
+                        taken.push(true);
                     }
                     "elif" | "else" => {
+                        if word == "else" {
+                            if let Some(t) = taken.last_mut() {
+                                *t = true;
+                            }
+                        }
                         if let Some(last) = seen_else.last_mut() {
                             if *last {
                                 errors.push(format!("#{word} after #else"));
@@ -1459,6 +1673,7 @@ fn preprocess(source: &str) -> Result<String, String> {
                     "endif" => {
                         depth -= 1;
                         seen_else.pop();
+                        taken.pop();
                         if !rest.is_empty() {
                             errors.push("tokens after #endif".to_string());
                         }
@@ -1481,6 +1696,13 @@ fn preprocess(source: &str) -> Result<String, String> {
                                 let after_name = clean.trim_start()[name.len()..].to_string();
                                 let norm = if after_name.starts_with('(') {
                                     let close = after_name.find(')').map_or(after_name.len(), |i| i + 1);
+                                    let mut seen_params = std::collections::HashSet::new();
+                                    for p in after_name[1..close.saturating_sub(1).max(1)].split(',') {
+                                        let p = p.trim();
+                                        if !p.is_empty() && !seen_params.insert(p.to_string()) {
+                                            errors.push(format!("'#define' : duplicate macro parameter '{p}'"));
+                                        }
+                                    }
                                     let params: String = after_name[..close].split_whitespace().collect();
                                     let body = after_name[close..].split_whitespace().collect::<Vec<_>>().join(" ");
                                     format!("{name}{params} {body}")
@@ -1498,16 +1720,42 @@ fn preprocess(source: &str) -> Result<String, String> {
                                 }
                             }
                         }
-                        // An `#elif` after a taken branch is not evaluated, and
-                        // which branch was taken is not known here, so only
-                        // `#if` is checked.
-                        // An `#elif` after a taken branch is not evaluated, and
-                        // which branch was taken is not known here, so its
-                        // identifiers are not checked (its syntax still is).
-                        "if" | "elif" => {
-                            if let Err(e) = eval_if(rest, &macros, &predefined, word == "if") {
-                                errors.push(format!("'#{word}' : {e}"));
+                        "if" => match eval_if(rest, &macros, &predefined, true) {
+                            Ok(v) => {
+                                if let Some(t) = taken.last_mut() {
+                                    *t = v != 0;
+                                }
                             }
+                            Err(e) => {
+                                errors.push(format!("'#if' : {e}"));
+                                if let Some(t) = taken.last_mut() {
+                                    *t = false;
+                                }
+                            }
+                        },
+                        "ifdef" | "ifndef" => {
+                            let defined = macros.contains_key(rest) || predefined.contains(rest);
+                            if let Some(t) = taken.last_mut() {
+                                *t = defined == (word == "ifdef");
+                            }
+                        }
+                        // An `#elif` after a taken branch is not evaluated; one
+                        // reached is, so its undefined identifiers are errors.
+                        "elif" => {
+                            let already = taken.last().copied().unwrap_or(true);
+                            match eval_if(rest, &macros, &predefined, !already) {
+                                Ok(v) => {
+                                    if !already && v != 0 {
+                                        if let Some(t) = taken.last_mut() {
+                                            *t = true;
+                                        }
+                                    }
+                                }
+                                Err(e) => errors.push(format!("'#elif' : {e}")),
+                            }
+                        }
+                        "extension" if seen_tokens => {
+                            errors.push("'#extension' must come before any non-preprocessor token".to_string());
                         }
                         "version" if seen_anything => {
                             errors.push("'#version' must be the first statement".to_string());
@@ -1566,7 +1814,7 @@ fn eval_if(
     macros: &std::collections::HashMap<String, String>,
     predefined: &std::collections::HashSet<String>,
     strict: bool,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     struct P<'a> {
         toks: Vec<String>,
         pos: usize,
@@ -1778,11 +2026,11 @@ fn eval_if(
         depth: 0,
         strict,
     };
-    p.ternary(true)?;
+    let value = p.ternary(true)?;
     if p.pos < p.toks.len() {
         return Err(format!("unexpected '{}'", p.toks[p.pos]));
     }
-    Ok(())
+    Ok(value)
 }
 
 /// Extensions this device's GLSL front end supports (each defines a macro of
@@ -2222,8 +2470,12 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         Err(e) => return CompileResult::Err(e),
     };
     let source = expanded.as_str();
-    if let Err(e) = TranslationUnit::parse_with_options(source, &parse_options) {
-        return CompileResult::Err(e.to_string());
+    let tu = match TranslationUnit::parse_with_options(source, &parse_options) {
+        Ok((tu, _, _)) => tu,
+        Err(e) => return CompileResult::Err(e.to_string()),
+    };
+    if let Some(msg) = super::glsl_check::check(&tu, stage) {
+        return CompileResult::Err(msg);
     }
     if let Some(msg) = check_es100_rules(source, stage) {
         return CompileResult::Err(msg);
@@ -3869,6 +4121,247 @@ mod derivative_tests {
         };
     }
 
+
+    #[test]
+    fn matrix_attributes_and_varyings_split_into_column_vectors() {
+        let vs = "attribute mat3 m;\nvarying mat3 v;\nvoid main() { v = m; gl_Position = vec4(m[0], 1.0); }\n";
+        let out = rewrite_to_core_profile(vs, ShaderStage::Vertex);
+        assert!(out.contains("c3d_m3_m_0") && out.contains("c3d_m3_m_2"), "{out}");
+        assert!(out.contains("c3d_matrix_main"), "{out}");
+        assert!(!out.contains("attribute mat3"), "{out}");
+        let fs = "precision mediump float;\nvarying mat3 v;\nvoid main() { gl_FragColor = vec4(v[1], 1.0); }\n";
+        let out = rewrite_to_core_profile(fs, ShaderStage::Fragment);
+        assert!(out.contains("v = mat3(c3d_m3_v_0"), "{out}");
+    }
+
+    #[test]
+    fn matrix_column_names_decode() {
+        assert_eq!(decode_matrix_column("c3d_m4_a_in0_2"), Some(("a_in0", 4, 2)));
+        assert_eq!(decode_matrix_column("c3d_m2_m_1"), Some(("m", 2, 1)));
+        assert_eq!(decode_matrix_column("c3d_m2_m_2"), None);
+        assert_eq!(decode_matrix_column("position"), None);
+    }
+
+    /// Runs every dEQP-GLES2 shader case that needs no template expansion
+    /// (`${DECLARATIONS}` and friends) through [`compile`] and compares
+    /// against the file's own expectation: `expect compile_fail` must be
+    /// rejected, a case with no expectation must compile. Reads the cases
+    /// from `$DEQP_SHADER_DIR` (the `data/gles2/shaders` directory of a
+    /// dEQP checkout); `$DEQP_SHADER_FILTER` narrows it to file names
+    /// containing that text. Ignored by default: it needs the dEQP tree.
+    #[test]
+    #[ignore]
+    fn deqp_shader_corpus() {
+        let dir = std::env::var("DEQP_SHADER_DIR").expect("set DEQP_SHADER_DIR");
+        let filter = std::env::var("DEQP_SHADER_FILTER").unwrap_or_default();
+        let mut wrongly_accepted = Vec::new();
+        let mut wrongly_rejected = Vec::new();
+        let (mut checked, mut agreed) = (0, 0);
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "test"))
+            .filter(|p| p.to_string_lossy().contains(&filter))
+            .collect();
+        files.sort();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let file = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let mut name = String::new();
+            let mut expect = String::new();
+            let mut blocks: Vec<(String, String)> = Vec::new();
+            let mut open: Option<(String, String)> = None;
+            let mut decls = String::new();
+            let mut in_values = false;
+            let mut values_text = String::new();
+            let mut depth = 0i32;
+            for line in text.lines() {
+                let l = line.trim();
+                if in_values {
+                    values_text.push_str(l);
+                    values_text.push('\n');
+                    depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+                    if depth <= 0 {
+                        in_values = false;
+                        // `input float in0 = [...]; output vec2 out0 = ...;`:
+                        // inputs and uniforms become uniforms (valid in both
+                        // stages), outputs plain globals.
+                        let inner = values_text.trim().trim_start_matches("values").trim();
+                        let inner = inner.trim_start_matches('{').trim_end_matches('}');
+                        for stmt in inner.split(';') {
+                            let stmt = stmt.trim();
+                            let Some((kind, rest)) = stmt.split_once(' ') else { continue };
+                            let decl = rest.split('=').next().unwrap_or("").trim();
+                            if decl.contains('.') {
+                                continue; // a struct member's value, not a declaration
+                            }
+                            match kind {
+                                "input" | "uniform" => decls.push_str(&format!("uniform {decl};\n")),
+                                "output" => decls.push_str(&format!("{decl};\n")),
+                                _ => {}
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if l.starts_with("values") {
+                    values_text.clear();
+                    values_text.push_str(l);
+                    values_text.push('\n');
+                    depth = l.matches('{').count() as i32 - l.matches('}').count() as i32;
+                    // A bare `values` on its own line is followed by `{`.
+                    in_values = depth > 0 || l == "values";
+                    if !in_values {
+                        let inner = l.trim_start_matches("values").trim();
+                        let inner = inner.trim_start_matches('{').trim_end_matches('}');
+                        for stmt in inner.split(';') {
+                            let stmt = stmt.trim();
+                            let Some((kind, rest)) = stmt.split_once(' ') else { continue };
+                            let decl = rest.split('=').next().unwrap_or("").trim();
+                            if decl.contains('.') {
+                                continue; // a struct member's value, not a declaration
+                            }
+                            match kind {
+                                "input" | "uniform" => decls.push_str(&format!("uniform {decl};\n")),
+                                "output" => decls.push_str(&format!("{decl};\n")),
+                                _ => {}
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some((kind, body)) = open.as_mut() {
+                    if l == "\"\"" {
+                        blocks.push((kind.clone(), std::mem::take(body)));
+                        open = None;
+                    } else {
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                    continue;
+                }
+                if let Some(n) = l.strip_prefix("case ") {
+                    name = n.trim().to_string();
+                    expect.clear();
+                    blocks.clear();
+                    decls.clear();
+                } else if let Some(e) = l.strip_prefix("expect ") {
+                    expect = e.trim().to_string();
+                } else if let Some(k) = ["both", "vertex", "fragment"]
+                    .into_iter()
+                    .find(|k| l == format!("{k} \"\"").as_str())
+                {
+                    open = Some((k.to_string(), String::new()));
+                } else if l == "end" && !name.is_empty() {
+                    let stages = blocks.iter().flat_map(|(k, src)| match k.as_str() {
+                        "both" => vec![("vertex", src), ("fragment", src)],
+                        k => vec![(if k == "vertex" { "vertex" } else { "fragment" }, src)],
+                    });
+                    let expand = |src: &str, vertex: bool| -> String {
+                        let (pos, out) = if vertex {
+                            ("gl_Position", "gl_Position = dEQP_Position;")
+                        } else {
+                            ("gl_FragColor", "gl_FragColor = vec4(1.0);")
+                        };
+                        let head = if vertex { "attribute highp vec4 dEQP_Position;\n" } else { "" };
+                        src.replace("${POSITION_FRAG_COLOR}", pos)
+                            .replace("${DECLARATIONS}", &format!("{head}{decls}"))
+                            .replace("${VERTEX_DECLARATIONS}", &format!("{head}{decls}"))
+                            .replace("${FRAGMENT_DECLARATIONS}", &decls)
+                            .replace("${SETUP}", "")
+                            .replace("${OUTPUT}", out)
+                            .replace("${VERTEX_OUTPUT}", out)
+                            .replace("${FRAGMENT_OUTPUT}", out)
+                    };
+                    let templated = false;
+                    if !templated && (expect == "compile_fail" || expect.is_empty()) && !blocks.is_empty() {
+                        // A case with a `both` block is judged per stage; one with
+                        // separate vertex and fragment blocks is judged as a pair.
+                        let paired = blocks.iter().all(|(k, _)| k != "both");
+                        let mut first_error = String::new();
+                        let results: Vec<(&str, bool)> = stages
+                            .map(|(stage, src)| {
+                                let st = if stage == "vertex" {
+                                    ShaderStage::Vertex
+                                } else {
+                                    ShaderStage::Fragment
+                                };
+                                let src = expand(src, stage == "vertex");
+                                let r = compile(&src, st);
+                                if let CompileResult::Err(e) = &r {
+                                    if first_error.is_empty() {
+                                        first_error = e.lines().next().unwrap_or("").chars().take(110).collect();
+                                    }
+                                }
+                                (stage, matches!(r, CompileResult::Ok(_)))
+                            })
+                            .collect();
+                        let fails = expect == "compile_fail";
+                        let ok = if paired {
+                            results.iter().all(|r| r.1) != fails
+                        } else {
+                            results.iter().all(|r| r.1 != fails)
+                        };
+                        checked += 1;
+                        if ok {
+                            agreed += 1;
+                        } else if fails {
+                            wrongly_accepted.push(format!("{file}.{name}"));
+                        } else {
+                            wrongly_rejected.push(format!("{file}.{name}  <- {first_error}"));
+                        }
+                    }
+                    name.clear();
+                }
+            }
+        }
+        println!("agreed {agreed} of {checked}");
+        println!("WRONGLY ACCEPTED ({}):", wrongly_accepted.len());
+        for n in &wrongly_accepted {
+            println!("  {n}");
+        }
+        println!("WRONGLY REJECTED ({}):", wrongly_rejected.len());
+        for n in &wrongly_rejected {
+            println!("  {n}");
+        }
+    }
+
+    /// Compiles every shader file named (one path per line) in
+    /// `$SHADER_FILE_LIST`, stage from the extension, and reports those
+    /// rejected -- a guard against the semantic checks rejecting real
+    /// shaders. Ignored by default: it needs a list of files.
+    #[test]
+    #[ignore]
+    fn shader_file_list_compiles() {
+        let list = std::fs::read_to_string(std::env::var("SHADER_FILE_LIST").expect("set SHADER_FILE_LIST")).unwrap();
+        let (mut ok, mut bad) = (0, 0);
+        for path in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let stage = if path.ends_with(".vert") || path.ends_with(".vsh") || path.ends_with(".vs") {
+                ShaderStage::Vertex
+            } else {
+                ShaderStage::Fragment
+            };
+            let Ok(src) = std::fs::read_to_string(path) else { continue };
+            match compile(&src, stage) {
+                CompileResult::Ok(_) => ok += 1,
+                CompileResult::Err(e) => {
+                    bad += 1;
+                    println!("REJECTED {path}: {}", e.lines().next().unwrap_or(""));
+                }
+            }
+        }
+        println!("compiled {ok}, rejected {bad}");
+    }
+
+    #[test]
+    #[ignore]
+    fn print_rewritten_file() {
+        let path = std::env::var("SHADER_FILE").expect("set SHADER_FILE");
+        let src = std::fs::read_to_string(&path).unwrap();
+        let stage = if path.ends_with(".vert") { ShaderStage::Vertex } else { ShaderStage::Fragment };
+        println!("{}", rewrite_to_core_profile(&src, stage));
+    }
 }
 
 

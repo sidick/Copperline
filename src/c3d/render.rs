@@ -11261,10 +11261,30 @@ impl Renderer {
                     if let (Some(glsl::CompileResult::Ok(vs)), Some(glsl::CompileResult::Ok(fs))) =
                         (&vs_slot.compiled, &fs_slot.compiled)
                     {
-                        let mut attrib_entries = vertex_shader_inputs_typed(vs);
+                        // A matrix attribute arrives as one vector input per
+                        // column (see `glsl::split_matrix_interface`); it is
+                        // reflected as a single `matN` entry occupying `cols`
+                        // consecutive locations, like GL.
+                        let mut attrib_entries: Vec<(String, u32, u32, u32)> = Vec::new();
+                        for (name, location, gl_type) in vertex_shader_inputs_typed(vs) {
+                            match glsl::decode_matrix_column(&name) {
+                                Some((base, cols, 0)) => attrib_entries.push((
+                                    base.to_string(),
+                                    location,
+                                    match cols {
+                                        2 => GL_FLOAT_MAT2,
+                                        3 => GL_FLOAT_MAT3,
+                                        _ => GL_FLOAT_MAT4,
+                                    },
+                                    cols,
+                                )),
+                                Some(_) => {}
+                                None => attrib_entries.push((name, location, gl_type, 1)),
+                            }
+                        }
                         // `glBindAttribLocation` takes effect at link: a bound
                         // name gets its location, every other attribute the
-                        // lowest free one in declaration order.
+                        // lowest free run of locations in declaration order.
                         let bound = self
                             .programs
                             .get(&(namespace, program))
@@ -11272,20 +11292,27 @@ impl Renderer {
                             .unwrap_or_default();
                         let mut used: std::collections::BTreeSet<u32> = attrib_entries
                             .iter()
-                            .filter_map(|(n, _, _)| bound.get(n).copied())
+                            .filter_map(|(n, _, _, cols)| {
+                                bound.get(n).map(|&b| (b..b + cols).collect::<Vec<_>>())
+                            })
+                            .flatten()
                             .collect();
                         let mut next = 0u32;
-                        for (name, location, _) in attrib_entries.iter_mut() {
+                        for (name, location, _, cols) in attrib_entries.iter_mut() {
                             if let Some(&b) = bound.get(name.as_str()) {
                                 *location = b;
                             } else {
-                                while used.contains(&next) {
+                                while (next..next + *cols).any(|l| used.contains(&l)) {
                                     next += 1;
                                 }
                                 *location = next;
-                                used.insert(next);
+                                used.extend(next..next + *cols);
                             }
                         }
+                        let attrib_entries: Vec<(String, u32, u32)> = attrib_entries
+                            .into_iter()
+                            .map(|(n, l, t, _)| (n, l, t))
+                            .collect();
                         attrib_count = attrib_entries.len() as u32;
                         let (uniform_entries, bindings) = compute_uniform_interface(vs, fs);
                         interface = attrib_entries
@@ -12074,10 +12101,17 @@ impl Renderer {
         let mut layouts = Vec::with_capacity(inputs.len());
         let mut gpu_buffers = Vec::with_capacity(inputs.len());
         for (shader_location, (name, naga_location, gl_type)) in inputs.iter().enumerate() {
+            // One column of a matrix attribute sits `k` locations after
+            // the matrix's own (see `glsl::split_matrix_interface`).
+            let (lookup_name, column) = match glsl::decode_matrix_column(name) {
+                Some((base, _, k)) => (base, k),
+                None => (name.as_str(), 0),
+            };
             let attrib_index = bound_attrib_locations
-                .get(name)
+                .get(lookup_name)
                 .copied()
-                .unwrap_or(*naga_location);
+                .unwrap_or(*naga_location - column)
+                + column;
             let attrib = state.vertex_attrib(attrib_index);
             let pointer = attrib
                 .filter(|a| a.enabled)
@@ -16818,6 +16852,80 @@ mod tests {
             return; // no adapter
         };
         assert_eq!(&got[0..4], &[255, 0, 0, 9], "{got:?}");
+    }
+
+    /// A `mat2` attribute (two consecutive locations, here fed by constant
+    /// values for locations 1 and 2) travelling through a `mat2` varying
+    /// to the fragment shader: neither can be a matrix in WGSL, so both are
+    /// split into column vectors. The pixel is the matrix's four elements.
+    #[test]
+    fn draw_prog_carries_a_mat2_attribute_through_a_mat2_varying() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        let vs = b"attribute vec4 position;\nattribute mat2 m;\nvarying mat2 v_m;\nvoid main() { gl_Position = position; v_m = m; }\n";
+        let fs = b"precision mediump float;\nvarying mat2 v_m;\nvoid main() { gl_FragColor = vec4(v_m[0][0], v_m[0][1], v_m[1][0], v_m[1][1]); }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,   1.0, -1.0, 0.0, 1.0,   -1.0, 1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,   1.0,  1.0, 0.0, 1.0,   -1.0, 1.0, 0.0, 1.0,
+        ];
+        let vert_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_verts, a_out) = (0x1000u32, 0x1100u32, 0x2000u32, 0x6000u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs);
+        mem.write(MemLoc::Aperture(a_fs), fs);
+        mem.write(MemLoc::Aperture(a_verts), &vert_bytes);
+
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 2, 2, 8, 5, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            // `m` is the second attribute: locations 1 (column 0) and 2.
+            cmd(
+                proto::OP_VERTEX_ATTRIB_CONSTANT,
+                &[1, 0.25f32.to_bits(), 0.5f32.to_bits(), 0, 0],
+            ),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_CONSTANT,
+                &[2, 0.75f32.to_bits(), 1.0f32.to_bits(), 0, 0],
+            ),
+            cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
+            cmd(proto::OP_READ_PIXELS, &[0, 0, 1, 1, 5, 4, 0, a_out, 4]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        let px = mem.read(MemLoc::Aperture(a_out), 4).unwrap().to_vec();
+        // A8R8G8B8, big-endian: A, R, G, B.
+        let want = [255i32, 64, 128, 191];
+        for (g, w) in px.iter().zip(want) {
+            assert!((*g as i32 - w).abs() <= 2, "pixel {px:?}, wanted about {want:?}");
+        }
     }
 
     /// `STENCIL_TEST` must actually gate a *later*, unrelated draw's

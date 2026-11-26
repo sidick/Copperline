@@ -42,6 +42,11 @@ pub mod render;
 #[cfg(feature = "c3d")]
 pub mod glsl;
 
+/// Semantic checks over `glsl`'s parsed GLSL ES 1.00 (typing, scoping,
+/// constant expressions, function rules) that the grammar alone accepts.
+#[cfg(feature = "c3d")]
+pub mod glsl_check;
+
 /// The board itself -- autoconfig, register decode, the doorbell path --
 /// gated with `render` since it is meaningless without a renderer to
 /// drive.
