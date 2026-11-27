@@ -3235,6 +3235,161 @@ fn remap_gl_position_z(
     );
 }
 
+/// Multiplies the rgb of every colour output of the fragment entry point by
+/// `scale`. Used for a blend whose source and destination factors name
+/// `CONSTANT_COLOR` and `CONSTANT_ALPHA` (in either order): wgpu has one
+/// blend constant, so the source factor is applied here, to the fragment's
+/// output, and the pipeline's blend uses `One` for the source.
+pub fn apply_fragment_color_scale(module: &mut naga::Module, scale: [f32; 3]) {
+    let types = &module.types;
+    let Some(ep) = module
+        .entry_points
+        .iter_mut()
+        .find(|e| e.stage == naga::ShaderStage::Fragment)
+    else {
+        return;
+    };
+    let func = &mut ep.function;
+    let Some(result) = &func.result else {
+        return;
+    };
+    let result_ty = result.ty;
+    let naga::TypeInner::Struct { members, .. } = &types[result_ty].inner else {
+        return;
+    };
+    let colour_members: Vec<(usize, naga::Handle<naga::Type>)> = members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m.binding, Some(naga::Binding::Location { .. })))
+        .map(|(i, m)| (i, m.ty))
+        .collect();
+    let Some(ret_handle) = find_return_value(&func.body) else {
+        return;
+    };
+    let naga::Expression::Compose { ty: compose_ty, components } = &func.expressions[ret_handle]
+    else {
+        return;
+    };
+    if *compose_ty != result_ty {
+        return;
+    }
+    let components = components.clone();
+    let mut new_components = components.clone();
+    let mut first_new = None;
+    for (idx, vec_ty) in colour_members {
+        let Some(&orig) = components.get(idx) else { continue };
+        if !matches!(
+            types[vec_ty].inner,
+            naga::TypeInner::Vector { size: naga::VectorSize::Quad, scalar }
+                if scalar.kind == naga::ScalarKind::Float
+        ) {
+            continue;
+        }
+        let mut lanes = Vec::with_capacity(4);
+        for lane in 0..4u32 {
+            let c = func.expressions.append(
+                naga::Expression::AccessIndex { base: orig, index: lane },
+                naga::Span::UNDEFINED,
+            );
+            first_new.get_or_insert(c);
+            if lane == 3 {
+                lanes.push(c);
+                continue;
+            }
+            let k = func.expressions.append(
+                naga::Expression::Literal(naga::Literal::F32(scale[lane as usize])),
+                naga::Span::UNDEFINED,
+            );
+            lanes.push(func.expressions.append(
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: c,
+                    right: k,
+                },
+                naga::Span::UNDEFINED,
+            ));
+        }
+        new_components[idx] = func.expressions.append(
+            naga::Expression::Compose { ty: vec_ty, components: lanes },
+            naga::Span::UNDEFINED,
+        );
+    }
+    let Some(first) = first_new else { return };
+    let new_ret = func.expressions.append(
+        naga::Expression::Compose { ty: result_ty, components: new_components },
+        naga::Span::UNDEFINED,
+    );
+    // Literals are always in scope; an `Emit` over them is rejected, so
+    // emit only the non-literal expressions between `first` and the end.
+    let emit_handles: Vec<naga::Handle<naga::Expression>> = func
+        .expressions
+        .iter()
+        .filter(|(h, e)| {
+            h.index() >= first.index() && !matches!(e, naga::Expression::Literal(_))
+        })
+        .map(|(h, _)| h)
+        .collect();
+    let mut emits = Vec::new();
+    let mut i = 0;
+    while i < emit_handles.len() {
+        let start = emit_handles[i];
+        let mut end = start;
+        while i + 1 < emit_handles.len() && emit_handles[i + 1].index() == end.index() + 1 {
+            i += 1;
+            end = emit_handles[i];
+        }
+        emits.push(naga::Statement::Emit(naga::Range::new_from_bounds(start, end)));
+        i += 1;
+    }
+    replace_return_value_with(&mut func.body, ret_handle, new_ret, emits);
+}
+
+/// Like [`replace_return_value`], inserting several statements.
+fn replace_return_value_with(
+    block: &mut naga::Block,
+    old: naga::Handle<naga::Expression>,
+    new: naga::Handle<naga::Expression>,
+    before: Vec<naga::Statement>,
+) -> bool {
+    for i in 0..block.len() {
+        if matches!(block[i], naga::Statement::Return { value: Some(h) } if h == old) {
+            block[i] = naga::Statement::Return { value: Some(new) };
+            block.splice(i..i, naga::Block::from_vec(before));
+            return true;
+        }
+        match &mut block[i] {
+            naga::Statement::Block(inner) => {
+                if replace_return_value_with(inner, old, new, before.clone()) {
+                    return true;
+                }
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                if replace_return_value_with(accept, old, new, before.clone())
+                    || replace_return_value_with(reject, old, new, before.clone())
+                {
+                    return true;
+                }
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases {
+                    if replace_return_value_with(&mut case.body, old, new, before.clone()) {
+                        return true;
+                    }
+                }
+            }
+            naga::Statement::Loop { body, continuing, .. } => {
+                if replace_return_value_with(body, old, new, before.clone())
+                    || replace_return_value_with(continuing, old, new, before.clone())
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Confirms `orig_handle` is the plain `Load` of `gl_Position` this
 /// function expects (defensive -- naga's synthesized wrapper always
 /// produces exactly this shape in practice).

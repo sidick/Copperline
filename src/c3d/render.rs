@@ -8369,15 +8369,15 @@ impl Renderer {
         // CONSTANT_ALPHA is (a, a, a, a) in the RGB blend. When the RGB
         // factors use CONSTANT_ALPHA and never CONSTANT_COLOR, feed wgpu
         // alpha in the colour channels; the alpha blend only reads `a`.
-        // A draw mixing both in one RGB blend cannot be expressed with one
-        // constant and keeps the colour value.
+        // A mix of both is split by `constant_source_scale`, which moves
+        // the source factor into the shader, leaving one kind here.
         let is_alpha = |f: BlendFactor| {
             matches!(f, BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha)
         };
         let is_color = |f: BlendFactor| {
             matches!(f, BlendFactor::ConstantColor | BlendFactor::OneMinusConstantColor)
         };
-        let (s, d) = (state.raster.blend_src_rgb, state.raster.blend_dst_rgb);
+        let (s, d) = (Self::effective_src_rgb(state), state.raster.blend_dst_rgb);
         if (is_alpha(s) || is_alpha(d)) && !is_color(s) && !is_color(d) {
             (r, g, b) = (a, a, a);
         }
@@ -8386,6 +8386,43 @@ impl Renderer {
             g: g as f64,
             b: b as f64,
             a: a as f64,
+        }
+    }
+
+    /// For a blend whose RGB source and destination factors are
+    /// `CONSTANT_COLOR`-kind and `CONSTANT_ALPHA`-kind (either order), the
+    /// source factor's value, to multiply into the fragment colour; `None`
+    /// when one constant suffices.
+    fn constant_source_scale(state: &State) -> Option<[f32; 3]> {
+        if !state.enables.blend {
+            return None;
+        }
+        let kind = |f: BlendFactor| match f {
+            BlendFactor::ConstantColor | BlendFactor::OneMinusConstantColor => Some(false),
+            BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha => Some(true),
+            _ => None,
+        };
+        let (s, d) = (state.raster.blend_src_rgb, state.raster.blend_dst_rgb);
+        match (kind(s), kind(d)) {
+            (Some(a), Some(b)) if a != b => {}
+            _ => return None,
+        }
+        let [r, g, b, a] = state.raster.blend_color.map(|c| c.clamp(0.0, 1.0));
+        Some(match s {
+            BlendFactor::ConstantColor => [r, g, b],
+            BlendFactor::OneMinusConstantColor => [1.0 - r, 1.0 - g, 1.0 - b],
+            BlendFactor::ConstantAlpha => [a, a, a],
+            _ => [1.0 - a, 1.0 - a, 1.0 - a],
+        })
+    }
+
+    /// The RGB source factor the pipeline blends with: `One` when
+    /// [`Self::constant_source_scale`] applied it in the shader.
+    fn effective_src_rgb(state: &State) -> BlendFactor {
+        if Self::constant_source_scale(state).is_some() {
+            BlendFactor::One
+        } else {
+            state.raster.blend_src_rgb
         }
     }
 
@@ -12039,6 +12076,9 @@ impl Renderer {
             (vs_module, fs_module)
         };
         glsl::align_varyings(&vs_module, &mut fs_module);
+        if let Some(scale) = Self::constant_source_scale(state) {
+            glsl::apply_fragment_color_scale(&mut fs_module, scale);
+        }
         // G10, `CLIP_CONTROL`: applied to this fresh per-draw clone, not
         // the cached compiled module -- see `glsl::apply_clip_control_
         // remap`'s own doc comment for why (the mode can change between
@@ -12842,7 +12882,7 @@ impl Renderer {
             Some(wgpu::BlendState {
                 color: blend_component_for(
                     BlendEquationKey::from(state.raster.blend_equation).to_wgpu(),
-                    BlendFactorKey::from(state.raster.blend_src_rgb).to_wgpu(),
+                    BlendFactorKey::from(Self::effective_src_rgb(state)).to_wgpu(),
                     BlendFactorKey::from(state.raster.blend_dst_rgb).to_wgpu(),
                 ),
                 alpha: blend_component_for(
@@ -17096,6 +17136,77 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         let want = [255i32, 0, 26, 77];
         for (g, w) in px.iter().zip(want) {
             assert!((*g as i32 - w).abs() <= 2, "pixel {px:?}, wanted about {want:?}");
+        }
+    }
+
+    /// A blend whose source factor is `CONSTANT_COLOR` and destination factor
+    /// `CONSTANT_ALPHA` needs two different constants; the source side is
+    /// applied in the shader. `src * (0.2, 0.4, 0.6) - dst * 0.8` with a white
+    /// source over a `0.1` grey destination is `(0.12, 0.32, 0.52)`.
+    #[test]
+    fn a_blend_mixing_constant_color_and_constant_alpha_applies_both() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_BLEND: u32 = 0x0BE2;
+        let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,   1.0, -1.0, 0.0, 1.0,   -1.0, 1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,   1.0,  1.0, 0.0, 1.0,   -1.0, 1.0, 0.0, 1.0,
+        ];
+        let vert_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_verts, a_out) = (0x1000u32, 0x1100u32, 0x2000u32, 0x6000u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs);
+        mem.write(MemLoc::Aperture(a_fs), fs);
+        mem.write(MemLoc::Aperture(a_verts), &vert_bytes);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 2, 2, 8, 5, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[0.1, 0.1, 0.1, 1.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
+            cmd(proto::OP_ENABLE, &[GL_BLEND]),
+            cmd(proto::OP_BLEND_EQUATION, &[0x800A]),
+            cmd(proto::OP_BLEND_FUNC, &[0x8001, 0x8003]),
+            cmd_f32(proto::OP_BLEND_COLOR, &[0.2, 0.4, 0.6, 0.8]),
+            cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
+            cmd(proto::OP_READ_PIXELS, &[0, 0, 1, 1, 5, 4, 0, a_out, 4]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        let px = mem.read(MemLoc::Aperture(a_out), 4).unwrap().to_vec();
+        // A8R8G8B8, big-endian: A, R, G, B. Alpha is 1.0 * 0.8 - 1.0 * 0.8.
+        let want = [0i32, 31, 82, 133];
+        for (g, w) in px.iter().zip(want) {
+            assert!((*g as i32 - w).abs() <= 3, "pixel {px:?}, wanted about {want:?}");
         }
     }
 
