@@ -150,12 +150,13 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
     out = add_matrix_comp_mult(&out);
     out = lower_unsupported_constructs(&out, stage);
     out = inject_attribute_locations(&out);
-    out = rewrite_sampler_params(&out);
     if stage == ShaderStage::Vertex {
         out = vertex_lookups_use_lod_zero(&out);
     }
     out = split_uniform_declarators(&out);
     out = flatten_struct_uniforms(&out);
+    // After the struct flattening, which adds sampler parameters of its own.
+    out = rewrite_sampler_params(&out);
     out = widen_uniform_arrays(&out);
     for (name, replacement, ctor) in [
         ("texture2D", "texture", "sampler2D"),
@@ -2455,8 +2456,12 @@ fn parse_structs(source: &str) -> std::collections::HashMap<String, StructDef> {
             if toks.len() < 2 {
                 continue;
             }
-            let ty = toks[0].to_string();
-            let rest = toks[1..].join("");
+            let skip = usize::from(matches!(toks[0], "lowp" | "mediump" | "highp"));
+            if toks.len() < skip + 2 {
+                continue;
+            }
+            let ty = toks[skip].to_string();
+            let rest = toks[skip + 1..].join("");
             for one in rest.split(',') {
                 let (mname, len) = match one.split_once('[') {
                     Some((n, l)) => (n, l.trim_end_matches(']').parse::<u32>().ok()),
@@ -2534,6 +2539,153 @@ fn replace_access_path(source: &str, access: &str, leaf: &str) -> String {
         let ch_len = source[i..].chars().next().map_or(1, |c| c.len_utf8());
         out.push_str(&source[i..i + ch_len]);
         i += ch_len;
+    }
+    out
+}
+
+/// A function parameter of struct type with sampler members passes those
+/// samplers as extra trailing sampler parameters named like the uniform
+/// leaves (`c3d_s__<param>__<member>`), so a use of `p.member` in the body
+/// and a call passing a struct variable `v` (leaves `c3d_s__v__<member>`)
+/// both resolve to the same names a struct uniform's samplers have.
+fn expand_sampler_struct_params(
+    source: &str,
+    defs: &std::collections::HashMap<String, StructDef>,
+) -> String {
+    let members_of = |ty: &str| -> Vec<(String, String)> {
+        defs.get(ty)
+            .map(|m| {
+                m.iter()
+                    .filter(|(t, _, len)| {
+                        len.is_none() && matches!(t.as_str(), "sampler2D" | "samplerCube")
+                    })
+                    .map(|(t, n, _)| (t.clone(), n.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Definitions and prototypes at brace depth 0.
+    let mut out = String::with_capacity(source.len() + 128);
+    let mut funcs: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+    let b = source.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    while i < b.len() {
+        match b[i] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && is_ident_char(b[i]) && (i == 0 || !is_ident_char(b[i - 1])) {
+            let end = i + b[i..].iter().take_while(|&&c| is_ident_char(c)).count();
+            let name = &source[i..end];
+            let after = source[end..].trim_start();
+            if after.starts_with('(') {
+                let open = source.len() - after.len();
+                if let Some(close) = matching_paren(source, open) {
+                    let list = &source[open + 1..close - 1];
+                    let mut structs = Vec::new();
+                    let mut extra = String::new();
+                    for (idx, (s, e)) in split_top_level(list).into_iter().enumerate() {
+                        let words: Vec<&str> = list[s..e].split_whitespace().collect();
+                        let [.., ty, pname] = words.as_slice() else { continue };
+                        let members = members_of(ty);
+                        if members.is_empty() {
+                            continue;
+                        }
+                        structs.push((idx, ty.to_string()));
+                        for (mty, mname) in &members {
+                            extra.push_str(&format!(", {mty} c3d_s__{pname}__{mname}"));
+                        }
+                    }
+                    if !structs.is_empty() {
+                        funcs.push((name.to_string(), structs));
+                        out.push_str(&source[i..close - 1]);
+                        out.push_str(&extra);
+                        out.push(')');
+                        // A definition's body sees each struct parameter's
+                        // samplers under the new names.
+                        let tail = &source[close..];
+                        let t = tail.trim_start();
+                        if t.starts_with('{') {
+                            let body_open = close + (tail.len() - t.len());
+                            let mut d = 0i32;
+                            let mut body_end = source.len();
+                            for (k, c) in source.bytes().enumerate().skip(body_open) {
+                                match c {
+                                    b'{' => d += 1,
+                                    b'}' => {
+                                        d -= 1;
+                                        if d == 0 {
+                                            body_end = k + 1;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let mut body = source[close..body_end].to_string();
+                            for (s, e) in split_top_level(list) {
+                                let words: Vec<&str> = list[s..e].split_whitespace().collect();
+                                let [.., ty, pname] = words.as_slice() else { continue };
+                                for (_, mname) in members_of(ty) {
+                                    body = replace_access_path(
+                                        &body,
+                                        &format!("{pname}.{mname}"),
+                                        &format!("c3d_s__{pname}__{mname}"),
+                                    );
+                                }
+                            }
+                            out.push_str(&body);
+                            i = body_end;
+                        } else {
+                            i = close;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = source[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&source[i..i + ch_len]);
+        i += ch_len;
+    }
+    // Calls pass the struct variable's samplers after the other arguments.
+    for (fname, structs) in &funcs {
+        let mut next = String::with_capacity(out.len() + 64);
+        let mut rest = out.as_str();
+        while let Some(at) = find_word(rest, fname) {
+            let after = &rest[at + fname.len()..];
+            let t = after.trim_start();
+            if !t.starts_with('(') {
+                next.push_str(&rest[..at + fname.len()]);
+                rest = after;
+                continue;
+            }
+            let open_in_rest = rest.len() - t.len();
+            let Some(close) = matching_paren(rest, open_in_rest) else {
+                break;
+            };
+            let list = &rest[open_in_rest + 1..close - 1];
+            let args = split_top_level(list);
+            let mut extra = String::new();
+            for (idx, ty) in structs {
+                let Some(&(s, e)) = args.get(*idx) else { continue };
+                let arg = list[s..e].trim();
+                if arg.is_empty() || !arg.bytes().all(is_ident_char) {
+                    continue;
+                }
+                for (_, mname) in members_of(ty) {
+                    extra.push_str(&format!(", c3d_s__{arg}__{mname}"));
+                }
+            }
+            next.push_str(&rest[..close - 1]);
+            next.push_str(&extra);
+            next.push(')');
+            rest = &rest[close..];
+        }
+        next.push_str(rest);
+        out = next;
     }
     out
 }
@@ -2666,6 +2818,7 @@ fn flatten_struct_uniforms(source: &str) -> String {
         for (access, leaf) in &sampler_leaves {
             out = replace_access_path(&out, access, leaf);
         }
+        out = expand_sampler_struct_params(&out, &defs);
         out = strip_struct_sampler_members(&out);
     }
     // Rename the user's `main` and wrap it.
@@ -4043,6 +4196,16 @@ mod tests {
         assert!(!out.contains("s.b.a"), "{out}");
         let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
             panic!("a struct uniform with a sampler member must compile: {out}");
+        };
+    }
+
+    #[test]
+    fn a_struct_with_a_sampler_can_be_passed_to_a_function() {
+        let fs = "precision mediump float;\nstruct S { sampler2D source; vec2 off; };\nvec4 fun(S p, vec2 uv) { return texture2D(p.source, uv + p.off); }\nvec4 outer(S q) { return fun(q, vec2(0.5)); }\nuniform S s;\nvoid main() { gl_FragColor = outer(s); }\n";
+        let out = rewrite_to_core_profile(fs, ShaderStage::Fragment);
+        assert!(out.contains("c3d_s__p__source"), "{out}");
+        let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
+            panic!("a struct holding a sampler must be passable to a function: {out}");
         };
     }
 
