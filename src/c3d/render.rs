@@ -12089,7 +12089,9 @@ impl Renderer {
                 let bias = state
                     .texture_units
                     .get(unit as usize)
-                    .and_then(|u| state.texture(u.bound_texture))
+                    .and_then(|u| {
+                        state.texture(if u.bound_texture != 0 { u.bound_texture } else { u.bound_cube })
+                    })
                     .map(|t| t.lod_bias)
                     .unwrap_or(0.0);
                 Some((binding, bias))
@@ -12400,10 +12402,12 @@ impl Renderer {
                     .get(&(base_loc + elem))
                     .copied()
                     .unwrap_or(0);
+                // A sampler reads the unit's binding for its own target: a
+                // `samplerCube` the cube slot, a `sampler2D` the 2D slot.
                 let texture_id = state
                     .texture_units
                     .get(unit as usize)
-                    .map(|u| u.bound_texture)
+                    .map(|u| if want_kind == TexKind::Flat { u.bound_texture } else { u.bound_cube })
                     .unwrap_or(0);
                 // A `samplerCube` uniform reading a unit bound to a 2D
                 // texture (or vice versa) is `GL_INVALID_OPERATION` and
@@ -22326,6 +22330,88 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             seam[0] > 20 && seam[1] > 20,
             "seam direction should blend red and green across the +X/+Y edge, got {seam:?}"
         );
+    }
+
+    /// A cube map redefined at a new (non-power-of-two) size, after an
+    /// earlier definition at another size, must sample the new pixels.
+    /// (dEQP's texture-completeness cases reuse the default cube texture.)
+    #[test]
+    fn a_cube_map_redefined_at_a_new_size_samples_the_new_image() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const RGBA8: u32 = 0;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"precision mediump float;\nuniform samplerCube cube;\nvoid main() { gl_FragColor = textureCube(cube, vec3(1.0, 0.0, 0.0)); }\n";
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+        let (a_vs, a_fs, a_verts, a_big, a_small) = (0x1000u32, 0x1100u32, 0x2000u32, 0x3000u32, 0x7000u32);
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+        let red = [255u8, 0, 0, 255].repeat(8 * 8);
+        let blue = [0u8, 0, 255, 255].repeat(5 * 5);
+        mem.write(MemLoc::Aperture(a_big), &red);
+        mem.write(MemLoc::Aperture(a_small), &blue);
+        let iface = 0x5200u32;
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let link = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_PROGRAM_INTERFACE, &[1, iface, 512]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &link);
+        let [cube_loc, _] = program_interface_locations(&mut mem, iface, &["cube", "cube"]);
+        let mut commands = vec![
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(proto::OP_BUFFER_DATA, &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32]),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_UNIFORM_SAMPLER, &[1, cube_loc, 0]),
+            cmd(proto::OP_TEX_CREATE_CUBE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
+        ];
+        // First an 8x8 red definition with a second level, then a 5x5 blue one.
+        for face in 0..6u32 {
+            commands.push(cmd(proto::OP_TEX_IMAGE_FACE, &[1, face, 0, RGBA8, 8, 8, 32, a_big, red.len() as u32]));
+            commands.push(cmd(proto::OP_TEX_IMAGE_FACE, &[1, face, 1, RGBA8, 4, 4, 16, a_big, 64]));
+        }
+        for face in 0..6u32 {
+            commands.push(cmd(proto::OP_TEX_IMAGE_FACE, &[1, face, 0, RGBA8, 5, 5, 20, a_small, blue.len() as u32]));
+        }
+        commands.push(cmd(proto::OP_TEX_BIND, &[0, 1]));
+        // A 2D texture bound to the same unit afterwards must not displace the
+        // cube binding: GL keeps one binding per target.
+        commands.push(cmd(proto::OP_TEX_CREATE, &[2]));
+        commands.push(cmd(proto::OP_TEX_BIND, &[0, 2]));
+        commands.push(cmd(proto::OP_SURFACE_DEFINE, &[10, 2, 2, 8, A8R8G8B8, 0, 0]));
+        commands.push(cmd(proto::OP_SET_DRAW_SURFACE, &[10]));
+        commands.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]));
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        let (_, _, pixels) = renderer.read_surface_rgba8(10).unwrap();
+        assert_eq!(&pixels[0..4], &[0, 0, 255, 255], "the redefined blue image, not the old red or black: {pixels:?}");
     }
 
     /// `TEX_GENERATE_MIPS` on a cube-map object generates each face's mip

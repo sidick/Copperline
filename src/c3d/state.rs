@@ -1786,6 +1786,11 @@ pub struct TextureUnit {
     /// `0` = unbound (the null texture; texturing disabled for the unit
     /// regardless of `TEXTURE_2D`'s enable bit).
     pub bound_texture: u32,
+    /// The unit's cube-map binding, separate from `bound_texture` (GL keeps
+    /// one binding per target). `TEX_BIND` of a cube-map texture sets this
+    /// and leaves `bound_texture` alone, and vice versa; `0` clears both.
+    #[serde(default)]
+    pub bound_cube: u32,
     pub env_mode: TexEnvMode,
     pub env_color: Rgba,
     pub coord_space: TexCoordSpace,
@@ -1795,6 +1800,7 @@ impl Default for TextureUnit {
     fn default() -> Self {
         TextureUnit {
             bound_texture: 0,
+            bound_cube: 0,
             env_mode: TexEnvMode::Modulate,
             env_color: [0.0, 0.0, 0.0, 0.0],
             coord_space: TexCoordSpace::Normalised,
@@ -3098,6 +3104,9 @@ impl State {
             if unit.bound_texture == id {
                 unit.bound_texture = 0;
             }
+            if unit.bound_cube == id {
+                unit.bound_cube = 0;
+            }
         }
         // Same GL rule as `renderbuffer_destroy`: only the bound
         // framebuffers lose it; any other keeps the storage alive under a
@@ -3224,11 +3233,19 @@ impl State {
     /// concerns the ring decoder is expected to have already rejected;
     /// this is a defensive fallback, not a second error path.
     pub fn tex_bind(&mut self, unit: u32, id: u32) {
-        if id != 0 && !self.textures.borrow().contains_key(&id) {
+        let kind = self.textures.borrow().get(&id).map(|t| t.kind);
+        if id != 0 && kind.is_none() {
             return;
         }
         if let Some(u) = self.texture_units.get_mut(unit as usize) {
-            u.bound_texture = id;
+            match kind {
+                None => {
+                    u.bound_texture = 0;
+                    u.bound_cube = 0;
+                }
+                Some(TextureKind::Flat) => u.bound_texture = id,
+                Some(TextureKind::Cube) => u.bound_cube = id,
+            }
         }
     }
 

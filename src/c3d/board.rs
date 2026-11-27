@@ -1667,7 +1667,7 @@ impl C3dBoard {
             .state
             .texture_units
             .iter()
-            .any(|u| u.bound_texture == trigger.texture_id);
+            .any(|u| u.bound_texture == trigger.texture_id || u.bound_cube == trigger.texture_id);
         if !fired {
             return;
         }
