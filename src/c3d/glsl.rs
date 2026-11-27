@@ -1814,6 +1814,199 @@ fn add_matrix_comp_mult(source: &str) -> String {
     format!("{defs}{source}")
 }
 
+/// GLSL ES lets a local variable or function parameter take the name of a
+/// struct type (`S S = S(x);`, `int S = S(x).val;`), hiding the type from
+/// that point on. glsl-lang's lexer has already classified the second `S` as
+/// a type name by the time the declaration is reduced, so it rejects these.
+/// Each such variable is renamed (`c3d_hide_S`) in its scope: the initializer
+/// still names the type, everything after it the variable.
+fn rename_variables_hiding_struct_types(source: &str) -> String {
+    let stripped = strip_comments(source);
+    let names: Vec<String> = parse_structs(&stripped).into_keys().collect();
+    if names.is_empty() {
+        return source.to_string();
+    }
+    let mut text = stripped;
+    for _ in 0..64 {
+        let Some((name, at, init_end, scope_end)) = find_hiding_declaration(&text, &names) else {
+            break;
+        };
+        let renamed = format!("c3d_hide_{name}");
+        let after_name = at + name.len();
+        let mut out = String::with_capacity(text.len() + 16);
+        out.push_str(&text[..at]);
+        out.push_str(&renamed);
+        out.push_str(&text[after_name..init_end]);
+        out.push_str(&replace_word_not_member(&text[init_end..scope_end], &name, &renamed));
+        out.push_str(&text[scope_end..]);
+        text = out;
+    }
+    text
+}
+
+/// `replace_word` that leaves a member access (`x.S`) alone.
+fn replace_word_not_member(source: &str, from: &str, to: &str) -> String {
+    let b = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < b.len() {
+        let starts = i == 0 || (!is_ident_char(b[i - 1]) && b[i - 1] != b'.');
+        if starts
+            && b[i..].starts_with(from.as_bytes())
+            && b.get(i + from.len()).is_none_or(|&c| !is_ident_char(c))
+        {
+            out.push_str(to);
+            i += from.len();
+        } else {
+            let ch_len = source[i..].chars().next().map_or(1, |c| c.len_utf8());
+            out.push_str(&source[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+/// The first declaration (local, or function parameter) of a variable named
+/// like a struct type: (name, byte offset of the declared name, end of its
+/// initializer, end of its scope).
+fn find_hiding_declaration(
+    text: &str,
+    names: &[String],
+) -> Option<(String, usize, usize, usize)> {
+    const NOT_A_TYPE: [&str; 12] = [
+        "return", "else", "case", "default", "do", "discard", "break", "continue", "new", "goto",
+        "typedef", "sizeof",
+    ];
+    let b = text.as_bytes();
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut i = 0;
+    let mut prev_word: Option<(usize, usize)> = None;
+    while i < b.len() {
+        match b[i] {
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            _ => {}
+        }
+        if is_ident_char(b[i]) && (i == 0 || !is_ident_char(b[i - 1])) {
+            let end = i + b[i..].iter().take_while(|&&c| is_ident_char(c)).count();
+            let word = &text[i..end];
+            let between_is_space = prev_word
+                .is_some_and(|(_, pe)| text[pe..i].bytes().all(|c| c.is_ascii_whitespace()));
+            if between_is_space && names.iter().any(|n| n == word) {
+                let (ps, pe) = prev_word.unwrap();
+                let prev = &text[ps..pe];
+                let next = text[end..].trim_start().bytes().next();
+                let in_params = brace == 0 && paren > 0;
+                let in_block = brace > 0;
+                if !NOT_A_TYPE.contains(&prev)
+                    && prev != "struct"
+                    && (in_params || in_block)
+                    && matches!(next, Some(b'=' | b';' | b',' | b'[' | b')'))
+                {
+                    let init_end = declarator_end(text, end);
+                    let scope_end = if in_params {
+                        // The parameter list's function body.
+                        let close = matching_paren_from_inside(text, i)?;
+                        let rest = &text[close..];
+                        let t = rest.trim_start();
+                        if t.starts_with('{') {
+                            let open = close + (rest.len() - t.len());
+                            block_end(text, open)
+                        } else {
+                            close
+                        }
+                    } else {
+                        enclosing_block_end(text, i)
+                    };
+                    return Some((word.to_string(), i, init_end.min(scope_end), scope_end));
+                }
+            }
+            prev_word = Some((i, end));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// End of the declarator starting at `from`: the next top-level `;`, `,` or
+/// closing `)` (a parameter), exclusive.
+fn declarator_end(text: &str, from: usize) -> usize {
+    let mut depth = 0i32;
+    for (k, c) in text.bytes().enumerate().skip(from) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return k;
+                }
+                depth -= 1;
+            }
+            b';' | b',' if depth == 0 => return k,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Index just past the `)` closing the parenthesis that contains `pos`.
+fn matching_paren_from_inside(text: &str, pos: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, c) in text.bytes().enumerate().skip(pos) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Some(k + 1);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Index just past the `}` closing the block opened at `open`.
+fn block_end(text: &str, open: usize) -> usize {
+    let mut depth = 0i32;
+    for (k, c) in text.bytes().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Index of the `}` closing the innermost block containing `pos`.
+fn enclosing_block_end(text: &str, pos: usize) -> usize {
+    let mut depth = 0i32;
+    for (k, c) in text.bytes().enumerate().skip(pos) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return k;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
 /// Fully expands the GLSL ES preprocessor (macros, `#if`, `__LINE__`,
 /// `__VERSION__`, `GL_ES`) and returns the plain source, with every
 /// directive and comment replaced by blank space that keeps the line count.
@@ -3014,6 +3207,7 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         Ok(text) => text,
         Err(e) => return CompileResult::Err(e),
     };
+    let expanded = rename_variables_hiding_struct_types(&expanded);
     let source = expanded.as_str();
     let tu = match TranslationUnit::parse_with_options(source, &parse_options) {
         Ok((tu, _, _)) => tu,
@@ -4361,6 +4555,25 @@ mod tests {
         assert!(out.contains("c3d_s__p__source"), "{out}");
         let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
             panic!("a struct holding a sampler must be passable to a function: {out}");
+        };
+    }
+
+    #[test]
+    fn a_variable_may_take_the_name_of_a_struct_type() {
+        for body in [
+            "S S = S(x); gl_FragColor = vec4(float(S.val));",
+            "int S = S(x).val; gl_FragColor = vec4(float(S));",
+        ] {
+            let fs = format!(
+                "precision mediump float;\nstruct S {{ int val; }};\nuniform int x;\nvoid main() {{ {body} }}\n"
+            );
+            let CompileResult::Ok(_) = compile(&fs, ShaderStage::Fragment) else {
+                panic!("a variable named like a struct type must compile: {body}");
+            };
+        }
+        let fs = "precision mediump float;\nstruct S { int val; };\nfloat f(S S) { return float(S.val); }\nuniform int x;\nvoid main() { gl_FragColor = vec4(f(S(x))); }\n";
+        let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
+            panic!("a parameter named like a struct type must compile");
         };
     }
 
