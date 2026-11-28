@@ -4089,6 +4089,10 @@ struct InterfaceEntry {
 struct UniformBinding {
     vertex_binding: Option<u32>,
     fragment_binding: Option<u32>,
+    /// Where the uniform sits in its stage's packed uniform block, as byte
+    /// `(offset, size)`; `None` when the stage binding is a buffer of its own.
+    vertex_packed: Option<(u32, u32)>,
+    fragment_packed: Option<(u32, u32)>,
     is_sampler: bool,
     vertex_sampler_binding: Option<u32>,
     fragment_sampler_binding: Option<u32>,
@@ -4316,6 +4320,10 @@ struct UniformDecl {
     gl_type: u32,
     /// `Some(n)` for an array uniform (even `n == 1`).
     array_len: Option<u32>,
+    /// Byte offset and size of the uniform inside the stage's packed uniform
+    /// block (`glsl::UNIFORM_BLOCK_NAME`), whose binding is `binding`; `None`
+    /// for a uniform that is a buffer of its own.
+    packed: Option<(u32, u32)>,
 }
 
 impl UniformDecl {
@@ -4330,74 +4338,116 @@ impl UniformDecl {
 }
 
 fn module_uniforms(module: &naga::Module) -> Vec<UniformDecl> {
-    module
-        .global_variables
-        .iter()
-        .filter(|(_, gv)| gv.space == naga::AddressSpace::Uniform)
-        .filter_map(|(_, gv)| {
-            let name = gv.name.clone()?;
-            if name == "c3d_fb_height" || name == "c3d_vflip" || name == "c3d_depth_range" {
-                return None;
+    let mut decls = Vec::new();
+    for (_, gv) in module.global_variables.iter() {
+        if gv.space != naga::AddressSpace::Uniform {
+            continue;
+        }
+        let Some(binding) = gv.binding.as_ref().map(|b| b.binding) else { continue };
+        // The stage's packed block: one uniform per member.
+        if gv.name.is_none() {
+            if let naga::TypeInner::Struct { members, .. } = &module.types[gv.ty].inner {
+                if module.types[gv.ty].name.as_deref() == Some(glsl::UNIFORM_BLOCK_NAME) {
+                    for m in members {
+                        let Some(name) = m.name.clone() else { continue };
+                        let size = module.types[m.ty].inner.size(module.to_ctx());
+                        decls.extend(uniform_decl(module, name, binding, m.ty, Some((m.offset, size))));
+                    }
+                }
             }
-            let binding = gv.binding.as_ref()?.binding;
-            let (elem_ty, array_len) = match &module.types[gv.ty].inner {
-                naga::TypeInner::Array {
-                    base,
-                    size: naga::ArraySize::Constant(n),
-                    ..
-                } => (*base, Some(n.get())),
-                _ => (gv.ty, None),
+            continue;
+        }
+        let Some(name) = gv.name.clone() else { continue };
+        if name == "c3d_fb_height" || name == "c3d_vflip" || name == "c3d_depth_range" {
+            continue;
+        }
+        decls.extend(uniform_decl(module, name, binding, gv.ty, None));
+    }
+    decls
+}
+
+/// One uniform's reflection: its GL name and type recovered from the names
+/// `glsl.rs` gave it (bool as int, widened arrays, struct leaves).
+fn uniform_decl(
+    module: &naga::Module,
+    name: String,
+    binding: u32,
+    ty: naga::Handle<naga::Type>,
+    packed: Option<(u32, u32)>,
+) -> Option<UniformDecl> {
+    let (elem_ty, array_len) = match &module.types[ty].inner {
+        naga::TypeInner::Array {
+            base,
+            size: naga::ArraySize::Constant(n),
+            ..
+        } => (*base, Some(n.get())),
+        _ => (ty, None),
+    };
+    let mut gl_type = naga_type_to_gl_enum(module, elem_ty)?;
+    // `glsl.rs` stores bool uniforms as ints under a `c3d_b<n>_` name.
+    let mut name = name;
+    if let Some(rest) = name.strip_prefix("c3d_b") {
+        if let Some((n, real)) = rest.split_once('_') {
+            let bool_ty = match n {
+                "1" => Some(GL_BOOL),
+                "2" => Some(GL_BOOL + 1),
+                "3" => Some(GL_BOOL + 2),
+                "4" => Some(GL_BOOL + 3),
+                _ => None,
             };
-            let mut gl_type = naga_type_to_gl_enum(module, elem_ty)?;
-            // `glsl.rs` stores bool uniforms as ints under a `c3d_b<n>_` name.
-            let mut name = name;
-            if let Some(rest) = name.strip_prefix("c3d_b") {
-                if let Some((n, real)) = rest.split_once('_') {
-                    let bool_ty = match n {
-                        "1" => Some(GL_BOOL),
-                        "2" => Some(GL_BOOL + 1),
-                        "3" => Some(GL_BOOL + 2),
-                        "4" => Some(GL_BOOL + 3),
-                        _ => None,
-                    };
-                    if let Some(t) = bool_ty {
-                        gl_type = t;
-                        name = real.to_string();
-                    }
-                }
+            if let Some(t) = bool_ty {
+                gl_type = t;
+                name = real.to_string();
             }
-            // Widened arrays (see `glsl::widen_uniform_arrays`): `c3d_w<kind><n>__<name>`.
-            if let Some(rest) = name.strip_prefix("c3d_w") {
-                if let Some((code, real)) = rest.split_once("__") {
-                    let t = match code {
-                        "f1" => Some(GL_FLOAT),
-                        "f2" => Some(GL_FLOAT_VEC2),
-                        "i1" => Some(GL_INT),
-                        "i2" => Some(GL_INT_VEC2),
-                        "b1" => Some(GL_BOOL),
-                        "b2" => Some(GL_BOOL + 1),
-                        "b3" => Some(GL_BOOL + 2),
-                        "b4" => Some(GL_BOOL + 3),
-                        _ => None,
-                    };
-                    if let Some(t) = t {
-                        gl_type = t;
-                        name = real.to_string();
-                    }
-                }
+        }
+    }
+    // Widened arrays (see `glsl::widen_uniform_arrays`): `c3d_w<kind><n>__<name>`.
+    if let Some(rest) = name.strip_prefix("c3d_w") {
+        if let Some((code, real)) = rest.split_once("__") {
+            let t = match code {
+                "f1" => Some(GL_FLOAT),
+                "f2" => Some(GL_FLOAT_VEC2),
+                "i1" => Some(GL_INT),
+                "i2" => Some(GL_INT_VEC2),
+                "b1" => Some(GL_BOOL),
+                "b2" => Some(GL_BOOL + 1),
+                "b3" => Some(GL_BOOL + 2),
+                "b4" => Some(GL_BOOL + 3),
+                _ => None,
+            };
+            if let Some(t) = t {
+                gl_type = t;
+                name = real.to_string();
             }
-            // ... and a struct uniform's members as `c3d_s__<path>` leaves.
-            if let Some(decoded) = decode_struct_leaf_name(&name) {
-                name = decoded;
-            }
-            Some(UniformDecl {
-                name,
-                binding,
-                gl_type,
-                array_len,
-            })
-        })
-        .collect()
+        }
+    }
+    // ... and a struct uniform's members as `c3d_s__<path>` leaves.
+    if let Some(decoded) = decode_struct_leaf_name(&name) {
+        name = decoded;
+    }
+    Some(UniformDecl {
+        name,
+        binding,
+        gl_type,
+        array_len,
+        packed,
+    })
+}
+
+/// The binding and byte span of a module's packed uniform block (see
+/// `glsl::UNIFORM_BLOCK_NAME`), `None` when it declares no plain uniform.
+fn packed_uniform_block(module: &naga::Module) -> Option<(u32, u32)> {
+    module.global_variables.iter().find_map(|(_, gv)| {
+        if gv.space != naga::AddressSpace::Uniform || gv.name.is_some() {
+            return None;
+        }
+        let ty = &module.types[gv.ty];
+        if ty.name.as_deref() != Some(glsl::UNIFORM_BLOCK_NAME) {
+            return None;
+        }
+        let naga::TypeInner::Struct { span, .. } = &ty.inner else { return None };
+        Some((gv.binding.as_ref()?.binding, *span))
+    })
 }
 
 /// Turns a `c3d_s__<path>` struct-member leaf name (see
@@ -4520,6 +4570,7 @@ fn compute_uniform_interface(
             array_len: d.array_len.unwrap_or(1),
             binding: UniformBinding {
                 vertex_binding: Some(binding),
+                vertex_packed: d.packed,
                 fragment_binding: None,
                 ..Default::default()
             },
@@ -4532,6 +4583,7 @@ fn compute_uniform_interface(
             // to agree on its type (not cross-validated) and just add
             // this stage's own binding.
             existing.binding.fragment_binding = Some(binding);
+            existing.binding.fragment_packed = d.packed;
         } else {
             merged.push(Merged {
                 name,
@@ -4540,6 +4592,7 @@ fn compute_uniform_interface(
                 binding: UniformBinding {
                     vertex_binding: None,
                     fragment_binding: Some(binding),
+                    fragment_packed: d.packed,
                     ..Default::default()
                 },
             });
@@ -12076,6 +12129,10 @@ impl Renderer {
             (vs_module, fs_module)
         };
         glsl::align_varyings(&vs_module, &mut fs_module);
+        // Each stage's plain uniforms live in one packed block (see
+        // `glsl::UNIFORM_BLOCK_NAME`): its binding and byte span.
+        let vs_block = packed_uniform_block(&vs_module);
+        let fs_block = packed_uniform_block(&fs_module);
         if let Some(scale) = Self::constant_source_scale(state) {
             glsl::apply_fragment_color_scale(&mut fs_module, scale);
         }
@@ -12620,6 +12677,42 @@ impl Renderer {
         let mut uniform_gpu_buffers = Vec::with_capacity(uniform_bindings.len());
         let mut bind_group_layout_entries = Vec::new();
         let mut bind_group_slot_buffers: Vec<(u32, usize)> = Vec::new();
+        // The packed blocks first: one buffer per stage, each uniform's value
+        // copied to its member's offset (only as many bytes as the member
+        // takes, since std140 lets a float follow a vec3 inside its padding).
+        for (visibility, block) in [
+            (wgpu::ShaderStages::VERTEX, vs_block),
+            (wgpu::ShaderStages::FRAGMENT, fs_block),
+        ] {
+            let Some((block_binding, span)) = block else { continue };
+            let vertex = visibility == wgpu::ShaderStages::VERTEX;
+            let mut contents = vec![0u8; span.next_multiple_of(16) as usize];
+            for (binding, value) in uniform_bindings.iter().zip(&uniform_values) {
+                let packed = if vertex { binding.vertex_packed } else { binding.fragment_packed };
+                let Some((offset, size)) = packed else { continue };
+                let n = value.len().min(size as usize).min(contents.len() - offset as usize);
+                contents[offset as usize..][..n].copy_from_slice(&value[..n]);
+            }
+            let buf_index = uniform_gpu_buffers.len();
+            uniform_gpu_buffers.push(self.device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("c3d packed uniform block"),
+                    contents: &contents,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            ));
+            bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: block_binding,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+            bind_group_slot_buffers.push((block_binding, buf_index));
+        }
         for (binding, value) in uniform_bindings.iter().zip(&uniform_values) {
             if binding.is_sampler {
                 continue;
@@ -12633,11 +12726,14 @@ impl Renderer {
                     usage: wgpu::BufferUsages::UNIFORM,
                 },
             ));
-            for (slot, visibility) in [
-                (binding.vertex_binding, wgpu::ShaderStages::VERTEX),
-                (binding.fragment_binding, wgpu::ShaderStages::FRAGMENT),
+            for (slot, packed, visibility) in [
+                (binding.vertex_binding, binding.vertex_packed, wgpu::ShaderStages::VERTEX),
+                (binding.fragment_binding, binding.fragment_packed, wgpu::ShaderStages::FRAGMENT),
             ] {
                 let Some(slot) = slot else { continue };
+                if packed.is_some() {
+                    continue; // in the stage's block buffer, above
+                }
                 bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
                     binding: slot,
                     visibility,
@@ -15083,6 +15179,263 @@ mod tests {
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         assert_eq!(px, [255, 0, 255, 255], "{px:?}");
+    }
+
+    /// A uniform that is an array of structs holding arrays of structs
+    /// holding arrays, indexed dynamically, reads the right leaf in either
+    /// stage. Each leaf is set to a value that names its location.
+    #[test]
+    fn a_nested_struct_array_uniform_with_dynamic_indices_reads_the_right_leaf() {
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_FLOAT_VEC2: u32 = 0x8B50;
+        const GL_INT: u32 = 0x1404;
+        let decls = "uniform int i1;\nstruct T { float a; vec2 b[2]; };\nstruct S { float a; T b[2]; int c; };\nuniform S s[2];\n";
+        let expr = "vec4(s[1].b[i1].b[i1].y, s[0].b[1].b[0].x, s[1].b[0].a, s[i1].a)";
+        let vs_in_vs = format!("attribute vec4 position;\nvarying vec4 v;\n{decls}void main() {{ v = {expr}; gl_Position = position; }}\n");
+        let fs_in_vs = "precision mediump float;\nvarying vec4 v;\nvoid main() { gl_FragColor = v; }\n".to_string();
+        let vs_in_fs = "attribute vec4 position;\nvoid main() { gl_Position = position; }\n".to_string();
+        let fs_in_fs = format!("precision mediump float;\n{decls}void main() {{ gl_FragColor = {expr}; }}\n");
+        for (stage, vs, fs) in [("vertex", vs_in_vs, fs_in_vs), ("fragment", vs_in_fs, fs_in_fs)] {
+            let mut renderer = match Renderer::new() {
+                Ok(r) => r,
+                Err(RenderError::NoAdapter) => {
+                    eprintln!("skipping: no wgpu adapter available");
+                    return;
+                }
+                Err(e) => panic!("unexpected renderer error: {e}"),
+            };
+            let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+            let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+            let mut mem = TestMemory::new(65536);
+            mem.write(MemLoc::Aperture(0x1000), vs.as_bytes());
+            mem.write(MemLoc::Aperture(0x1800), fs.as_bytes());
+            mem.write(MemLoc::Aperture(0x2800), &vb);
+            let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+            let link = vec![
+                cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+                cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+                cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+                cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+                cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+                cmd(proto::OP_SHADER_SOURCE, &[2, 0x1800, fs.len() as u32]),
+                cmd(proto::OP_SHADER_COMPILE, &[1]),
+                cmd(proto::OP_SHADER_COMPILE, &[2]),
+                cmd(proto::OP_PROGRAM_CREATE, &[1]),
+                cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+                cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+                cmd(proto::OP_PROGRAM_LINK, &[1]),
+                cmd(proto::OP_USE_PROGRAM, &[1]),
+            ];
+            submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &link);
+            let slot = &renderer.programs[&(Namespace::Private(0), 1)];
+            assert!(slot.link_status, "{stage}: {}", slot.info_log);
+            let entries: Vec<_> = slot.interface.iter().skip(slot.attrib_count as usize).cloned().collect();
+            let mut draw = vec![
+                cmd(proto::OP_BUFFER_CREATE, &[1]),
+                cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2800, vb.len() as u32]),
+                cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+                cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            ];
+            for e in &entries {
+                let loc = e.location as u32;
+                match (e.gl_type, e.name.as_str()) {
+                    (GL_INT, "i1") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 1])),
+                    (GL_INT, _) => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
+                    (GL_FLOAT, _) => {
+                        draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_FLOAT, 1, (loc as f32 / 32.0).to_bits()]))
+                    }
+                    (GL_FLOAT_VEC2, _) => {
+                        let mut args = vec![1, loc, GL_FLOAT_VEC2, e.array_size as u32];
+                        for j in 0..e.array_size as u32 {
+                            args.push(((loc + j) as f32 / 32.0).to_bits());
+                            args.push(((loc + j) as f32 / 32.0 + 0.5 / 32.0).to_bits());
+                        }
+                        draw.push(cmd(proto::OP_UNIFORM, &args));
+                    }
+                    other => panic!("unexpected uniform {other:?}"),
+                }
+            }
+            draw.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]));
+            submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &draw);
+            let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+            let px = &pixels[(4 * 8 + 4) * 4..][..4];
+            // s[1].b[1].b[1].y is at location 15, s[0].b[1].b[0].x at 6,
+            // s[1].b[0].a at 10 and s[1].a at 9.
+            let want = [(15.5f32 / 32.0), 6.0 / 32.0, 10.0 / 32.0, 9.0 / 32.0].map(|f| (f * 255.0).round() as i32);
+            for (g, w) in px.iter().zip(want) {
+                assert!((*g as i32 - w).abs() <= 3, "{stage}: pixel {px:?}, wanted about {want:?}");
+            }
+        }
+    }
+
+    /// The nested struct-array uniform of dEQP's
+    /// `struct.uniform.nested_struct_array_dynamic_index`, in either stage:
+    /// 19 uniforms in the one stage. Leaves hold values derived from their
+    /// location and the shader's result is recomputed here.
+    #[test]
+    fn the_deqp_nested_struct_array_uniform_shader_reads_the_right_leaves() {
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_FLOAT_VEC2: u32 = 0x8B50;
+        const GL_INT: u32 = 0x1404;
+        let decls = "uniform int ui_zero;\nuniform int ui_one;\nuniform int ui_two;\nstruct T { mediump float a; mediump vec2 b[2]; };\nstruct S { mediump float a; T b[3]; int c; };\nuniform S s[2];\n";
+        let body = "mediump float r = (s[0].b[ui_one].b[ui_one-1].x + s[ui_one].b[ui_two].b[ui_zero+1].y) * s[0].b[0].a;\nmediump float g = s[ui_two-1].b[ui_two-2].b[ui_zero].y * s[0].b[ui_two].a * s[ui_one].b[2].a;\nmediump float b = (s[ui_zero].b[ui_one+1].b[1].y + s[0].b[ui_one*ui_one].b[0].y + s[ui_one].a) * s[0].b[ui_two-ui_one].a;\nmediump float a = float(s[ui_zero].c) + s[ui_one-ui_zero].b[ui_two].a - s[ui_zero+ui_one].b[ui_two-ui_one].a;\n";
+        let vs_in_vs = format!("attribute highp vec4 position;\nvarying mediump vec4 v;\n{decls}void main() {{\n{body}v = vec4(r, g, b, a);\ngl_Position = position;\n}}\n");
+        let fs_in_vs = "precision mediump float;\nvarying mediump vec4 v;\nvoid main() { gl_FragColor = v; }\n".to_string();
+        let vs_in_fs = "attribute highp vec4 position;\nvoid main() { gl_Position = position; }\n".to_string();
+        let fs_in_fs = format!("precision mediump float;\n{decls}void main() {{\n{body}gl_FragColor = vec4(r, g, b, a);\n}}\n");
+        for (stage, vs, fs) in [("vertex", vs_in_vs, fs_in_vs), ("fragment", vs_in_fs, fs_in_fs)] {
+            let mut renderer = match Renderer::new() {
+                Ok(r) => r,
+                Err(RenderError::NoAdapter) => {
+                    eprintln!("skipping: no wgpu adapter available");
+                    return;
+                }
+                Err(e) => panic!("unexpected renderer error: {e}"),
+            };
+            let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+            let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+            let mut mem = TestMemory::new(65536);
+            mem.write(MemLoc::Aperture(0x1000), vs.as_bytes());
+            mem.write(MemLoc::Aperture(0x1800), fs.as_bytes());
+            mem.write(MemLoc::Aperture(0x2800), &vb);
+            let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+            let link = vec![
+                cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
+                cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+                cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+                cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+                cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+                cmd(proto::OP_SHADER_SOURCE, &[2, 0x1800, fs.len() as u32]),
+                cmd(proto::OP_SHADER_COMPILE, &[1]),
+                cmd(proto::OP_SHADER_COMPILE, &[2]),
+                cmd(proto::OP_PROGRAM_CREATE, &[1]),
+                cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+                cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+                cmd(proto::OP_PROGRAM_LINK, &[1]),
+                cmd(proto::OP_USE_PROGRAM, &[1]),
+            ];
+            submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &link);
+            let slot = &renderer.programs[&(Namespace::Private(0), 1)];
+            assert!(slot.link_status, "{stage}: {}", slot.info_log);
+            let entries: Vec<_> = slot.interface.iter().skip(slot.attrib_count as usize).cloned().collect();
+            let mut draw = vec![
+                cmd(proto::OP_BUFFER_CREATE, &[1]),
+                cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2800, vb.len() as u32]),
+                cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+                cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            ];
+            // Leaf values by element name; the value of a leaf is a function of
+            // its location (0.25 .. 0.5), the 2 components of a vec2 differ.
+            let mut leaf = std::collections::HashMap::<String, (f32, f32)>::new();
+            let val = |loc: u32| 0.25 + loc as f32 / 80.0;
+            for e in &entries {
+                let loc = e.location as u32;
+                match (e.gl_type, e.name.as_str()) {
+                    (GL_INT, "ui_zero") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
+                    (GL_INT, "ui_one") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 1])),
+                    (GL_INT, "ui_two") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 2])),
+                    (GL_INT, _) => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
+                    (GL_FLOAT, name) => {
+                        leaf.insert(name.to_string(), (val(loc), 0.0));
+                        draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_FLOAT, 1, val(loc).to_bits()]));
+                    }
+                    (GL_FLOAT_VEC2, name) => {
+                        let base = name.strip_suffix("[0]").unwrap();
+                        let mut args = vec![1, loc, GL_FLOAT_VEC2, e.array_size as u32];
+                        for j in 0..e.array_size as u32 {
+                            let (x, y) = (val(loc + j), val(loc + j) + 0.01);
+                            leaf.insert(format!("{base}[{j}]"), (x, y));
+                            args.push(x.to_bits());
+                            args.push(y.to_bits());
+                        }
+                        draw.push(cmd(proto::OP_UNIFORM, &args));
+                    }
+                    other => panic!("unexpected uniform {other:?}"),
+                }
+            }
+            draw.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]));
+            submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &draw);
+            let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+            let px = &pixels[(4 * 8 + 4) * 4..][..4];
+            let x = |n: &str| leaf[n].0;
+            let y = |n: &str| leaf[n].1;
+            let r = (x("s[0].b[1].b[0]") + y("s[1].b[2].b[1]")) * x("s[0].b[0].a");
+            let g = y("s[1].b[0].b[0]") * x("s[0].b[2].a") * x("s[1].b[2].a");
+            let b = (y("s[0].b[2].b[1]") + y("s[0].b[1].b[0]") + x("s[1].a")) * x("s[0].b[1].a");
+            let a = 0.0 + x("s[1].b[2].a") - x("s[1].b[1].a");
+            let want = [r, g, b, a].map(|f| (f.clamp(0.0, 1.0) * 255.0).round() as i32);
+            for (got, w) in px.iter().zip(want) {
+                assert!((*got as i32 - w).abs() <= 3, "{stage}: pixel {px:?}, wanted about {want:?}");
+            }
+        }
+    }
+
+    /// A shader with more uniforms than a host GPU API takes as separate
+    /// buffer bindings in one stage (Metal's vertex stage refuses 15) still
+    /// draws, in either stage: the plain uniforms share one block.
+    #[test]
+    fn a_shader_with_many_uniforms_draws_in_either_stage() {
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        for stage in ["vertex", "fragment"] {
+            for n in [14u32, 15, 24, 40] {
+                let mut renderer = match Renderer::new() {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                let decls: String = (0..n).map(|i| format!("uniform float u{i};\n")).collect();
+                let sum: String = (0..n).map(|i| format!("u{i}")).collect::<Vec<_>>().join(" + ");
+                let (vs, fs) = if stage == "vertex" {
+                    (format!("attribute vec4 position;\nvarying float v;\n{decls}void main() {{ v = ({sum}) / 100.0; gl_Position = position; }}\n"),
+                     "precision mediump float;\nvarying float v;\nvoid main() { gl_FragColor = vec4(v, 0.0, 0.0, 1.0); }\n".to_string())
+                } else {
+                    ("attribute vec4 position;\nvoid main() { gl_Position = position; }\n".to_string(),
+                     format!("precision mediump float;\n{decls}void main() {{ gl_FragColor = vec4(({sum}) / 100.0, 0.0, 0.0, 1.0); }}\n"))
+                };
+                let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+                let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+                let mut mem = TestMemory::new(65536);
+                mem.write(MemLoc::Aperture(0x1000), vs.as_bytes());
+                mem.write(MemLoc::Aperture(0x3000), fs.as_bytes());
+                mem.write(MemLoc::Aperture(0x5000), &vb);
+                let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+                let mut cmds = vec![
+                    cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, 5, 0, 0]),
+                    cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+                    cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+                    cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+                    cmd(proto::OP_SHADER_SOURCE, &[1, 0x1000, vs.len() as u32]),
+                    cmd(proto::OP_SHADER_SOURCE, &[2, 0x3000, fs.len() as u32]),
+                    cmd(proto::OP_SHADER_COMPILE, &[1]),
+                    cmd(proto::OP_SHADER_COMPILE, &[2]),
+                    cmd(proto::OP_PROGRAM_CREATE, &[1]),
+                    cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+                    cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+                    cmd(proto::OP_PROGRAM_LINK, &[1]),
+                    cmd(proto::OP_USE_PROGRAM, &[1]),
+                    cmd(proto::OP_BUFFER_CREATE, &[1]),
+                    cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x5000, vb.len() as u32]),
+                    cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+                    cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+                ];
+                for i in 0..n {
+                    cmds.push(cmd(proto::OP_UNIFORM, &[1, i, GL_FLOAT, 1, 1.0f32.to_bits()]));
+                }
+                cmds.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]));
+                submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &cmds);
+                let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+                let r = pixels[(4 * 8 + 4) * 4] as i32;
+                let want = (n as f32 / 100.0 * 255.0).round() as i32;
+                assert!((r - want).abs() <= 3, "{stage}, {n} uniforms: red {r}, wanted about {want}");
+            }
+        }
     }
 
     /// `glPolygonOffset` must reach programmable draws. A green triangle at

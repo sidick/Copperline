@@ -1089,6 +1089,15 @@ const VERTEX_BINDING_BASE: u32 = 0;
 /// `256` stays comfortably below both that ceiling and any plausible
 /// GLES2 vertex-stage uniform-variable count.
 pub const FRAGMENT_BINDING_BASE: u32 = 256;
+/// Binding of the one uniform block holding a vertex shader's plain-value
+/// uniforms (see [`inject_uniform_bindings`]); just below
+/// [`FRAGMENT_BINDING_BASE`], past any sampler binding.
+pub const VERTEX_BLOCK_BINDING: u32 = 255;
+/// The same for a fragment shader, below [`DEPTH_RANGE_BINDING`].
+pub const FRAGMENT_BLOCK_BINDING: u32 = 508;
+/// The GLSL name of the uniform block both stages pack their plain-value
+/// uniforms into; reflection recognises the block by its type's name.
+pub const UNIFORM_BLOCK_NAME: &str = "C3dUniforms";
 /// The fragment-stage binding of the render target's height in pixels,
 /// present only in a shader that reads `gl_FragCoord`; not a guest uniform.
 pub const FRAG_HEIGHT_BINDING: u32 = 511;
@@ -1179,6 +1188,141 @@ fn split_uniform_declarators(source: &str) -> String {
 /// -> `in` substitution), `N` counting occurrences in source order from
 /// the stage's base. See [`rewrite_to_core_profile`]'s doc comment.
 fn inject_uniform_bindings(source: &str, stage: ShaderStage) -> String {
+    inject_packed_uniform_bindings(source, stage)
+        .unwrap_or_else(|| inject_separate_uniform_bindings(source, stage))
+}
+
+/// One member of the packed uniform block: its GLSL type, name and array
+/// suffix (`[4]`, or empty).
+struct PackedMember {
+    ty: String,
+    name: String,
+    array: String,
+}
+
+/// A plain `uniform [precision] type name[N];` statement, the shape
+/// [`split_uniform_declarators`] leaves: the type, name and array suffix and
+/// what follows the `;`. `None` for anything else (an array size that is not
+/// a literal, say), which sends the whole shader down the unpacked path.
+fn parse_plain_uniform(after_uniform: &str) -> Option<(String, String, String, &str)> {
+    let mut rest = after_uniform.trim_start();
+    for q in ["lowp", "mediump", "highp"] {
+        if let Some(r) = rest.strip_prefix(q) {
+            if r.starts_with(|c: char| c.is_ascii_whitespace()) {
+                rest = r.trim_start();
+                break;
+            }
+        }
+    }
+    let ty_len = rest.bytes().take_while(|&c| is_ident_char(c)).count();
+    if ty_len == 0 {
+        return None;
+    }
+    let ty = &rest[..ty_len];
+    let rest = rest[ty_len..].trim_start();
+    let name_len = rest.bytes().take_while(|&c| is_ident_char(c)).count();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &rest[..name_len];
+    let rest = rest[name_len..].trim_start();
+    let (array, rest) = match leading_bracket_len(rest) {
+        Some(n) => {
+            let suffix = &rest[..n];
+            if !suffix[1..suffix.len() - 1].trim().bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (suffix.trim().to_string(), rest[n..].trim_start())
+        }
+        None => (String::new(), rest),
+    };
+    let tail = rest.strip_prefix(';')?;
+    Some((ty.to_string(), name.to_string(), array, tail))
+}
+
+/// [`inject_separate_uniform_bindings`], except that every plain-value uniform
+/// goes into one anonymous `std140` block per stage. A GLES2 shader often
+/// declares more uniforms than the host GPU API allows as separate buffer
+/// bindings in one stage (Metal's vertex stage refuses a shader with 15), and a
+/// block's members are used by their bare names. Samplers keep a binding each.
+/// `None` when a uniform has a shape the block cannot hold.
+fn inject_packed_uniform_bindings(source: &str, stage: ShaderStage) -> Option<String> {
+    let (mut next_binding, block_binding) = match stage {
+        ShaderStage::Vertex => (VERTEX_BINDING_BASE, VERTEX_BLOCK_BINDING),
+        _ => (FRAGMENT_BINDING_BASE, FRAGMENT_BLOCK_BINDING),
+    };
+    let mut out = String::with_capacity(source.len());
+    let mut members: Vec<PackedMember> = Vec::new();
+    let mut block_at: Option<usize> = None;
+    let mut rest = source;
+    loop {
+        let Some(at) = find_word(rest, "uniform") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        let after_uniform = &rest[at + "uniform".len()..];
+        let Some((ty, name, array, tail)) = parse_plain_uniform(after_uniform) else {
+            return None;
+        };
+        if matches!(ty.as_str(), "sampler2D" | "samplerCube") {
+            let texture_type = if ty == "sampler2D" { "texture2D" } else { "textureCube" };
+            // One binding each for the texture and sampler halves, for the
+            // whole array when it is one (see the unpacked path).
+            out.push_str(&format!(
+                "layout(binding = {next_binding}) uniform {texture_type} {name}_tex{array};\n\
+                 layout(binding = {}) uniform sampler {name}_samp{array};",
+                next_binding + 1
+            ));
+            next_binding += 2;
+        } else if ty == "mat2" {
+            // naga refuses a two-row matrix in a std140 block, so a mat2 (or
+            // an array of them) keeps a buffer of its own.
+            out.push_str(&format!("layout(binding = {next_binding}) uniform {ty} {name}{array};"));
+            next_binding += 1;
+        } else {
+            block_at.get_or_insert(out.len());
+            // A bool is not host-shareable, so the block holds ints and a
+            // macro turns uses back into the bool type; the `c3d_b<n>_`
+            // prefix lets reflection recover the real name and GL type.
+            let bool_ints = match ty.as_str() {
+                "bool" => Some(("int", 1)),
+                "bvec2" => Some(("ivec2", 2)),
+                "bvec3" => Some(("ivec3", 3)),
+                "bvec4" => Some(("ivec4", 4)),
+                _ => None,
+            };
+            if let (Some((int_ty, k)), true) = (bool_ints, array.is_empty()) {
+                members.push(PackedMember {
+                    ty: int_ty.to_string(),
+                    name: format!("c3d_b{k}_{name}"),
+                    array,
+                });
+                out.push_str(&format!("#define {name} {ty}(c3d_b{k}_{name})\n"));
+            } else if bool_ints.is_some() {
+                return None;
+            } else {
+                members.push(PackedMember { ty, name, array });
+            }
+        }
+        rest = tail;
+    }
+    if let Some(at) = block_at {
+        let body: String = members
+            .iter()
+            .map(|m| format!("{} {}{}; ", m.ty, m.name, m.array))
+            .collect();
+        out.insert_str(
+            at,
+            &format!(
+                "layout(std140, binding = {block_binding}) uniform {UNIFORM_BLOCK_NAME} {{ {body}}};\n"
+            ),
+        );
+    }
+    Some(out)
+}
+
+fn inject_separate_uniform_bindings(source: &str, stage: ShaderStage) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     let mut next_binding = match stage {
@@ -4648,8 +4792,8 @@ mod tests {
     }
 
     #[test]
-    fn uniforms_get_sequential_bindings_in_group_zero() {
-        let src = "uniform float scale;\nuniform vec4 tint;\nattribute vec4 position;\nvoid main() { gl_Position = position * scale * tint; }\n";
+    fn plain_uniforms_are_members_of_one_block_in_group_zero() {
+        let src = "uniform float scale;\nuniform vec4 tint;\nuniform mat2 m;\nattribute vec4 position;\nvoid main() { gl_Position = position * scale * tint + vec4(m[0], m[1]); }\n";
         let result = compile(src, ShaderStage::Vertex);
         let CompileResult::Ok(module) = result else {
             panic!("{result:?}");
@@ -4658,38 +4802,67 @@ mod tests {
             .global_variables
             .iter()
             .filter(|(_, gv)| gv.space == naga::AddressSpace::Uniform)
-            .map(|(_, gv)| (gv.name.clone(), gv.binding))
+            .map(|(_, gv)| (gv.name.clone(), gv.binding.clone().map(|b| (b.group, b.binding))))
             .collect();
+        // The mat2 keeps a buffer of its own; everything else shares the block.
         assert_eq!(
             uniforms,
             vec![
-                (
-                    Some("scale".to_string()),
-                    Some(naga::ResourceBinding {
-                        group: 0,
-                        binding: 0
-                    })
-                ),
-                (
-                    Some("tint".to_string()),
-                    Some(naga::ResourceBinding {
-                        group: 0,
-                        binding: 1
-                    })
-                ),
+                (None, Some((0, VERTEX_BLOCK_BINDING))),
+                (Some("m".to_string()), Some((0, VERTEX_BINDING_BASE))),
             ]
         );
+        let block = module
+            .global_variables
+            .iter()
+            .find(|(_, gv)| gv.name.is_none() && gv.space == naga::AddressSpace::Uniform)
+            .unwrap()
+            .1;
+        let naga::TypeInner::Struct { members, .. } = &module.types[block.ty].inner else {
+            panic!("the block is a struct");
+        };
+        let names: Vec<_> = members.iter().map(|m| m.name.clone().unwrap()).collect();
+        assert_eq!(names, ["scale", "tint"]);
     }
 
     #[test]
-    fn fragment_stage_uniforms_use_the_disjoint_binding_range() {
-        let out = inject_uniform_bindings("uniform vec4 a; uniform vec4 b;", ShaderStage::Fragment);
+    fn many_uniforms_share_one_binding_in_either_stage() {
+        // Metal refuses a vertex stage with 15 separate uniform buffers.
+        let decls: String = (0..40).map(|i| format!("uniform float u{i};\n")).collect();
+        let sum: String = (0..40).map(|i| format!("u{i}")).collect::<Vec<_>>().join(" + ");
+        for stage in [ShaderStage::Vertex, ShaderStage::Fragment] {
+            let src = match stage {
+                ShaderStage::Vertex => format!("attribute vec4 p;\n{decls}void main() {{ gl_Position = p * ({sum}); }}\n"),
+                _ => format!("precision mediump float;\n{decls}void main() {{ gl_FragColor = vec4({sum}); }}\n"),
+            };
+            let CompileResult::Ok(module) = compile(&src, stage) else { panic!("rejected") };
+            let uniform_globals = module
+                .global_variables
+                .iter()
+                .filter(|(_, gv)| gv.space == naga::AddressSpace::Uniform)
+                .count();
+            assert_eq!(uniform_globals, 1, "{stage:?}: one block holds all 40");
+        }
+    }
+
+    #[test]
+    fn separate_fragment_uniform_bindings_use_the_disjoint_range() {
+        let out = inject_separate_uniform_bindings("uniform vec4 a; uniform vec4 b;", ShaderStage::Fragment);
         assert_eq!(
             out,
             format!(
                 "layout(binding = {FRAGMENT_BINDING_BASE}) uniform vec4 a; layout(binding = {}) uniform vec4 b;",
                 FRAGMENT_BINDING_BASE + 1
             )
+        );
+    }
+
+    #[test]
+    fn a_fragment_stage_block_uses_the_fragment_block_binding() {
+        let out = inject_uniform_bindings("uniform vec4 a; uniform mediump float b[2];", ShaderStage::Fragment);
+        assert_eq!(
+            out,
+            format!("layout(std140, binding = {FRAGMENT_BLOCK_BINDING}) uniform {UNIFORM_BLOCK_NAME} {{ vec4 a; float b[2]; }};\n ")
         );
     }
 
