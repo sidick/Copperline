@@ -162,6 +162,7 @@ struct Checker {
     last_cond_const: bool,
     struct_eqs: Vec<StructEq>,
     bare_declarations: Vec<(usize, usize)>,
+    bool_truncations: Vec<(usize, usize, u8)>,
 }
 
 /// A `==`/`!=` between two structs, which naga cannot compile: byte ranges
@@ -191,6 +192,11 @@ pub struct Rewrites {
     /// braces. The declaration is scoped to that statement alone, which naga
     /// does not model, so it must be wrapped in a block.
     pub bare_declarations: Vec<(usize, usize)>,
+    /// The argument range and target width of an int/float constructor
+    /// narrowing a bool vector (`int(bvec4)`, `ivec2(bvec4)`): naga's front
+    /// end converts every component and leaves the result too wide, so the
+    /// argument is cut to the target's width first.
+    pub bool_truncations: Vec<(usize, usize, u8)>,
 }
 
 /// [`check`], plus the edits naga needs (see [`Rewrites`]).
@@ -208,6 +214,7 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
         last_cond_const: false,
         struct_eqs: Vec::new(),
         bare_declarations: Vec::new(),
+        bool_truncations: Vec::new(),
     };
     c.declare_builtins();
     for decl in &tu.0 {
@@ -220,7 +227,14 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
             break;
         }
     }
-    (c.err, Rewrites { struct_eqs: c.struct_eqs, bare_declarations: c.bare_declarations })
+    (
+        c.err,
+        Rewrites {
+            struct_eqs: c.struct_eqs,
+            bare_declarations: c.bare_declarations,
+            bool_truncations: c.bool_truncations,
+        },
+    )
 }
 
 impl Checker {
@@ -1047,6 +1061,16 @@ impl Checker {
             FunIdentifierData::TypeSpecifier(ts) => {
                 let target = self.ty_of_spec(ts);
                 self.constructor(&target, &vals);
+                if let ([Ty::Vec(B::Bool, m)], [arg], Some(b), Some(n)) =
+                    (&vals.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()[..], args, target.base(), target.comps())
+                {
+                    if b != B::Bool && n < *m as u32 && !matches!(target, Ty::Mat(_)) {
+                        if let Some(span) = arg.span {
+                            let r = span.range();
+                            self.bool_truncations.push((usize::from(r.start()), usize::from(r.end()), n as u8));
+                        }
+                    }
+                }
                 E { ty: target, ce: all_const, lv: false, readonly: false }
             }
             FunIdentifierData::Expr(e) => {

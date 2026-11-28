@@ -3145,7 +3145,11 @@ fn check_es100_rules(source: &str, stage: ShaderStage) -> Option<String> {
 ///   structs. An operand is written once per member, which only costs
 ///   something for a side-effect-free operand and is acceptable otherwise;
 /// - a declaration that is the whole body of an `if`/`else`/loop is wrapped
-///   in braces so its scope ends with it.
+///   in braces so its scope ends with it;
+/// - the argument of an int/float constructor that narrows a bool vector
+///   (`int(bvec4)`, `ivec2(bvec4)`) is cut to the target's width first,
+///   since naga's front end converts all of the vector's components and
+///   leaves the result too wide.
 fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -> String {
     let mut edits: Vec<(usize, usize, String)> = rewrites
         .struct_eqs
@@ -3164,6 +3168,12 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
             (e.left.0, e.right.1, text)
         })
         .collect();
+    for &(start, end, width) in &rewrites.bool_truncations {
+        if end <= source.len() && start < end {
+            edits.push((end, end, format!(").{}", &"xyzw"[..width as usize])));
+            edits.push((start, start, "(".to_string()));
+        }
+    }
     for &(start, end) in &rewrites.bare_declarations {
         if end <= source.len() && start < end {
             edits.push((end, end, " }".to_string()));
@@ -4575,6 +4585,19 @@ mod tests {
         let CompileResult::Ok(_) = compile(fs, ShaderStage::Fragment) else {
             panic!("a parameter named like a struct type must compile");
         };
+    }
+
+    #[test]
+    fn narrowing_a_bool_vector_in_a_constructor_keeps_the_target_width() {
+        // naga's front end leaves int(bvec4)/ivec2(bvec4) four wide; the
+        // argument is cut to the target's width before it sees the source.
+        let fs = "precision mediump float;\nvarying vec4 v;\nuniform ivec2 r;\nvoid main() {\n bvec4 b = bvec4(v);\n ivec2 o = ivec2(b);\n int i = int(b);\n float f = float(bvec3(v));\n bool ok = o == r && i == r.x && f == 1.0;\n gl_FragColor = vec4(float(ok));\n}\n";
+        let CompileResult::Ok(m) = compile(fs, ShaderStage::Fragment) else {
+            panic!("{:?}", compile(fs, ShaderStage::Fragment));
+        };
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&m)
+            .expect("the narrowed conversions must validate");
     }
 
     #[test]
