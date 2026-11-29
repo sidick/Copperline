@@ -1125,6 +1125,91 @@ fn convert_texel_to_rgba8_with_palette(
     convert_texel_to_rgba8(fmt, src)
 }
 
+/// A framebuffer copy reads its rectangle top row first (surface
+/// orientation), but a texture's row 0 is the image's bottom row -- the
+/// first row `TEX_IMAGE` uploads and the one `v = 0` samples. Reverses
+/// the rows of a tightly packed `width`-texel-wide RGBA8 rectangle.
+fn flip_rgba8_rows(pixels: &mut [u8], width: u32) {
+    let stride = width as usize * 4;
+    if stride == 0 {
+        return;
+    }
+    let rows = pixels.len() / stride;
+    for r in 0..rows / 2 {
+        let (head, tail) = pixels.split_at_mut((rows - 1 - r) * stride);
+        head[r * stride..(r + 1) * stride].swap_with_slice(&mut tail[..stride]);
+    }
+}
+
+/// GPU-side counterpart of [`flip_rgba8_rows`]: one single-row
+/// `copy_texture_to_texture` per row, source rows taken bottom-up. Each
+/// endpoint is `(texture, mip_level, x, y, array_layer)`.
+fn copy_rect_rows_flipped(
+    encoder: &mut wgpu::CommandEncoder,
+    src: (&wgpu::Texture, u32, u32, u32, u32),
+    dst: (&wgpu::Texture, u32, u32, u32, u32),
+    width: u32,
+    height: u32,
+) {
+    for r in 0..height {
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src.0,
+                mip_level: src.1,
+                origin: wgpu::Origin3d {
+                    x: src.2,
+                    y: src.3 + height - 1 - r,
+                    z: src.4,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: dst.0,
+                mip_level: dst.1,
+                origin: wgpu::Origin3d {
+                    x: dst.2,
+                    y: dst.3 + r,
+                    z: dst.4,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: width.max(1),
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+/// Whether a framebuffer copy (`TEX_COPY_IMAGE`/`TEX_COPY_SUBIMAGE`,
+/// either kind) into a level of `fmt` must reshape the copied RGBA8
+/// pixels first: the GPU texture is always 4-channel, so a copy that
+/// should have dropped channels (`L8` keeps R, `A8` keeps A, `RGB`
+/// formats have no alpha) has to be rewritten the way an upload of the
+/// same format would have expanded it.
+fn copy_needs_conform(fmt: TexFormat) -> bool {
+    matches!(
+        fmt,
+        TexFormat::L8 | TexFormat::La8 | TexFormat::A8 | TexFormat::Rgb8 | TexFormat::Rgb565
+    )
+}
+
+/// Rewrites copied framebuffer RGBA8 `pixels` as the texels `fmt` stores
+/// (see [`copy_needs_conform`]), matching [`convert_texel_to_rgba8`]'s
+/// expansion of the same format.
+fn conform_copied_rgba8(fmt: TexFormat, pixels: &mut [u8]) {
+    for p in pixels.chunks_exact_mut(4) {
+        match fmt {
+            TexFormat::L8 => p.copy_from_slice(&[p[0], p[0], p[0], 255]),
+            TexFormat::La8 => p.copy_from_slice(&[p[0], p[0], p[0], p[3]]),
+            TexFormat::A8 => p.copy_from_slice(&[0, 0, 0, p[3]]),
+            TexFormat::Rgb8 | TexFormat::Rgb565 => p[3] = 255,
+            _ => {}
+        }
+    }
+}
+
 fn expand5(v: u16) -> u8 {
     ((v * 255 + 15) / 31) as u8
 }
@@ -6862,13 +6947,13 @@ impl Renderer {
             RenderOp::TexCopyImage {
                 id,
                 level,
-                format: _,
+                format,
                 x,
                 y,
                 width,
                 height,
                 state,
-            } => self.op_tex_copy_image(*id, *level, *x, *y, *width, *height, state),
+            } => self.op_tex_copy_image(*id, *level, *format, *x, *y, *width, *height, state),
             RenderOp::TexCopySubImage {
                 id,
                 level,
@@ -6924,13 +7009,15 @@ impl Renderer {
                 id,
                 face,
                 level,
-                format: _,
+                format,
                 x,
                 y,
                 width,
                 height,
                 state,
-            } => self.op_tex_copy_image_face(*id, *face, *level, *x, *y, *width, *height, state),
+            } => self.op_tex_copy_image_face(
+                *id, *face, *level, *format, *x, *y, *width, *height, state,
+            ),
             RenderOp::TexCopySubImageFace {
                 id,
                 face,
@@ -9973,6 +10060,7 @@ impl Renderer {
         id: u32,
         face: u32,
         level: u32,
+        fmt: TexFormat,
         x: u32,
         y: u32,
         width: u32,
@@ -9987,7 +10075,9 @@ impl Renderer {
             .ensure_surface(Namespace::Private(state.context_index()), surface_id, &def)?
             .color
             .clone();
-        let rgba = self.copy_texture_rect_to_cpu(&color, 0, x, y, width, height)?;
+        let mut rgba = self.copy_texture_rect_to_cpu(&color, 0, x, y, width, height)?;
+        conform_copied_rgba8(fmt, &mut rgba);
+        flip_rgba8_rows(&mut rgba, width);
         self.define_texture_level_face(state.namespace(), id, face, level, width, height, &rgba)
     }
 
@@ -10029,6 +10119,38 @@ impl Renderer {
             .ensure_surface(Namespace::Private(state.context_index()), surface_id, &def)?
             .color
             .clone();
+        let level_fmt = state
+            .texture(id)
+            .and_then(|t| t.levels.get(&(face, level)).map(|l| l.format));
+        if let Some(fmt) = level_fmt.filter(|f| copy_needs_conform(*f)) {
+            let mut rgba = self.copy_texture_rect_to_cpu(&color, 0, x, y, width, height)?;
+            conform_copied_rgba8(fmt, &mut rgba);
+            flip_rgba8_rows(&mut rgba, width);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.textures[&(state.namespace(), id)].texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d {
+                        x: xoff,
+                        y: yoff,
+                        z: face,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(());
+        }
         let dest = &self.textures[&(state.namespace(), id)].texture;
 
         let mut encoder = self
@@ -10036,28 +10158,12 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("c3d tex-copy-subimage-face encoder"),
             });
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &color,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: dest,
-                mip_level: level,
-                origin: wgpu::Origin3d {
-                    x: xoff,
-                    y: yoff,
-                    z: face,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
+        copy_rect_rows_flipped(
+            &mut encoder,
+            (&color, 0, x, y, 0),
+            (dest, level, xoff, yoff, face),
+            width,
+            height,
         );
         self.queue.submit(Some(encoder.finish()));
         Ok(())
@@ -10685,6 +10791,7 @@ impl Renderer {
         &mut self,
         id: u32,
         level: u32,
+        fmt: TexFormat,
         x: u32,
         y: u32,
         width: u32,
@@ -10712,13 +10819,16 @@ impl Renderer {
         // `Rgba16Float` read-framebuffer source (G8's `RGBA16F` colour
         // attachment) must go through the CPU conversion path below
         // instead, exactly as a non-zero `level` already does.
+        let conform = copy_needs_conform(fmt);
         if level == 0
-            && src_format != INTERNAL_COLOR_FORMAT
+            && (src_format != INTERNAL_COLOR_FORMAT || conform)
             && !self.textures.contains_key(&(state.namespace(), id))
         {
-            let rgba = self.copy_texture_rect_to_cpu_rgba8(
+            let mut rgba = self.copy_texture_rect_to_cpu_rgba8(
                 &color, src_format, src_z, src_level, x, y, width, height,
             )?;
+            conform_copied_rgba8(fmt, &mut rgba);
+            flip_rgba8_rows(&mut rgba, width);
             return self.define_texture_level(state.namespace(), id, level, width, height, &rgba);
         }
 
@@ -10746,20 +10856,12 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("c3d tex-copy-image encoder"),
                 });
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &color,
-                    mip_level: src_level,
-                    origin: wgpu::Origin3d { x, y, z: src_z },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                size,
+            copy_rect_rows_flipped(
+                &mut encoder,
+                (&color, src_level, x, y, src_z),
+                (&texture, 0, 0, 0, 0),
+                width.max(1),
+                height.max(1),
             );
             self.queue.submit(Some(encoder.finish()));
 
@@ -10779,9 +10881,11 @@ impl Renderer {
             return Ok(());
         }
 
-        let rgba = self.copy_texture_rect_to_cpu_rgba8(
+        let mut rgba = self.copy_texture_rect_to_cpu_rgba8(
             &color, src_format, src_z, src_level, x, y, width, height,
         )?;
+        conform_copied_rgba8(fmt, &mut rgba);
+        flip_rgba8_rows(&mut rgba, width);
         self.define_texture_level(state.namespace(), id, level, width, height, &rgba)
     }
 
@@ -10841,10 +10945,18 @@ impl Renderer {
         // unlike `op_tex_copy_image`, this entry point never had ANY CPU
         // fallback before, since the destination level always already
         // exists (`TEX_COPY_SUBIMAGE` never (re)creates a texture).
-        if src_format != INTERNAL_COLOR_FORMAT {
-            let rgba = self.copy_texture_rect_to_cpu_rgba8(
+        let level_fmt = state
+            .texture(id)
+            .and_then(|t| t.levels.get(&(0, level)).map(|l| l.format));
+        let conform = level_fmt.is_some_and(copy_needs_conform);
+        if src_format != INTERNAL_COLOR_FORMAT || conform {
+            let mut rgba = self.copy_texture_rect_to_cpu_rgba8(
                 &color, src_format, src_z, src_level, x, y, width, height,
             )?;
+            if let Some(fmt) = level_fmt {
+                conform_copied_rgba8(fmt, &mut rgba);
+            }
+            flip_rgba8_rows(&mut rgba, width);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.textures[&(state.namespace(), id)].texture,
@@ -10878,28 +10990,12 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("c3d tex-copy-subimage encoder"),
             });
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &color,
-                mip_level: src_level,
-                origin: wgpu::Origin3d { x, y, z: src_z },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: dest,
-                mip_level: level,
-                origin: wgpu::Origin3d {
-                    x: xoff,
-                    y: yoff,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
+        copy_rect_rows_flipped(
+            &mut encoder,
+            (&color, src_level, x, y, src_z),
+            (dest, level, xoff, yoff, 0),
+            width,
+            height,
         );
         self.queue.submit(Some(encoder.finish()));
         Ok(())
@@ -18505,6 +18601,28 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 "texel {i} should be the bottom half's blue, not the top half's red"
             );
         }
+    }
+
+    /// A framebuffer copy lands bottom row first (a texture's row 0), and
+    /// a copy into a channel-poor format reshapes the pixels the way an
+    /// upload of that format would have.
+    #[test]
+    fn copied_rows_flip_and_conform_to_the_destination_format() {
+        let mut px = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, // top row
+            9, 10, 11, 12, 13, 14, 15, 16, // bottom row
+        ];
+        flip_rgba8_rows(&mut px, 2);
+        assert_eq!(&px[..8], [9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(&px[8..], [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let mut l = vec![9, 10, 11, 12];
+        conform_copied_rgba8(TexFormat::L8, &mut l);
+        assert_eq!(l, [9, 9, 9, 255]);
+        let mut rgb = vec![9, 10, 11, 12];
+        conform_copied_rgba8(TexFormat::Rgb8, &mut rgb);
+        assert_eq!(rgb, [9, 10, 11, 255]);
+        assert!(!copy_needs_conform(TexFormat::Rgba8));
     }
 
     /// `TEX_COPY_SUBIMAGE` overwrites an existing level *in place* --
