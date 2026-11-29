@@ -3324,6 +3324,18 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
             edits.push((start, start, "{ ".to_string()));
         }
     }
+    for (n, d) in rewrites.do_whiles.iter().enumerate() {
+        if d.stmt.1 <= source.len() && d.stmt.0 < d.body.0 && d.body.1 <= d.cond.0 && d.cond.1 <= d.stmt.1 {
+            let flag = format!("_c3d_dw{n}");
+            let cond = &source[d.cond.0..d.cond.1];
+            edits.push((
+                d.stmt.0,
+                d.body.0,
+                format!("{{ bool {flag} = true; while (true) {{ if (!{flag}) {{ if (!({cond})) {{ break; }} }} {flag} = false; "),
+            ));
+            edits.push((d.body.1, d.stmt.1, " } }".to_string()));
+        }
+    }
     if edits.is_empty() {
         return source.to_string();
     }
@@ -4742,6 +4754,33 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&m)
             .expect("the narrowed conversions must validate");
+    }
+
+    #[test]
+    fn a_do_while_with_continue_still_evaluates_its_condition() {
+        // naga puts the do-while condition at the end of the loop body, so
+        // `continue` would skip it; the loop is recast as a while.
+        let fs = "precision mediump float;\nvarying vec4 v;\nuniform int n;\nvoid main() {\n vec4 res = v;\n int i = 0;\n do { res = res.yzwx; continue; } while (++i < n);\n gl_FragColor = res;\n}\n";
+        let rewritten = apply_source_rewrites(
+            fs,
+            &{
+                use glsl_lang::parse::{DefaultParse, ParseOptions};
+                let (tu, _, _) = glsl_lang::ast::TranslationUnit::parse_with_options(
+                    fs,
+                    &ParseOptions { default_version: 100, ..Default::default() },
+                )
+                .unwrap();
+                super::super::glsl_check::check_with_rewrites(&tu, ShaderStage::Fragment).1
+            },
+        );
+        assert!(rewritten.contains("if (!_c3d_dw0) { if (!(++i < n)) { break; } } _c3d_dw0 = false;"), "{rewritten}");
+        assert!(!rewritten.contains("do "), "{rewritten}");
+        let CompileResult::Ok(m) = compile(fs, ShaderStage::Fragment) else {
+            panic!("{:?}", compile(fs, ShaderStage::Fragment));
+        };
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&m)
+            .expect("validates");
     }
 
     #[test]

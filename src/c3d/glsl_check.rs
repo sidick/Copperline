@@ -163,6 +163,20 @@ struct Checker {
     struct_eqs: Vec<StructEq>,
     bare_declarations: Vec<(usize, usize)>,
     bool_truncations: Vec<(usize, usize, u8)>,
+    do_whiles: Vec<DoWhile>,
+    continues: u32,
+}
+
+/// A `do { ... continue; ... } while (cond);`. naga's front end emits the
+/// condition as the last statement of the loop body, so a `continue`
+/// skips it and the loop never ends. Byte ranges into the parsed source
+/// let the caller recast it as a `while` whose head evaluates `cond`.
+#[derive(Debug, Clone)]
+pub struct DoWhile {
+    /// The whole statement, from `do` through the closing `;`.
+    pub stmt: (usize, usize),
+    pub body: (usize, usize),
+    pub cond: (usize, usize),
 }
 
 /// A `==`/`!=` between two structs, which naga cannot compile: byte ranges
@@ -197,6 +211,8 @@ pub struct Rewrites {
     /// end converts every component and leaves the result too wide, so the
     /// argument is cut to the target's width first.
     pub bool_truncations: Vec<(usize, usize, u8)>,
+    /// `do`/`while` loops containing a `continue` (see [`DoWhile`]).
+    pub do_whiles: Vec<DoWhile>,
 }
 
 /// [`check`], plus the edits naga needs (see [`Rewrites`]).
@@ -214,6 +230,8 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
         last_cond_const: false,
         struct_eqs: Vec::new(),
         bare_declarations: Vec::new(),
+        do_whiles: Vec::new(),
+        continues: 0,
         bool_truncations: Vec::new(),
     };
     c.declare_builtins();
@@ -233,6 +251,7 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
             struct_eqs: c.struct_eqs,
             bare_declarations: c.bare_declarations,
             bool_truncations: c.bool_truncations,
+            do_whiles: c.do_whiles,
         },
     )
 }
@@ -678,6 +697,9 @@ impl Checker {
             StatementData::Iteration(it) => self.iteration(it),
             StatementData::Jump(j) => match &**j {
                 JumpStatementData::Break | JumpStatementData::Continue => {
+                    if matches!(&**j, JumpStatementData::Continue) {
+                        self.continues += 1;
+                    }
                     if self.loop_depth == 0 {
                         self.fail("'break' or 'continue' outside a loop");
                     }
@@ -758,10 +780,18 @@ impl Checker {
                 self.pop();
             }
             IterationStatementData::DoWhile(body, cond) => {
+                let continues = self.continues;
                 self.push();
                 self.loop_body(body);
                 self.pop();
                 self.expect_bool(cond, "a do-while condition");
+                if self.continues != continues {
+                    if let (Some(s), Some(b), Some(c)) = (it.span, body.span, cond.span) {
+                        let (s, b, c) = (s.range(), b.range(), c.range());
+                        let range = |r: std::ops::Range<_>| (usize::from(r.start), usize::from(r.end));
+                        self.do_whiles.push(DoWhile { stmt: range(s.start()..s.end()), body: range(b.start()..b.end()), cond: range(c.start()..c.end()) });
+                    }
+                }
             }
             IterationStatementData::For(init, rest, body) => {
                 self.push();
