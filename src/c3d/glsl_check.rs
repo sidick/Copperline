@@ -480,6 +480,10 @@ impl Checker {
                     self.fail("a storage qualifier must precede the precision qualifier");
                     return;
                 }
+                if self.in_function && (q.uniform || q.attribute || q.varying) {
+                    self.fail("a uniform, attribute or varying may only be declared at global scope");
+                    return;
+                }
                 let base = self.ty_of_spec(&head.ty.ty);
                 if let Some(name) = &head.name {
                     let ty = self.with_array(base.clone(), head.array_specifier.as_ref());
@@ -1333,6 +1337,7 @@ mod tests {
             ("float f() { return; }", "", "no value from a non-void function"),
             ("float f(float a); float f(int a); void g() { f(true); }", "", "no matching overload"),
             ("uniform float f();", "", "storage qualifier on a return type"),
+            ("", "uniform float u;", "a uniform inside a function"),
             ("float sin(float x) { return x; }", "", "redefining a built-in"),
             ("lowp varying float x;", "", "precision before storage"),
             ("float f(lowp in float x) { return x; }", "", "precision before a parameter qualifier"),
