@@ -6935,8 +6935,10 @@ impl Renderer {
                 row_bytes,
                 data,
                 namespace,
+                flip,
             } => self.op_tex_subimage(
-                *id, *level, *x, *y, *width, *height, *format, *row_bytes, *data, *namespace, mem,
+                *id, *level, *x, *y, *width, *height, *format, *row_bytes, *data, *namespace,
+                *flip, mem,
             ),
             RenderOp::SurfaceReadback { x, y, w, h, state } => {
                 self.op_surface_readback(*x, *y, *w, *h, state, mem)
@@ -8431,6 +8433,22 @@ impl Renderer {
     /// storage's alpha, or no attachment).
     fn framebuffer_alpha_bits(state: &State, fb: u32, slot: Option<usize>) -> Option<u32> {
         let attachment = state.framebuffer(fb)?.colors.get(slot?).copied().flatten()?;
+        let (id, face, level) = match attachment {
+            state::FramebufferAttachment::Renderbuffer(_) => (0, 0, 0),
+            state::FramebufferAttachment::Texture { id, level } => (id, 0, level),
+            state::FramebufferAttachment::TextureFace { id, face, level } => (id, face, level),
+        };
+        if let state::FramebufferAttachment::Texture { .. }
+        | state::FramebufferAttachment::TextureFace { .. } = attachment
+        {
+            // The GPU texture always has four channels; an RGB-format
+            // level has no alpha as far as GL is concerned.
+            let format = state.texture(id)?.levels.get(&(face, level))?.format;
+            return Some(match format {
+                state::TexFormat::Rgb8 | state::TexFormat::Rgb565 => 0,
+                _ => 8,
+            });
+        }
         let state::FramebufferAttachment::Renderbuffer(rb) = attachment else {
             return None;
         };
@@ -9740,6 +9758,7 @@ impl Renderer {
         row_bytes: u32,
         data: Ref,
         namespace: Namespace,
+        flip: bool,
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
         let key = (namespace, id);
@@ -9844,6 +9863,18 @@ impl Renderer {
             "TEX_SUBIMAGE",
             palette,
         )?;
+
+        // A framebuffer attachment holds its image top row first.
+        let (rgba, y) = if flip {
+            let row = (width * 4) as usize;
+            let mut rows: Vec<u8> = Vec::with_capacity(rgba.len());
+            for r in rgba.chunks_exact(row).rev() {
+                rows.extend_from_slice(r);
+            }
+            (rows, level_h - y - height)
+        } else {
+            (rgba, y)
+        };
 
         let texture = &self.textures[&key].texture;
         self.queue.write_texture(
@@ -19133,6 +19164,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                     length: 16,
                 },
                 namespace: Namespace::Private(0),
+                flip: false,
             }],
             &mut mem,
         );
@@ -19159,6 +19191,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                     length: 16,
                 },
                 namespace: Namespace::Private(0),
+                flip: false,
             }],
             &mut mem,
         );
@@ -24167,6 +24200,46 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, 1]),
             cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
             cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 0.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+            cmd(proto::OP_READ_PIXELS, &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+        let got = mem.read(MemLoc::Aperture(dest), 4).unwrap().to_vec();
+        // A, R, G, B: opaque blue.
+        assert_eq!(got, [255, 0, 0, 255], "{got:?}");
+    }
+
+    /// A texture attachment of an RGB format has no alpha either: a clear
+    /// with alpha 0.25 reads back opaque.
+    #[test]
+    fn clearing_an_rgb_texture_attachment_leaves_it_opaque() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const RGB8: u32 = 1;
+        const FRAMEBUFFER: u32 = 0x8D40;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        let mut mem = TestMemory::new(65536);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let (a_tex, dest) = (0x2000u32, 0x4000u32);
+        let tex_init = [0u8, 0, 0].repeat(16);
+        mem.write(MemLoc::Aperture(a_tex), &tex_init);
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]),
+            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGB8, 4, 4, 12, a_tex, tex_init.len() as u32]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER, 1]),
+            cmd(proto::OP_FRAMEBUFFER_ATTACH_TEXTURE, &[FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 0]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 0.25]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
             cmd(proto::OP_READ_PIXELS, &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4]),
         ];

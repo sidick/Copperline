@@ -225,6 +225,9 @@ pub enum RenderOp<'a> {
         row_bytes: u32,
         data: Ref,
         namespace: state::Namespace,
+        /// The texture is a framebuffer attachment, which stores its image
+        /// top row first: the uploaded rectangle is written mirrored.
+        flip: bool,
     },
     /// `TEX_COPY_IMAGE` (`glCopyTexImage2D`): defines a level from the
     /// draw surface's rectangle.
@@ -1494,6 +1497,7 @@ impl Context {
                         row_bytes,
                         data,
                         namespace: self.state.namespace(),
+                        flip: self.state.texture_is_render_target(id),
                     });
                 } else {
                     self.state.raise_gl_error(GlError::InvalidOperation);
