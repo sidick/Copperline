@@ -1070,7 +1070,7 @@ impl Checker {
 
     fn select(&mut self, b: &E, field: &str) -> E {
         match &b.ty {
-            Ty::Unknown => E::unknown(),
+            Ty::Unknown => E { ty: Ty::Unknown, ce: b.ce, lv: false, readonly: false },
             Ty::Vec(base, n) => {
                 const SETS: [&str; 3] = ["xyzw", "rgba", "stpq"];
                 let set = SETS.iter().find(|s| field.chars().next().is_some_and(|c| s.contains(c)));

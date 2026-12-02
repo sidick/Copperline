@@ -4369,6 +4369,14 @@ mod tests {
     }
 
     #[test]
+    fn a_swizzle_of_a_built_in_result_is_still_a_constant_expression() {
+        let src = "precision mediump float;\nconst float i = 0.5;\nconst float c = sin(vec3(i, 0.25, 0.5)).t;\n\
+                   void main() { gl_FragColor = vec4(c); }\n";
+        let r = compile(src, ShaderStage::Fragment);
+        assert!(matches!(r, CompileResult::Ok(_)), "{r:?}");
+    }
+
+    #[test]
     fn integer_and_bool_varyings_and_attributes_are_rejected() {
         for bad in [
             "varying bool b;\nvoid main() { gl_Position = vec4(1.0); }",
