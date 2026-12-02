@@ -1192,28 +1192,6 @@ fn inject_uniform_bindings(source: &str, stage: ShaderStage) -> String {
         .unwrap_or_else(|| inject_separate_uniform_bindings(source, stage))
 }
 
-/// The structs that hold a `mat2`, directly or through another such struct.
-/// naga refuses a two-row matrix anywhere in a std140 block.
-fn structs_with_mat2(source: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    let mut rest = source;
-    while let Some(at) = find_word(rest, "struct") {
-        let after = rest[at + "struct".len()..].trim_start();
-        let name_len = after.bytes().take_while(|&c| is_ident_char(c)).count();
-        let Some(open) = after.find('{') else { break };
-        let Some(close) = after[open..].find('}') else { break };
-        let body = &after[open..open + close];
-        if name_len > 0
-            && (find_word(body, "mat2").is_some()
-                || found.iter().any(|n| find_word(body, n).is_some()))
-        {
-            found.push(after[..name_len].to_string());
-        }
-        rest = &after[open + close..];
-    }
-    found
-}
-
 /// One member of the packed uniform block: its GLSL type, name and array
 /// suffix (`[4]`, or empty).
 struct PackedMember {
@@ -1275,7 +1253,6 @@ fn inject_packed_uniform_bindings(source: &str, stage: ShaderStage) -> Option<St
     };
     let mut out = String::with_capacity(source.len());
     let mut members: Vec<PackedMember> = Vec::new();
-    let mat2_structs = structs_with_mat2(source);
     let mut block_at: Option<usize> = None;
     let mut rest = source;
     loop {
@@ -1298,10 +1275,9 @@ fn inject_packed_uniform_bindings(source: &str, stage: ShaderStage) -> Option<St
                 next_binding + 1
             ));
             next_binding += 2;
-        } else if ty == "mat2" || mat2_structs.contains(&ty) {
+        } else if ty == "mat2" {
             // naga refuses a two-row matrix in a std140 block, so a mat2 (or
-            // an array of them, or a struct holding one) keeps a buffer of
-            // its own.
+            // an array of them) keeps a buffer of its own.
             out.push_str(&format!("layout(binding = {next_binding}) uniform {ty} {name}{array};"));
             next_binding += 1;
         } else {
