@@ -4290,6 +4290,9 @@ impl State {
             let Some((width, height)) = self.attachment_size(*color) else {
                 return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
             };
+            if width == 0 || height == 0 {
+                return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            }
             match size {
                 None => size = Some((width, height)),
                 Some((w, h)) if w == width && h == height => {}
@@ -4303,7 +4306,14 @@ impl State {
             }
         }
         let Some((width, height)) = size else {
-            return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+            // Something attached, but no colour image: complete in GLES2, yet
+            // this device only renders to a colour attachment, which GLES2
+            // lets an implementation refuse as unsupported.
+            return if fb.depth_stencil.is_some() {
+                GL_FRAMEBUFFER_UNSUPPORTED
+            } else {
+                GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+            };
         };
         match fb.depth_stencil {
             Some(FramebufferAttachment::Renderbuffer(id)) => {
@@ -6043,6 +6053,25 @@ mod tests {
         assert_eq!(
             s.framebuffer_status(FramebufferTarget::Draw),
             GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+        );
+    }
+
+    #[test]
+    fn a_framebuffer_with_only_depth_stencil_is_unsupported() {
+        let mut s = state();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        s.renderbuffer_create(1);
+        s.renderbuffer_storage_depth_stencil(1, 16, 16);
+        s.framebuffer_attach_renderbuffer(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::DepthStencil,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            s.framebuffer_status(FramebufferTarget::Draw),
+            GL_FRAMEBUFFER_UNSUPPORTED
         );
     }
 
