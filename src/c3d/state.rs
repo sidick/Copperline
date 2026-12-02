@@ -1971,6 +1971,10 @@ gl_enum! {
 pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 /// `GL_DEPTH_STENCIL_ATTACHMENT`.
 pub const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
+/// `GL_DEPTH_ATTACHMENT`: a renderbuffer's depth half only.
+pub const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+/// `GL_STENCIL_ATTACHMENT`: a renderbuffer's stencil half only.
+pub const GL_STENCIL_ATTACHMENT: u32 = 0x8D20;
 /// `GL_NONE`, `DRAW_BUFFERS`/`READ_BUFFER`'s "discarded"/"nothing
 /// selected" value.
 pub const GL_NONE: u32 = 0;
@@ -1984,6 +1988,10 @@ pub const GL_NONE: u32 = 0;
 pub enum FramebufferAttachmentPoint {
     Color(usize),
     DepthStencil,
+    /// Depth only (renderbuffers only; added draft 0.19).
+    Depth,
+    /// Stencil only (renderbuffers only; added draft 0.19).
+    Stencil,
 }
 
 impl FramebufferAttachmentPoint {
@@ -1994,6 +2002,12 @@ impl FramebufferAttachmentPoint {
         if value == GL_DEPTH_STENCIL_ATTACHMENT {
             return Some(FramebufferAttachmentPoint::DepthStencil);
         }
+        if value == GL_DEPTH_ATTACHMENT {
+            return Some(FramebufferAttachmentPoint::Depth);
+        }
+        if value == GL_STENCIL_ATTACHMENT {
+            return Some(FramebufferAttachmentPoint::Stencil);
+        }
         let idx = value.checked_sub(GL_COLOR_ATTACHMENT0)? as usize;
         (idx < max_color_attachments).then_some(FramebufferAttachmentPoint::Color(idx))
     }
@@ -2002,6 +2016,8 @@ impl FramebufferAttachmentPoint {
         match self {
             FramebufferAttachmentPoint::Color(i) => GL_COLOR_ATTACHMENT0 + i as u32,
             FramebufferAttachmentPoint::DepthStencil => GL_DEPTH_STENCIL_ATTACHMENT,
+            FramebufferAttachmentPoint::Depth => GL_DEPTH_ATTACHMENT,
+            FramebufferAttachmentPoint::Stencil => GL_STENCIL_ATTACHMENT,
         }
     }
 }
@@ -2076,7 +2092,19 @@ pub enum FramebufferAttachment {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Framebuffer {
     pub colors: Vec<Option<FramebufferAttachment>>,
+    /// What supplies the depth plane (and the stencil plane too unless
+    /// [`Self::stencil_rb`] is a different renderbuffer). With only a
+    /// stencil renderbuffer attached it is that renderbuffer.
     pub depth_stencil: Option<FramebufferAttachment>,
+    /// The renderbuffer attached for stencil (`STENCIL_ATTACHMENT` or
+    /// `DEPTH_STENCIL_ATTACHMENT`), which may differ from the depth one:
+    /// the two are then merged into one storage when the second is
+    /// attached (see `RenderOp::MergeStencil`).
+    #[serde(default)]
+    pub stencil_rb: Option<u32>,
+    /// A depth image is attached (rather than only a stencil one).
+    #[serde(default)]
+    pub depth_attached: bool,
     /// `DRAW_BUFFERS`: `draw_buffers[slot]` is the colour-attachment
     /// index a fragment shader's `gl_FragData[slot]` (or GLSL ES 3.00's
     /// `layout(location = slot) out`) reaches, or `None` (`GL_NONE`,
@@ -2101,6 +2129,8 @@ impl Framebuffer {
         Framebuffer {
             colors: vec![None; max_color_attachments],
             depth_stencil: None,
+            stencil_rb: None,
+            depth_attached: false,
             draw_buffers,
             read_buffer: (max_color_attachments > 0).then_some(0),
         }
@@ -3810,9 +3840,20 @@ impl State {
                     }
                 }
             }
-            if fb.depth_stencil == Some(target) {
+            let was_depth = fb.depth_stencil == Some(target);
+            let was_stencil = fb.stencil_rb == Some(id);
+            if was_depth || was_stencil {
                 if is_bound {
-                    fb.depth_stencil = None;
+                    if was_stencil {
+                        fb.stencil_rb = None;
+                    }
+                    if was_depth {
+                        fb.depth_attached = false;
+                        fb.depth_stencil =
+                            fb.stencil_rb.map(FramebufferAttachment::Renderbuffer);
+                    } else if !fb.depth_attached {
+                        fb.depth_stencil = None;
+                    }
                 } else {
                     kept = true;
                 }
@@ -3843,6 +3884,9 @@ impl State {
                 if fb.depth_stencil == Some(target) {
                     fb.depth_stencil = Some(moved);
                 }
+                if fb.stencil_rb == Some(id) {
+                    fb.stencil_rb = Some(retired);
+                }
             }
             self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: id, new: retired });
         } else {
@@ -3858,6 +3902,9 @@ impl State {
         let mut referenced_rb = BTreeSet::new();
         let mut referenced_tex = BTreeSet::new();
         for fb in self.framebuffers.values() {
+            if let Some(id) = fb.stencil_rb {
+                referenced_rb.insert(id);
+            }
             for attachment in fb.colors.iter().chain(std::iter::once(&fb.depth_stencil)) {
                 match attachment {
                     Some(FramebufferAttachment::Renderbuffer(id)) => {
@@ -4005,7 +4052,9 @@ impl State {
                     FramebufferAttachmentPoint::Color(_),
                     Some(RenderbufferStorage::Color { .. })
                 ) | (
-                    FramebufferAttachmentPoint::DepthStencil,
+                    FramebufferAttachmentPoint::DepthStencil
+                        | FramebufferAttachmentPoint::Depth
+                        | FramebufferAttachmentPoint::Stencil,
                     Some(RenderbufferStorage::DepthStencil { .. })
                 )
             );
@@ -4024,10 +4073,39 @@ impl State {
                     *slot = value;
                 }
             }
-            FramebufferAttachmentPoint::DepthStencil => fb.depth_stencil = value,
+            FramebufferAttachmentPoint::DepthStencil => {
+                fb.depth_stencil = value;
+                fb.stencil_rb = (renderbuffer != 0).then_some(renderbuffer);
+                fb.depth_attached = value.is_some();
+            }
+            FramebufferAttachmentPoint::Depth => {
+                fb.depth_attached = value.is_some();
+                fb.depth_stencil = if value.is_some() {
+                    value
+                } else {
+                    fb.stencil_rb.map(FramebufferAttachment::Renderbuffer)
+                };
+            }
+            FramebufferAttachmentPoint::Stencil => {
+                fb.stencil_rb = (renderbuffer != 0).then_some(renderbuffer);
+                if !fb.depth_attached {
+                    fb.depth_stencil = value;
+                }
+            }
         }
         self.collect_retired_renderbuffers();
         Ok(())
+    }
+
+    /// The pair of renderbuffers `(stencil, depth)` whose storage must be
+    /// merged after an attach: a depth renderbuffer and a *different*
+    /// stencil renderbuffer are attached together.
+    pub fn framebuffer_stencil_merge(&self, target: FramebufferTarget) -> Option<(u32, u32)> {
+        let fb = self.framebuffers.get(&self.framebuffer_binding(target))?;
+        match (fb.depth_attached, fb.stencil_rb, fb.depth_stencil) {
+            (true, Some(s), Some(FramebufferAttachment::Renderbuffer(d))) if s != d => Some((s, d)),
+            _ => None,
+        }
     }
 
     /// `FRAMEBUFFER_ATTACH_TEXTURE`. A colour attachment point accepts
@@ -4081,6 +4159,13 @@ impl State {
                 }
                 None
             }
+            // Depth-only and stencil-only points take renderbuffers only.
+            FramebufferAttachmentPoint::Depth | FramebufferAttachmentPoint::Stencil => {
+                if texture != 0 {
+                    return Err(ErrorCode::BadArg);
+                }
+                return Ok(());
+            }
         };
         self.check_texture_kind(texture, TextureKind::Flat)?;
         let Some(fb) = self.framebuffers.get_mut(&fb_id) else {
@@ -4093,7 +4178,11 @@ impl State {
                     *slot = value;
                 }
             }
-            None => fb.depth_stencil = value,
+            None => {
+                fb.depth_stencil = value;
+                fb.stencil_rb = None;
+                fb.depth_attached = value.is_some();
+            }
         }
         self.collect_retired_renderbuffers();
         Ok(())
@@ -6612,6 +6701,39 @@ mod tests {
             ),
             Err(ErrorCode::BadArg)
         );
+    }
+
+    #[test]
+    fn separate_depth_and_stencil_renderbuffers_are_tracked_and_merged() {
+        let mut s = state();
+        s.framebuffer_create(1);
+        s.bind_framebuffer(FramebufferTarget::Both, 1);
+        for id in [1, 2] {
+            s.renderbuffer_create(id);
+            s.renderbuffer_storage_depth_stencil(id, 16, 16);
+        }
+        let attach = |s: &mut State, p, rb| {
+            s.framebuffer_attach_renderbuffer(FramebufferTarget::Draw, p, rb).unwrap()
+        };
+        attach(&mut s, FramebufferAttachmentPoint::Depth, 1);
+        assert_eq!(s.framebuffer_stencil_merge(FramebufferTarget::Draw), None);
+        attach(&mut s, FramebufferAttachmentPoint::Stencil, 2);
+        assert_eq!(s.framebuffer_stencil_merge(FramebufferTarget::Draw), Some((2, 1)));
+        // Detaching depth leaves the stencil renderbuffer as the only image.
+        attach(&mut s, FramebufferAttachmentPoint::Depth, 0);
+        let fb = s.framebuffer(1).unwrap();
+        assert_eq!(fb.depth_stencil, Some(FramebufferAttachment::Renderbuffer(2)));
+        assert!(!fb.depth_attached);
+        // Re-attaching depth, then deleting the depth renderbuffer, keeps stencil.
+        attach(&mut s, FramebufferAttachmentPoint::Depth, 1);
+        s.renderbuffer_destroy(1);
+        let fb = s.framebuffer(1).unwrap();
+        assert_eq!(fb.depth_stencil, Some(FramebufferAttachment::Renderbuffer(2)));
+        assert_eq!(fb.stencil_rb, Some(2));
+        assert!(!fb.depth_attached);
+        // Detaching stencil too leaves nothing.
+        attach(&mut s, FramebufferAttachmentPoint::Stencil, 0);
+        assert_eq!(s.framebuffer(1).unwrap().depth_stencil, None);
     }
 
     #[test]

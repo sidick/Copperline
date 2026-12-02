@@ -229,6 +229,18 @@ pub enum RenderOp<'a> {
         /// top row first: the uploaded rectangle is written mirrored.
         flip: bool,
     },
+    /// A depth renderbuffer and a different stencil renderbuffer were
+    /// attached together: the stencil one's stencil plane is copied into
+    /// the depth one's storage, which the stencil one then shares, so
+    /// the pair draws as one combined depth/stencil image.
+    MergeStencil {
+        stencil: u32,
+        depth: u32,
+        width: u32,
+        height: u32,
+        samples: u32,
+        namespace: state::Namespace,
+    },
     /// `TEX_COPY_IMAGE` (`glCopyTexImage2D`): defines a level from the
     /// draw surface's rectangle.
     TexCopyImage {
@@ -2276,6 +2288,19 @@ impl Context {
                         .framebuffer_attach_renderbuffer(target, attachment, renderbuffer)
                 {
                     self.latch_protocol_error(code, start);
+                } else if let Some((stencil, depth)) = self.state.framebuffer_stencil_merge(target) {
+                    if let Some(state::RenderbufferStorage::DepthStencil { width, height, samples }) =
+                        self.state.renderbuffer(depth).and_then(|rb| rb.storage)
+                    {
+                        out.push(RenderOp::MergeStencil {
+                            stencil,
+                            depth,
+                            width,
+                            height,
+                            samples,
+                            namespace: self.state.namespace(),
+                        });
+                    }
                 }
             }
             Command::FramebufferAttachTexture {

@@ -5710,7 +5710,9 @@ impl Renderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: self.depth_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -5722,6 +5724,82 @@ impl Renderer {
             .expect("just inserted or present")
             .1
             .clone()
+    }
+
+    /// `RenderOp::MergeStencil`: copies renderbuffer `stencil`'s stencil
+    /// plane into renderbuffer `depth`'s storage and points `stencil` at
+    /// that storage, so the two draw as one depth/stencil image. Does
+    /// nothing unless both have storage of the same size, without
+    /// multisampling, that is not already shared.
+    fn op_merge_stencil(
+        &mut self,
+        stencil: u32,
+        depth: u32,
+        (width, height, samples): (u32, u32, u32),
+        namespace: Namespace,
+    ) -> Result<(), RenderError> {
+        let (skey, dkey) = ((namespace, stencil), (namespace, depth));
+        // The depth renderbuffer's storage is created on first use, which
+        // this attach precedes: create it now so the pair can share it.
+        self.ensure_renderbuffer_depth(namespace, depth, width, height, samples);
+        let Some(d) = self.renderbuffer_depth.get(&dkey) else {
+            return Ok(());
+        };
+        let Some(s) = self.renderbuffer_depth.get(&skey) else {
+            // The stencil renderbuffer has no storage yet: it simply
+            // shares the depth renderbuffer's.
+            let shared = (d.0.clone(), d.1.clone(), d.2, d.3, d.4);
+            self.renderbuffer_depth.insert(skey, shared);
+            return Ok(());
+        };
+        if s.0 == d.0 || (s.2, s.3, s.4) != (d.2, d.3, d.4) || s.4 > 1 {
+            return Ok(());
+        }
+        let size = wgpu::Extent3d {
+            width: s.2.max(1),
+            height: s.3.max(1),
+            depth_or_array_layers: 1,
+        };
+        // A texture-to-texture copy must take every aspect, which would
+        // overwrite the depth plane too: go through a buffer, which can
+        // name the stencil aspect alone.
+        let row = size.width.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("c3d merge stencil staging"),
+            size: u64::from(row) * u64::from(size.height),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let plane = |texture| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::StencilOnly,
+        };
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row),
+            rows_per_image: Some(size.height),
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("c3d merge stencil"),
+            });
+        encoder.copy_texture_to_buffer(
+            plane(&s.0),
+            wgpu::TexelCopyBufferInfo { buffer: &staging, layout },
+            size,
+        );
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &staging, layout },
+            plane(&d.0),
+            size,
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let merged = (d.0.clone(), d.1.clone(), d.2, d.3, d.4);
+        self.renderbuffer_depth.insert(skey, merged);
+        Ok(())
     }
 
     /// A `DEPTH`-format texture object's own real depth-capable storage
@@ -6940,6 +7018,14 @@ impl Renderer {
                 *id, *level, *x, *y, *width, *height, *format, *row_bytes, *data, *namespace,
                 *flip, mem,
             ),
+            RenderOp::MergeStencil {
+                stencil,
+                depth,
+                width,
+                height,
+                samples,
+                namespace,
+            } => self.op_merge_stencil(*stencil, *depth, (*width, *height, *samples), *namespace),
             RenderOp::SurfaceReadback { x, y, w, h, state } => {
                 self.op_surface_readback(*x, *y, *w, *h, state, mem)
             }
