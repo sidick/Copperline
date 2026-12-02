@@ -3338,6 +3338,24 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
             edits.push((d.body.1, d.stmt.1, " } }".to_string()));
         }
     }
+    if let (false, Some(at)) = (rewrites.scalar_calls.is_empty(), rewrites.helpers_at) {
+        if at <= source.len() {
+            for &(start, end, helper) in &rewrites.scalar_calls {
+                edits.push((start, end, helper.to_string()));
+            }
+            // naga only takes these built-ins on vectors.
+            edits.push((
+                at,
+                at,
+                "float c3d_dot1(float a, float b) { return a * b; }\n\
+                 float c3d_normalize1(float a) { return a / abs(a); }\n\
+                 float c3d_faceforward1(float n, float i, float r) { return r * i < 0.0 ? n : -n; }\n\
+                 float c3d_reflect1(float i, float n) { return i - 2.0 * n * i * n; }\n\
+                 float c3d_refract1(float i, float n, float eta) { float k = 1.0 - eta * eta * (1.0 - n * i * n * i); return k < 0.0 ? 0.0 : eta * i - (eta * n * i + sqrt(k)) * n; }\n"
+                    .to_string(),
+            ));
+        }
+    }
     if edits.is_empty() {
         return source.to_string();
     }
@@ -4336,6 +4354,18 @@ mod tests {
         let out = rewrite_to_core_profile(src, ShaderStage::Vertex);
         let r = compile(src, ShaderStage::Vertex);
         assert!(matches!(r, CompileResult::Ok(_)), "{r:?}\n{out}");
+    }
+
+    #[test]
+    fn geometric_built_ins_accept_scalar_floats() {
+        for call in ["dot(a, b)", "normalize(a)", "faceforward(a, b, c)", "reflect(a, b)", "refract(a, b, 0.5)"] {
+            let src = format!(
+                "precision mediump float;\nuniform float a;\nuniform float b;\nuniform float c;\n\
+                 void main() {{ gl_FragColor = vec4({call}, 0.0, 0.0, 1.0); }}\n"
+            );
+            let r = compile(&src, ShaderStage::Fragment);
+            assert!(matches!(r, CompileResult::Ok(_)), "{call}: {r:?}");
+        }
     }
 
     #[test]

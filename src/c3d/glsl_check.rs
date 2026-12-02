@@ -165,6 +165,8 @@ struct Checker {
     bool_truncations: Vec<(usize, usize, u8)>,
     do_whiles: Vec<DoWhile>,
     continues: u32,
+    scalar_calls: Vec<(usize, usize, &'static str)>,
+    first_function: Option<usize>,
 }
 
 /// A `do { ... continue; ... } while (cond);`. naga's front end emits the
@@ -213,6 +215,13 @@ pub struct Rewrites {
     pub bool_truncations: Vec<(usize, usize, u8)>,
     /// `do`/`while` loops containing a `continue` (see [`DoWhile`]).
     pub do_whiles: Vec<DoWhile>,
+    /// Calls of dot/normalize/faceforward/reflect/refract on scalar floats,
+    /// which naga only takes on vectors: the callee's byte range and the name
+    /// of the scalar helper to call instead.
+    pub scalar_calls: Vec<(usize, usize, &'static str)>,
+    /// Where the helpers for `scalar_calls` can be defined: the start of the
+    /// first function definition.
+    pub helpers_at: Option<usize>,
 }
 
 /// [`check`], plus the edits naga needs (see [`Rewrites`]).
@@ -233,6 +242,8 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
         do_whiles: Vec::new(),
         continues: 0,
         bool_truncations: Vec::new(),
+        scalar_calls: Vec::new(),
+        first_function: None,
     };
     c.declare_builtins();
     for decl in &tu.0 {
@@ -252,6 +263,8 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
             bare_declarations: c.bare_declarations,
             bool_truncations: c.bool_truncations,
             do_whiles: c.do_whiles,
+            scalar_calls: c.scalar_calls,
+            helpers_at: c.first_function,
         },
     )
 }
@@ -645,6 +658,11 @@ impl Checker {
     }
 
     fn function_definition(&mut self, f: &FunctionDefinition) {
+        if self.first_function.is_none() {
+            if let Some(span) = f.span {
+                self.first_function = Some(usize::from(span.range().start()));
+            }
+        }
         let params = self.function_prototype(&f.prototype, true);
         if self.err.is_some() {
             return;
@@ -1117,6 +1135,21 @@ impl Checker {
                 }
                 if let Some(overloads) = self.funcs.get(name) {
                     return self.user_call(name, overloads_snapshot(overloads), &vals);
+                }
+                let scalar = |n: usize| {
+                    vals.len() == n && vals.iter().all(|v| v.ty == Ty::Scalar(B::Float))
+                };
+                let helper = match name {
+                    "dot" if scalar(2) => Some("c3d_dot1"),
+                    "normalize" if scalar(1) => Some("c3d_normalize1"),
+                    "faceforward" if scalar(3) => Some("c3d_faceforward1"),
+                    "reflect" if scalar(2) => Some("c3d_reflect1"),
+                    "refract" if scalar(3) => Some("c3d_refract1"),
+                    _ => None,
+                };
+                if let (Some(helper), Some(span)) = (helper, e.span) {
+                    let r = span.range();
+                    self.scalar_calls.push((usize::from(r.start()), usize::from(r.end()), helper));
                 }
                 self.builtin_call(name, &vals, all_const)
             }
