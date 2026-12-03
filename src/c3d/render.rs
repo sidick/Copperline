@@ -4574,7 +4574,7 @@ fn decode_struct_leaf_name(name: &str) -> Option<String> {
 /// (non-sampler) uniform remains a separate, pre-existing, wider gap:
 /// every non-sampler uniform still reports `1` regardless of its real
 /// GLSL array length; see `compute_uniform_interface`.
-fn module_samplers(module: &naga::Module) -> Vec<(String, u32, u32, u32, u32)> {
+fn module_samplers(module: &naga::Module) -> Vec<(String, u32, u32, u32, u32, bool)> {
     module
         .global_variables
         .iter()
@@ -4588,7 +4588,7 @@ fn module_samplers(module: &naga::Module) -> Vec<(String, u32, u32, u32, u32)> {
             // `inject_uniform_bindings` doc comment. Unwrap one level so
             // an array-of-samplers is still reflected as one uniform,
             // and read its length off the same `Array` type.
-            let (image_ty, array_len) = match module.types[gv.ty].inner {
+            let (image_ty, array_len, is_array) = match module.types[gv.ty].inner {
                 naga::TypeInner::Array {
                     base,
                     size: naga::ArraySize::Constant(n),
@@ -4597,8 +4597,8 @@ fn module_samplers(module: &naga::Module) -> Vec<(String, u32, u32, u32, u32)> {
                 | naga::TypeInner::BindingArray {
                     base,
                     size: naga::ArraySize::Constant(n),
-                } => (&module.types[base].inner, n.get()),
-                ref inner => (inner, 1),
+                } => (&module.types[base].inner, n.get(), true),
+                ref inner => (inner, 1, false),
             };
             let gl_type = match *image_ty {
                 naga::TypeInner::Image {
@@ -4626,6 +4626,7 @@ fn module_samplers(module: &naga::Module) -> Vec<(String, u32, u32, u32, u32)> {
                 samp_binding,
                 gl_type,
                 array_len,
+                is_array,
             ))
         })
         .collect()
@@ -4683,8 +4684,8 @@ fn compute_uniform_interface(
             });
         }
     }
-    for (name, tex_binding, samp_binding, gl_type, array_len) in module_samplers(vs) {
-        let name = if array_len > 1 { format!("{name}[0]") } else { name };
+    for (name, tex_binding, samp_binding, gl_type, array_len, is_array) in module_samplers(vs) {
+        let name = if is_array { format!("{name}[0]") } else { name };
         merged.push(Merged {
             name,
             gl_type,
@@ -4697,8 +4698,8 @@ fn compute_uniform_interface(
             },
         });
     }
-    for (name, tex_binding, samp_binding, gl_type, array_len) in module_samplers(fs) {
-        let name = if array_len > 1 { format!("{name}[0]") } else { name };
+    for (name, tex_binding, samp_binding, gl_type, array_len, is_array) in module_samplers(fs) {
+        let name = if is_array { format!("{name}[0]") } else { name };
         if let Some(existing) = merged.iter_mut().find(|m| m.name == name) {
             existing.binding.fragment_binding = Some(tex_binding);
             existing.binding.fragment_sampler_binding = Some(samp_binding);
@@ -13125,16 +13126,31 @@ impl Renderer {
                 bind_group_slot_samplers.push((slot, keys.clone()));
             }
         }
-        let uniform_bind_group = if bind_group_layout_entries.is_empty() {
-            None
-        } else {
+        // Metal refuses a bind group holding both a binding array and a
+        // uniform buffer, so sampler arrays get a group of their own
+        // (group 1, `glsl.rs` emits `set = 1` for them).
+        let (array_layout_entries, bind_group_layout_entries): (Vec<_>, Vec<_>) =
+            bind_group_layout_entries.into_iter().partition(|e| e.count.is_some());
+        let (array_slot_textures, bind_group_slot_textures): (Vec<_>, Vec<_>) =
+            bind_group_slot_textures.into_iter().partition(|(_, ids)| ids.len() > 1);
+        let (array_slot_samplers, bind_group_slot_samplers): (Vec<_>, Vec<_>) =
+            bind_group_slot_samplers.into_iter().partition(|(_, keys)| keys.len() > 1);
+        let build_group = |label: &'static str,
+                           layout_entries: &[wgpu::BindGroupLayoutEntry],
+                           slot_buffers: &[(u32, usize)],
+                           slot_textures: &[(u32, Vec<u32>)],
+                           slot_samplers: &[(u32, Vec<SamplerKey>)]|
+         -> Option<(wgpu::BindGroupLayout, wgpu::BindGroup)> {
+            if layout_entries.is_empty() {
+                return None;
+            }
             let layout = self
                 .device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("c3d programmable uniform bind group layout"),
-                    entries: &bind_group_layout_entries,
+                    label: Some(label),
+                    entries: layout_entries,
                 });
-            let mut entries: Vec<wgpu::BindGroupEntry> = bind_group_slot_buffers
+            let mut entries: Vec<wgpu::BindGroupEntry> = slot_buffers
                 .iter()
                 .map(|&(binding, idx)| wgpu::BindGroupEntry {
                     binding,
@@ -13146,7 +13162,7 @@ impl Renderer {
             // resource variants borrow the slice itself, not just its
             // elements, so the `Vec`s need to outlive the `BindGroupEntry`
             // that references them.
-            let texture_views: Vec<Vec<&wgpu::TextureView>> = bind_group_slot_textures
+            let texture_views: Vec<Vec<&wgpu::TextureView>> = slot_textures
                 .iter()
                 .map(|(_, ids)| {
                     ids.iter()
@@ -13154,7 +13170,7 @@ impl Renderer {
                         .collect()
                 })
                 .collect();
-            entries.extend(bind_group_slot_textures.iter().zip(&texture_views).map(
+            entries.extend(slot_textures.iter().zip(&texture_views).map(
                 |(&(binding, _), views)| wgpu::BindGroupEntry {
                     binding,
                     resource: if let [view] = views[..] {
@@ -13164,7 +13180,7 @@ impl Renderer {
                     },
                 },
             ));
-            let samplers: Vec<Vec<&wgpu::Sampler>> = bind_group_slot_samplers
+            let samplers: Vec<Vec<&wgpu::Sampler>> = slot_samplers
                 .iter()
                 .map(|(_, keys)| {
                     keys.iter()
@@ -13172,7 +13188,7 @@ impl Renderer {
                         .collect()
                 })
                 .collect();
-            entries.extend(bind_group_slot_samplers.iter().zip(&samplers).map(
+            entries.extend(slot_samplers.iter().zip(&samplers).map(
                 |(&(binding, _), samps)| wgpu::BindGroupEntry {
                     binding,
                     resource: if let [samp] = samps[..] {
@@ -13183,22 +13199,42 @@ impl Renderer {
                 },
             ));
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("c3d programmable uniform bind group"),
+                label: Some(label),
                 layout: &layout,
                 entries: &entries,
             });
             Some((layout, bind_group))
         };
+        let uniform_bind_group = build_group(
+            "c3d programmable uniform bind group",
+            &bind_group_layout_entries,
+            &bind_group_slot_buffers,
+            &bind_group_slot_textures,
+            &bind_group_slot_samplers,
+        );
+        let array_bind_group = build_group(
+            "c3d programmable sampler array bind group",
+            &array_layout_entries,
+            &[],
+            &array_slot_textures,
+            &array_slot_samplers,
+        );
 
-        let bind_group_layouts: &[Option<&wgpu::BindGroupLayout>] = match &uniform_bind_group {
-            Some((layout, _)) => &[Some(layout)],
-            None => &[],
-        };
+        // Group 0 is always present when group 1 is, even if empty, so the
+        // group indices line up with the shaders' `set` numbers.
+        let bind_group_layouts: Vec<Option<&wgpu::BindGroupLayout>> =
+            match (&uniform_bind_group, &array_bind_group) {
+                (None, None) => vec![],
+                (Some((l, _)), None) => vec![Some(l)],
+                (g0, Some((l1, _))) => {
+                    vec![g0.as_ref().map(|(l, _)| l), Some(l1)]
+                }
+            };
         let pipeline_layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("c3d programmable pipeline layout"),
-                bind_group_layouts,
+                bind_group_layouts: &bind_group_layouts,
                 immediate_size: 0,
             });
 
@@ -13495,6 +13531,9 @@ impl Renderer {
                 pass.set_blend_constant(Self::blend_constant(state));
                 if let Some((_, bind_group)) = &uniform_bind_group {
                     pass.set_bind_group(0, bind_group, &[]);
+                }
+                if let Some((_, bind_group)) = &array_bind_group {
+                    pass.set_bind_group(1, bind_group, &[]);
                 }
                 if let Some((x, y, sw, sh)) =
                     Self::clamped_scissor_rect(state, target_width, target_height)

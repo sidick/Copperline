@@ -1303,9 +1303,10 @@ fn inject_packed_uniform_bindings(source: &str, stage: ShaderStage) -> Option<St
             let texture_type = if ty == "sampler2D" { "texture2D" } else { "textureCube" };
             // One binding each for the texture and sampler halves, for the
             // whole array when it is one (see the unpacked path).
+            let set = if array.is_empty() { "" } else { "set = 1, " };
             out.push_str(&format!(
-                "layout(binding = {next_binding}) uniform {texture_type} {name}_tex{array};\n\
-                 layout(binding = {}) uniform sampler {name}_samp{array};",
+                "layout({set}binding = {next_binding}) uniform {texture_type} {name}_tex{array};\n\
+                 layout({set}binding = {}) uniform sampler {name}_samp{array};",
                 next_binding + 1
             ));
             next_binding += 2;
@@ -1413,9 +1414,10 @@ fn inject_separate_uniform_bindings(source: &str, stage: ShaderStage) -> String 
             // sampler uniform takes the `""` suffix, unchanged from before.
             let array_len = leading_bracket_len(after_name).unwrap_or(0);
             let array_suffix = &after_name[..array_len];
+            let set = if array_suffix.is_empty() { "" } else { "set = 1, " };
             out.push_str(&format!(
-                "layout(binding = {next_binding}) uniform {texture_type} {name}_tex{array_suffix};\n\
-                 layout(binding = {}) uniform sampler {name}_samp{array_suffix}",
+                "layout({set}binding = {next_binding}) uniform {texture_type} {name}_tex{array_suffix};\n\
+                 layout({set}binding = {}) uniform sampler {name}_samp{array_suffix}",
                 next_binding + 1
             ));
             next_binding += 2;
@@ -4016,9 +4018,6 @@ pub fn apply_lod_bias(module: &mut naga::Module, bias_by_binding: &[(u32, f32)])
             .iter()
             .filter_map(|(handle, gv)| {
                 let binding = gv.binding.as_ref()?;
-                if binding.group != 0 {
-                    return None;
-                }
                 bias_by_binding
                     .iter()
                     .find(|&&(b, bias)| b == binding.binding && bias != 0.0)
