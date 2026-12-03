@@ -634,7 +634,73 @@ fn demote_const_initializers(source: &str) -> (String, String) {
         cursor = at + "const".len() + end + 1;
     }
     out.push_str(&source[cursor..]);
+    let out = demote_dependent_globals(&out, &mut demoted, &mut prologue);
     (out, prologue)
+}
+
+/// A plain global whose initializer reads a demoted `const` (now itself
+/// assigned at the start of `main`) would be evaluated before that
+/// assignment, so it is demoted too, in source order after the `const`s.
+fn demote_dependent_globals(source: &str, demoted: &mut Vec<String>, prologue: &mut String) -> String {
+    if demoted.is_empty() {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len());
+    let (mut depth, mut start) = (0i32, 0usize);
+    let bytes = source.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push_str(&source[start..=i]);
+                    start = i + 1;
+                }
+            }
+            b';' if depth == 0 => {
+                let stmt = &source[start..i];
+                start = i + 1;
+                match plain_global_initializer(stmt) {
+                    Some((head, name, init)) if demoted.iter().any(|d| contains_word(init, d)) => {
+                        out.push_str(&format!("{head} {name};"));
+                        prologue.push_str(&format!("{name} = {init};"));
+                        demoted.push(name.to_string());
+                    }
+                    _ => {
+                        out.push_str(stmt);
+                        out.push(';');
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&source[start..]);
+    out
+}
+
+/// `(type-with-precision, name, initializer)` of `[precision] type name =
+/// init` with no storage qualifier, array or second declarator.
+fn plain_global_initializer(stmt: &str) -> Option<(&str, &str, &str)> {
+    let eq = stmt.find('=')?;
+    if stmt[eq + 1..].starts_with('=') || stmt[..eq].ends_with(['!', '<', '>']) {
+        return None;
+    }
+    let (head, init) = (stmt[..eq].trim(), stmt[eq + 1..].trim());
+    if head.contains(['[', ',', '(']) || init.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = head.split_whitespace().collect();
+    if !(2..=3).contains(&words.len())
+        || words.iter().any(|w| matches!(*w, "const" | "uniform" | "attribute" | "varying" | "struct" | "layout"))
+    {
+        return None;
+    }
+    let name = *words.last()?;
+    let ty_end = head.rfind(name)?;
+    Some((head[..ty_end].trim(), name, init))
 }
 
 /// Lowers the GLSL ES constructs naga cannot take as written: matrix
@@ -4437,6 +4503,20 @@ mod tests {
         let (error, rewrites) = super::super::glsl_check::check_with_rewrites(&tu, stage);
         assert_eq!(error, None);
         apply_source_rewrites(src, &rewrites)
+    }
+
+    #[test]
+    fn a_global_initialised_from_a_demoted_const_is_assigned_in_main() {
+        let src = "precision mediump float;\n\
+                   const float s = -3.0 + sqrt(6.25);\n\
+                   const int c = int(s) + 2;\n\
+                   int d = c + 8 - c;\n\
+                   void main() { gl_FragColor = vec4(float(d)); }\n";
+        let lowered = lower_unsupported_constructs(src, ShaderStage::Fragment);
+        assert!(lowered.contains("int d;"), "{lowered}");
+        let assign_c = lowered.find("c = int(s)").expect(&lowered);
+        let assign_d = lowered.find("d = c + 8 - c").expect(&lowered);
+        assert!(assign_c < assign_d, "d is assigned after c: {lowered}");
     }
 
     #[test]
