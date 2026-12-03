@@ -232,7 +232,7 @@ impl Default for DeviceConfig {
             max_surfaces: 16,
             max_lights: 8,
             max_clip_planes: 6,
-            max_texture_size: 1024,
+            max_texture_size: 2048,
             max_surface_width: 1024,
             max_surface_height: 768,
             max_shaders: 512,

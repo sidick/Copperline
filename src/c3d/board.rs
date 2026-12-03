@@ -983,7 +983,7 @@ impl C3dBoard {
             APERTURE_SIZE => self.aperture_size(),
             MAX_CONTEXTS => CONTEXT_COUNT as u32,
             MAX_RING_SIZE => RING_SIZE_LIMIT,
-            MAX_TEXTURE_SIZE => 1024,
+            MAX_TEXTURE_SIZE => 2048,
             // `MAX_TEXTURE_UNITS > 1` is documented to imply
             // `CAP_MULTITEXTURE`, so a masked bit caps the report at 1.
             // `device_config().max_texture_units` is itself `>= 8`
