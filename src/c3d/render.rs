@@ -11595,8 +11595,23 @@ impl Renderer {
                 glsl::CompileResult::Err(_) => Some(false),
             }
         };
+        let mismatch = match (vertex, fragment) {
+            (Some(v), Some(f)) => match (
+                self.shaders.get(&(namespace, v)).and_then(|s| s.compiled.as_ref()),
+                self.shaders.get(&(namespace, f)).and_then(|s| s.compiled.as_ref()),
+            ) {
+                (Some(glsl::CompileResult::Ok(vs)), Some(glsl::CompileResult::Ok(fs))) => {
+                    glsl::varying_type_mismatch(vs, fs)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let (link_status, info_log) = match (vertex, compiled(vertex), fragment, compiled(fragment))
         {
+            (Some(_), Some(true), Some(_), Some(true)) if mismatch.is_some() => {
+                (false, mismatch.unwrap_or_default())
+            }
             (Some(_), Some(true), Some(_), Some(true)) => (true, String::new()),
             (None, _, _, _) => (false, "no vertex shader attached".to_string()),
             (_, _, None, _) => (false, "no fragment shader attached".to_string()),

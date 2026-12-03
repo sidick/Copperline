@@ -163,6 +163,7 @@ struct Checker {
     struct_eqs: Vec<StructEq>,
     bare_declarations: Vec<(usize, usize)>,
     bool_truncations: Vec<(usize, usize, u8)>,
+    bool_widenings: Vec<(usize, usize, &'static str)>,
     do_whiles: Vec<DoWhile>,
     continues: u32,
     scalar_calls: Vec<(usize, usize, &'static str)>,
@@ -213,6 +214,11 @@ pub struct Rewrites {
     /// end converts every component and leaves the result too wide, so the
     /// argument is cut to the target's width first.
     pub bool_truncations: Vec<(usize, usize, u8)>,
+    /// The argument range and cast (`float`/`int`) of a numeric vector or
+    /// matrix constructor given a single bool scalar (`vec2(b)`,
+    /// `mat3(b)`): naga's splat of a bool misconverts, so the argument is
+    /// cast to the component type first.
+    pub bool_widenings: Vec<(usize, usize, &'static str)>,
     /// `do`/`while` loops containing a `continue` (see [`DoWhile`]).
     pub do_whiles: Vec<DoWhile>,
     /// Calls of dot/normalize/faceforward/reflect/refract on scalar floats,
@@ -242,6 +248,7 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
         do_whiles: Vec::new(),
         continues: 0,
         bool_truncations: Vec::new(),
+        bool_widenings: Vec::new(),
         scalar_calls: Vec::new(),
         first_function: None,
     };
@@ -262,6 +269,7 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
             struct_eqs: c.struct_eqs,
             bare_declarations: c.bare_declarations,
             bool_truncations: c.bool_truncations,
+            bool_widenings: c.bool_widenings,
             do_whiles: c.do_whiles,
             scalar_calls: c.scalar_calls,
             helpers_at: c.first_function,
@@ -1120,6 +1128,17 @@ impl Checker {
                         if let Some(span) = arg.span {
                             let r = span.range();
                             self.bool_truncations.push((usize::from(r.start()), usize::from(r.end()), n as u8));
+                        }
+                    }
+                }
+                if let ([Ty::Scalar(B::Bool)], [arg], Some(b)) =
+                    (&vals.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()[..], args, target.base())
+                {
+                    if matches!(target, Ty::Vec(..) | Ty::Mat(_)) && b != B::Bool {
+                        if let Some(span) = arg.span {
+                            let r = span.range();
+                            let cast = if b == B::Int { "int" } else { "float" };
+                            self.bool_widenings.push((usize::from(r.start()), usize::from(r.end()), cast));
                         }
                     }
                 }

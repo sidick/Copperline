@@ -997,6 +997,40 @@ fn inject_varying_locations(source: &str, direction: &str) -> String {
     out
 }
 
+/// The first varying the two stages declare with the same name but a
+/// different type, as a link error message: GLSL ES 1.00 requires matching
+/// declarations (a fragment varying the vertex stage lacks is not an error
+/// here, see [`align_varyings`]).
+pub fn varying_type_mismatch(vs: &naga::Module, fs: &naga::Module) -> Option<String> {
+    let mut outputs: Vec<(&str, &naga::TypeInner)> = Vec::new();
+    for ep in vs.entry_points.iter().filter(|e| e.stage == naga::ShaderStage::Vertex) {
+        let Some(result) = &ep.function.result else { continue };
+        if let naga::TypeInner::Struct { members, .. } = &vs.types[result.ty].inner {
+            for m in members {
+                if let (Some(name), Some(naga::Binding::Location { .. })) = (&m.name, &m.binding) {
+                    outputs.push((name, &vs.types[m.ty].inner));
+                }
+            }
+        }
+    }
+    for ep in fs.entry_points.iter().filter(|e| e.stage == naga::ShaderStage::Fragment) {
+        for arg in &ep.function.arguments {
+            let (Some(name), Some(naga::Binding::Location { .. })) = (&arg.name, &arg.binding) else {
+                continue;
+            };
+            let inner = &fs.types[arg.ty].inner;
+            if let Some((_, other)) = outputs.iter().find(|(n, _)| n == name) {
+                if *other != inner {
+                    return Some(format!(
+                        "varying '{name}' has a different type in the vertex and fragment shaders"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Renumbers `fs`'s varying inputs to the locations `vs` gave the
 /// same-named outputs. Each stage numbers its own varyings in declaration
 /// order ([`inject_varying_locations`]), which only agrees across stages
@@ -1554,6 +1588,27 @@ pub enum CompileResult {
 impl CompileResult {
     pub fn is_ok(&self) -> bool {
         matches!(self, CompileResult::Ok(_))
+    }
+}
+
+/// A non-void function that can run off its end (`float f(float x) { if (x > 0.0)
+/// return -x; }`) comes out of naga's front end with a bare `return;` there,
+/// which does not validate. GLSL leaves the value undefined, so return zero.
+fn fill_missing_returns(module: &mut naga::Module) {
+    for (_, function) in module.functions.iter_mut() {
+        let Some(ty) = function.result.as_ref().map(|r| r.ty) else {
+            continue;
+        };
+        let expressions = &mut function.expressions;
+        let mut zero = None;
+        for_each_statement_mut(&mut function.body, &mut |statement| {
+            if let naga::Statement::Return { value: value @ None } = statement {
+                let handle = *zero.get_or_insert_with(|| {
+                    expressions.append(naga::Expression::ZeroValue(ty), naga::Span::UNDEFINED)
+                });
+                *value = Some(handle);
+            }
+        });
     }
 }
 
@@ -3320,6 +3375,12 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
             edits.push((start, start, "(".to_string()));
         }
     }
+    for &(start, end, cast) in &rewrites.bool_widenings {
+        if end <= source.len() && start < end {
+            edits.push((end, end, ")".to_string()));
+            edits.push((start, start, format!("{cast}(")));
+        }
+    }
     for &(start, end) in &rewrites.bare_declarations {
         if end <= source.len() && start < end {
             edits.push((end, end, " }".to_string()));
@@ -3415,6 +3476,7 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
         Ok(mut module) => {
             fix_sampler_binding_array_types(&mut module);
             order_functions_callee_first(&mut module);
+            fill_missing_returns(&mut module);
             force_point_size_to_one(&mut module);
             CompileResult::Ok(Box::new(module))
         }
@@ -4366,6 +4428,55 @@ mod tests {
             let r = compile(&src, ShaderStage::Fragment);
             assert!(matches!(r, CompileResult::Ok(_)), "{call}: {r:?}");
         }
+    }
+
+    fn lowered(src: &str, stage: ShaderStage) -> String {
+        use glsl_lang::ast::TranslationUnit;
+        use glsl_lang::parse::{DefaultParse, ParseOptions};
+        let options = ParseOptions { default_version: 100, ..Default::default() };
+        let (tu, _, _) = TranslationUnit::parse_with_options(src, &options).unwrap();
+        let (error, rewrites) = super::super::glsl_check::check_with_rewrites(&tu, stage);
+        assert_eq!(error, None);
+        apply_source_rewrites(src, &rewrites)
+    }
+
+    #[test]
+    fn a_bool_scalar_in_a_numeric_constructor_is_cast_first() {
+        let src = "precision mediump float;\nuniform bool b;\n\
+                   void main() { vec2 v = vec2(b); ivec3 i = ivec3(b); mat2 m = mat2(b); bvec2 k = bvec2(b);\n\
+                   gl_FragColor = vec4(v, float(i.x), m[0].x + float(k.x)); }\n";
+        let out = lowered(src, ShaderStage::Fragment);
+        assert!(out.contains("vec2(float(b))"), "{out}");
+        assert!(out.contains("ivec3(int(b))"), "{out}");
+        assert!(out.contains("mat2(float(b))"), "{out}");
+        assert!(out.contains("bvec2(b)"), "{out}");
+    }
+
+    #[test]
+    fn a_function_that_can_run_off_its_end_validates() {
+        let src = "precision mediump float;\nattribute highp vec4 p;\nattribute float in0;\nvarying float out0;\n\
+                   float func(float f) { if (f > 0.0) return -f; }\n\
+                   void main() { out0 = func(in0); gl_Position = p; }\n";
+        let CompileResult::Ok(module) = compile(src, ShaderStage::Vertex) else { panic!("compile") };
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .expect("a missing return must not leave an invalid function");
+    }
+
+    #[test]
+    fn varyings_of_the_same_name_must_have_the_same_type() {
+        let vs = |ty: &str| format!("attribute highp vec4 p;\nvarying mediump {ty} v;\nvoid main() {{ gl_Position = p; v = {ty}(1.0); }}\n");
+        let fs = |ty: &str| {
+            let read = if ty == "float" { "vec4(v)" } else { "vec4(v, v)" };
+            format!("varying mediump {ty} v;\nvoid main() {{ gl_FragColor = {read}; }}\n")
+        };
+        let m = |src: String, stage| match compile(&src, stage) {
+            CompileResult::Ok(m) => m,
+            CompileResult::Err(e) => panic!("{e}"),
+        };
+        let (v1, f1, f2) = (m(vs("float"), ShaderStage::Vertex), m(fs("float"), ShaderStage::Fragment), m(fs("vec2"), ShaderStage::Fragment));
+        assert_eq!(varying_type_mismatch(&v1, &f1), None);
+        assert!(varying_type_mismatch(&v1, &f2).is_some());
     }
 
     #[test]
