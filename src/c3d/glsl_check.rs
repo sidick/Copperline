@@ -166,6 +166,8 @@ struct Checker {
     bool_widenings: Vec<(usize, usize, &'static str)>,
     do_whiles: Vec<DoWhile>,
     short_circuits: Vec<ShortCircuit>,
+    alias_seen: Vec<AliasSeen>,
+    alias_copies: Vec<AliasCopy>,
     /// Every `&&`/`||` whose right operand has side effects, found so far;
     /// the statement that holds one decides whether it can be hoisted.
     sc_seen: Vec<ScSeen>,
@@ -174,6 +176,29 @@ struct Checker {
     continues: u32,
     scalar_calls: Vec<(usize, usize, &'static str)>,
     first_function: Option<usize>,
+}
+
+/// A call passing one variable to two out/inout parameters, found while
+/// checking a call and not yet tied to its statement.
+struct AliasSeen {
+    arg: (usize, usize),
+    name: String,
+    ty: String,
+    len: Option<u32>,
+}
+
+/// `f(x, x)` with both parameters out/inout. GLSL copies each in and out, so
+/// the two see separate values; naga passes pointers and they alias. The
+/// later argument is replaced by a temporary that is copied from the variable
+/// before the statement and back to it after, so it is written out last.
+#[derive(Debug, Clone)]
+pub struct AliasCopy {
+    pub stmt: (usize, usize),
+    pub arg: (usize, usize),
+    pub name: String,
+    /// Type name (the element type for an array).
+    pub ty: String,
+    pub len: Option<u32>,
 }
 
 /// A `&&`/`||` seen by the checker whose right operand has side effects.
@@ -256,6 +281,8 @@ pub struct Rewrites {
     pub do_whiles: Vec<DoWhile>,
     /// `&&`/`||` whose right operand has side effects (see [`ShortCircuit`]).
     pub short_circuits: Vec<ShortCircuit>,
+    /// Out/inout arguments aliasing an earlier one (see [`AliasCopy`]).
+    pub alias_copies: Vec<AliasCopy>,
     /// Calls of dot/normalize/faceforward/reflect/refract on scalar floats,
     /// which naga only takes on vectors: the callee's byte range and the name
     /// of the scalar helper to call instead.
@@ -282,6 +309,8 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
         bare_declarations: Vec::new(),
         do_whiles: Vec::new(),
         short_circuits: Vec::new(),
+        alias_seen: Vec::new(),
+        alias_copies: Vec::new(),
         sc_seen: Vec::new(),
         effects: 0,
         continues: 0,
@@ -310,6 +339,7 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
             bool_widenings: c.bool_widenings,
             do_whiles: c.do_whiles,
             short_circuits: c.short_circuits,
+            alias_copies: c.alias_copies,
             scalar_calls: c.scalar_calls,
             helpers_at: c.first_function,
         },
@@ -746,6 +776,25 @@ impl Checker {
         if self.err.is_some() {
             return;
         }
+        let mark = self.alias_seen.len();
+        self.statement_inner(s);
+        let seen: Vec<AliasSeen> = self.alias_seen.drain(mark..).collect();
+        if let (true, Some(span), false) = (
+            matches!(&**s, StatementData::Declaration(_) | StatementData::Expression(_)),
+            s.span,
+            seen.is_empty(),
+        ) {
+            let r = span.range();
+            let stmt = (usize::from(r.start()), usize::from(r.end()));
+            if !self.bare_declarations.iter().any(|b| b.0 == stmt.0) {
+                for a in seen {
+                    self.alias_copies.push(AliasCopy { stmt, arg: a.arg, name: a.name, ty: a.ty, len: a.len });
+                }
+            }
+        }
+    }
+
+    fn statement_inner(&mut self, s: &Statement) {
         match &**s {
             StatementData::Declaration(d) => {
                 self.declaration(d);
@@ -1250,7 +1299,7 @@ impl Checker {
                     return E { ty: target, ce: all_const, lv: false, readonly: false };
                 }
                 if let Some(overloads) = self.funcs.get(name) {
-                    return self.user_call(name, overloads_snapshot(overloads), &vals);
+                    return self.user_call(name, overloads_snapshot(overloads), &vals, args);
                 }
                 let scalar = |n: usize| {
                     vals.len() == n && vals.iter().all(|v| v.ty == Ty::Scalar(B::Float))
@@ -1272,7 +1321,7 @@ impl Checker {
         }
     }
 
-    fn user_call(&mut self, name: &str, overloads: Vec<(Ty, Vec<Param>)>, vals: &[E]) -> E {
+    fn user_call(&mut self, name: &str, overloads: Vec<(Ty, Vec<Param>)>, vals: &[E], args: &[Expr]) -> E {
         if vals.iter().any(|v| v.ty == Ty::Unknown) {
             return E::unknown();
         }
@@ -1288,6 +1337,30 @@ impl Checker {
             if p.pq != PQ::In && (!v.lv || v.readonly) {
                 self.fail(format!("'{name}': an out or inout argument must be a writable l-value"));
                 break;
+            }
+        }
+        let mut written: Vec<&str> = Vec::new();
+        for (p, a) in params.iter().zip(args) {
+            let ExprData::Variable(v) = &**a else { continue };
+            if p.pq == PQ::In {
+                continue;
+            }
+            if written.contains(&v.as_str()) {
+                if let Some(span) = a.span {
+                    let r = span.range();
+                    let (ty, len) = match &p.ty {
+                        Ty::Array(t, n) => (t.name(), *n),
+                        t => (t.name(), None),
+                    };
+                    self.alias_seen.push(AliasSeen {
+                        arg: (usize::from(r.start()), usize::from(r.end())),
+                        name: v.as_str().to_string(),
+                        ty,
+                        len,
+                    });
+                }
+            } else {
+                written.push(v.as_str());
             }
         }
         E::value(ret.clone())

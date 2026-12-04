@@ -3484,6 +3484,27 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
             edits.push((sc.stmt_start, sc.stmt_start, hoisted));
         }
     }
+    for (n, a) in rewrites.alias_copies.iter().enumerate() {
+        if a.stmt.1 <= source.len() && a.stmt.0 <= a.arg.0 && a.arg.1 <= a.stmt.1 {
+            let t = format!("_c3d_ac{n}");
+            let (before, after) = match a.len {
+                Some(len) => {
+                    let i = format!("_c3d_ai{n}");
+                    let copy = |dst: &str, src: &str| {
+                        format!("for (int {i} = 0; {i} < {len}; {i}++) {{ {dst}[{i}] = {src}[{i}]; }} ")
+                    };
+                    (
+                        format!("{} {t}[{len}]; {}", a.ty, copy(&t, &a.name)),
+                        format!(" {}", copy(&a.name, &t)),
+                    )
+                }
+                None => (format!("{} {t} = {}; ", a.ty, a.name), format!(" {} = {t};", a.name)),
+            };
+            edits.push((a.arg.0, a.arg.1, t));
+            edits.push((a.stmt.0, a.stmt.0, before));
+            edits.push((a.stmt.1, a.stmt.1, after));
+        }
+    }
     if let (false, Some(at)) = (rewrites.scalar_calls.is_empty(), rewrites.helpers_at) {
         if at <= source.len() {
             for &(start, end, helper) in &rewrites.scalar_calls {
@@ -4546,6 +4567,17 @@ mod tests {
         assert!(out.contains("bool b = (_c3d_sc0)") || out.contains("bool b = _c3d_sc0"), "{out}");
         let hoist = out.find("f(); bool _c3d_sc0 = u == se;").expect(&out);
         assert!(hoist < out.find("bool b").unwrap(), "{out}");
+    }
+
+    #[test]
+    fn one_variable_passed_to_two_out_parameters_gets_a_copy() {
+        let src = "precision mediump float;\n\
+                   void f(inout float a[2], inout float b[2]) { a[0] = 1.0; b[0] = 2.0; }\n\
+                   void main() { float arr[2]; arr[0] = 0.0; arr[1] = 0.0; f(arr, arr); gl_FragColor = vec4(arr[0]); }\n";
+        let out = lowered(src, ShaderStage::Fragment);
+        assert!(out.contains("float _c3d_ac0[2];"), "{out}");
+        assert!(out.contains("f(arr, _c3d_ac0);"), "{out}");
+        assert!(out.contains("arr[_c3d_ai0] = _c3d_ac0[_c3d_ai0];"), "{out}");
     }
 
     #[test]
