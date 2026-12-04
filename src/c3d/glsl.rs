@@ -2701,18 +2701,16 @@ fn eval_if(
                         if body.starts_with('(') && def.contains(") ") && !def.starts_with(&format!("{n} ")) {
                             return Ok(0); // function-like: not expanded here
                         }
-                        if self.depth > 8 || body.is_empty() {
+                        // Splice the body's tokens in, as C does: a body need
+                        // not be balanced on its own (`((4)`).
+                        if self.depth > 256 || body.is_empty() {
                             return Ok(0);
                         }
-                        let mut sub = P {
-                            toks: lex(body),
-                            pos: 0,
-                            macros: self.macros,
-                            predefined: self.predefined,
-                            depth: self.depth + 1,
-                            strict: self.strict,
-                        };
-                        return sub.ternary(ev);
+                        let body_toks = lex(body);
+                        self.toks.splice(self.pos - 1..self.pos, body_toks);
+                        self.pos -= 1;
+                        self.depth += 1;
+                        return self.unary(ev);
                     }
                     if self.predefined.contains(n) {
                         return Ok(if n == "__VERSION__" { 100 } else { 1 });
@@ -4599,6 +4597,21 @@ mod tests {
         assert!(out.contains("float _c3d_ac0[2];"), "{out}");
         assert!(out.contains("f(arr, _c3d_ac0);"), "{out}");
         assert!(out.contains("arr[_c3d_ai0] = _c3d_ac0[_c3d_ai0];"), "{out}");
+    }
+
+    #[test]
+    fn an_if_macro_with_unbalanced_parentheses_is_spliced_into_the_expression() {
+        let src = "#define VAL ((  (4   ) )\n#if VAL) >= 4\nfloat a;\n#endif\nvoid main() {}\n";
+        let out = preprocess(src).expect("must preprocess");
+        assert!(out.contains("float a;"), "{out}");
+    }
+
+    #[test]
+    fn a_macro_called_inside_its_own_arguments_is_expanded() {
+        let src = "#define AAA(a,b) a*(BBB(a,b))\n#define BBB(a,b) a-b\n\
+                   void main() { float x = BBB(AAA(8.0,2.0), AAA(4.0,1.0)); }\n";
+        let out = preprocess(src).expect("must preprocess");
+        assert!(!out.contains("BBB"), "{out}");
     }
 
     #[test]

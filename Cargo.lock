@@ -2589,8 +2589,6 @@ dependencies = [
 [[package]]
 name = "glsl-lang-pp"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88677876fb27f116015d0ecebda6d77bdf65f3a6fa3f5dfeed10b8c8f04cb2c5"
 dependencies = [
  "arrayvec",
  "bimap",

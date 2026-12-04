@@ -39,6 +39,7 @@ default-members = ["."]
 exclude = [
     ".claude",
     "crates/cputest-runner",
+    "crates/glsl-lang-pp",
     "crates/hostsocket-plugin",
     "crates/zz9k-plugin",
     "fuzz",
@@ -563,6 +564,13 @@ socket2 = "0.6"
 # the fuzz workspace builds without the desktop frontend, so this is the
 # only copy. Remove it once a pixels release includes #462.
 pixels = { git = "https://github.com/parasyte/pixels", rev = "c681486feaaaf413b2db5c7b57d342677f0dfd87" }
+
+# glsl-lang-pp 0.8.1 does not macro-expand a function-like macro's arguments
+# before substituting them, so a macro called inside its own arguments (or via
+# another macro's body) stays unexpanded; dEQP preprocessor.function_definitions.
+# complex_func exercises this. The vendored copy is 0.8.1 plus that fix, in
+# MacroInvocation::substitute_inner. Remove it once upstream expands arguments.
+glsl-lang-pp = { path = "crates/glsl-lang-pp" }
 
 [lints.clippy]
 # Chipset pipeline functions take per-signal argument lists that mirror the
