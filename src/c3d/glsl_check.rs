@@ -165,9 +165,42 @@ struct Checker {
     bool_truncations: Vec<(usize, usize, u8)>,
     bool_widenings: Vec<(usize, usize, &'static str)>,
     do_whiles: Vec<DoWhile>,
+    short_circuits: Vec<ShortCircuit>,
+    /// Every `&&`/`||` whose right operand has side effects, found so far;
+    /// the statement that holds one decides whether it can be hoisted.
+    sc_seen: Vec<ScSeen>,
+    /// Calls of user functions, assignments and increments seen so far.
+    effects: u32,
     continues: u32,
     scalar_calls: Vec<(usize, usize, &'static str)>,
     first_function: Option<usize>,
+}
+
+/// A `&&`/`||` seen by the checker whose right operand has side effects.
+#[derive(Clone)]
+struct ScSeen {
+    whole: (usize, usize),
+    lhs: (usize, usize),
+    rhs: (usize, usize),
+    or: bool,
+}
+
+/// `x = (e1, a && b);` or `T x = a && b;` where `b` has side effects. naga
+/// evaluates both operands of `&&`/`||`, so `b` would run even when `a`
+/// decides the result. The caller hoists the evaluation in front of the
+/// statement: `e1; bool t = a; if (t) { t = b; }`, then uses `t` in place of
+/// the expression. Byte ranges into the parsed source.
+#[derive(Debug, Clone)]
+pub struct ShortCircuit {
+    /// Start of the statement holding the expression.
+    pub stmt_start: usize,
+    /// The expression to replace with the temporary.
+    pub expr: (usize, usize),
+    /// Comma-operator operands evaluated before the `&&`/`||`, in order.
+    pub lefts: Vec<(usize, usize)>,
+    pub lhs: (usize, usize),
+    pub rhs: (usize, usize),
+    pub or: bool,
 }
 
 /// A `do { ... continue; ... } while (cond);`. naga's front end emits the
@@ -221,6 +254,8 @@ pub struct Rewrites {
     pub bool_widenings: Vec<(usize, usize, &'static str)>,
     /// `do`/`while` loops containing a `continue` (see [`DoWhile`]).
     pub do_whiles: Vec<DoWhile>,
+    /// `&&`/`||` whose right operand has side effects (see [`ShortCircuit`]).
+    pub short_circuits: Vec<ShortCircuit>,
     /// Calls of dot/normalize/faceforward/reflect/refract on scalar floats,
     /// which naga only takes on vectors: the callee's byte range and the name
     /// of the scalar helper to call instead.
@@ -246,6 +281,9 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
         struct_eqs: Vec::new(),
         bare_declarations: Vec::new(),
         do_whiles: Vec::new(),
+        short_circuits: Vec::new(),
+        sc_seen: Vec::new(),
+        effects: 0,
         continues: 0,
         bool_truncations: Vec::new(),
         bool_widenings: Vec::new(),
@@ -271,6 +309,7 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
             bool_truncations: c.bool_truncations,
             bool_widenings: c.bool_widenings,
             do_whiles: c.do_whiles,
+            short_circuits: c.short_circuits,
             scalar_calls: c.scalar_calls,
             helpers_at: c.first_function,
         },
@@ -708,10 +747,24 @@ impl Checker {
             return;
         }
         match &**s {
-            StatementData::Declaration(d) => self.declaration(d),
+            StatementData::Declaration(d) => {
+                self.declaration(d);
+                if let DeclarationData::InitDeclaratorList(list) = &**d {
+                    if let (true, Some(init)) = (list.tail.is_empty(), list.head.initializer.as_ref()) {
+                        if let InitializerData::Simple(e) = &**init {
+                            self.hoist_short_circuit(s, e);
+                        }
+                    }
+                }
+            }
             StatementData::Expression(e) => {
                 if let Some(e) = &e.0 {
                     self.expr(e);
+                    if let ExprData::Assignment(_, op, r) = &**e {
+                        if matches!(&**op, AssignmentOpData::Equal) {
+                            self.hoist_short_circuit(s, r);
+                        }
+                    }
                 }
             }
             StatementData::Selection(sel) => {
@@ -750,6 +803,33 @@ impl Checker {
             }
             StatementData::Switch(_) | StatementData::CaseLabel(_) => {}
         }
+    }
+
+    /// Records a `&&`/`||` with a side-effecting right operand that is the
+    /// last operand of `e`, the whole value a statement assigns.
+    fn hoist_short_circuit(&mut self, stmt: &Statement, e: &Expr) {
+        fn flatten<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            if let ExprData::Comma(a, b) = &**e {
+                flatten(a, out);
+                flatten(b, out);
+            } else {
+                out.push(e);
+            }
+        }
+        let range = |e: &Expr| e.span.map(|s| (usize::from(s.range().start()), usize::from(s.range().end())));
+        let (Some(st), Some(whole)) = (stmt.span, range(e)) else { return };
+        let stmt_start = usize::from(st.range().start());
+        if self.bare_declarations.iter().any(|b| b.0 == stmt_start) {
+            return;
+        }
+        let mut parts = Vec::new();
+        flatten(e, &mut parts);
+        let Some((last, lefts)) = parts.split_last() else { return };
+        let Some(last_range) = range(last) else { return };
+        let Some(seen) = self.sc_seen.iter().find(|s| s.whole == last_range).cloned() else { return };
+        let lefts: Option<Vec<_>> = lefts.iter().map(|l| range(l)).collect();
+        let Some(lefts) = lefts else { return };
+        self.short_circuits.push(ShortCircuit { stmt_start, expr: whole, lefts, lhs: seen.lhs, rhs: seen.rhs, or: seen.or });
     }
 
     fn note_bare_declaration(&mut self, s: &Statement) {
@@ -915,6 +995,7 @@ impl Checker {
                 self.unary(op, v)
             }
             ExprData::PostInc(a) | ExprData::PostDec(a) => {
+                self.effects += 1;
                 let v = self.expr(a);
                 self.require_lvalue(&v, "increment");
                 if v.ty != Ty::Unknown && !matches!(v.ty.base(), Some(B::Int | B::Float)) {
@@ -923,7 +1004,21 @@ impl Checker {
                 E::value(v.ty)
             }
             ExprData::Binary(op, l, r) => {
-                let (a, b) = (self.expr(l), self.expr(r));
+                let a = self.expr(l);
+                let before = self.effects;
+                let b = self.expr(r);
+                if self.effects != before && matches!(&**op, BinaryOpData::And | BinaryOpData::Or) {
+                    let range = |e: &Expr| e.span.map(|s| (usize::from(s.range().start()), usize::from(s.range().end())));
+                    if let (Some(whole), Some(lhs), Some(rhs)) = (e.span, range(l), range(r)) {
+                        let w = whole.range();
+                        self.sc_seen.push(ScSeen {
+                            whole: (usize::from(w.start()), usize::from(w.end())),
+                            lhs,
+                            rhs,
+                            or: matches!(&**op, BinaryOpData::Or),
+                        });
+                    }
+                }
                 if self.err.is_some() {
                     return E::unknown();
                 }
@@ -969,6 +1064,7 @@ impl Checker {
                 E { ty: x.ty, ce: cond_const && x.ce && y.ce, lv: false, readonly: false }
             }
             ExprData::Assignment(l, op, r) => {
+                self.effects += 1;
                 let (a, b) = (self.expr(l), self.expr(r));
                 if self.err.is_some() {
                     return E::unknown();
@@ -1054,6 +1150,7 @@ impl Checker {
         }
         match &**op {
             UnaryOpData::Inc | UnaryOpData::Dec => {
+                self.effects += 1;
                 self.require_lvalue(&v, "modify");
                 if !matches!(v.ty.base(), Some(B::Int | B::Float)) {
                     self.fail(format!("cannot increment a '{}'", v.ty.name()));
@@ -1179,6 +1276,7 @@ impl Checker {
         if vals.iter().any(|v| v.ty == Ty::Unknown) {
             return E::unknown();
         }
+        self.effects += 1;
         let matched = overloads.iter().find(|(_, params)| {
             params.len() == vals.len() && params.iter().zip(vals).all(|(p, v)| self.same_type(&p.ty, &v.ty))
         });

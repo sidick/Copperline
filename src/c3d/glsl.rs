@@ -3467,6 +3467,23 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
             edits.push((d.body.1, d.stmt.1, " } }".to_string()));
         }
     }
+    for (n, sc) in rewrites.short_circuits.iter().enumerate() {
+        if sc.expr.1 <= source.len() && sc.expr.0 < sc.expr.1 && sc.stmt_start <= sc.expr.0 {
+            let t = format!("_c3d_sc{n}");
+            let mut hoisted = String::new();
+            for l in &sc.lefts {
+                hoisted.push_str(&format!("{}; ", &source[l.0..l.1]));
+            }
+            let test = if sc.or { format!("!{t}") } else { t.clone() };
+            hoisted.push_str(&format!(
+                "bool {t} = {}; if ({test}) {{ {t} = {}; }} ",
+                &source[sc.lhs.0..sc.lhs.1],
+                &source[sc.rhs.0..sc.rhs.1]
+            ));
+            edits.push((sc.expr.0, sc.expr.1, t));
+            edits.push((sc.stmt_start, sc.stmt_start, hoisted));
+        }
+    }
     if let (false, Some(at)) = (rewrites.scalar_calls.is_empty(), rewrites.helpers_at) {
         if at <= source.len() {
             for &(start, end, helper) in &rewrites.scalar_calls {
@@ -4517,6 +4534,18 @@ mod tests {
         let assign_c = lowered.find("c = int(s)").expect(&lowered);
         let assign_d = lowered.find("d = c + 8 - c").expect(&lowered);
         assert!(assign_c < assign_d, "d is assigned after c: {lowered}");
+    }
+
+    #[test]
+    fn a_short_circuit_with_a_side_effecting_right_operand_is_hoisted() {
+        let src = "precision mediump float;\nuniform bool u;\nbool se = false;\n\
+                   bool f() { se = true; return true; }\n\
+                   void main() { bool b = (f(), u == se && f()); gl_FragColor = vec4(b ? 1.0 : 0.0); }\n";
+        let out = lowered(src, ShaderStage::Fragment);
+        assert!(out.contains("if (_c3d_sc0) { _c3d_sc0 = f(); }"), "{out}");
+        assert!(out.contains("bool b = (_c3d_sc0)") || out.contains("bool b = _c3d_sc0"), "{out}");
+        let hoist = out.find("f(); bool _c3d_sc0 = u == se;").expect(&out);
+        assert!(hoist < out.find("bool b").unwrap(), "{out}");
     }
 
     #[test]
