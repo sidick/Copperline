@@ -12485,6 +12485,36 @@ impl Renderer {
             })
             .collect();
         glsl::apply_lod_bias(&mut fs_module, &lod_bias_by_binding);
+        // GL's magnification threshold of `0.5` (`glsl::add_lod_threshold_
+        // hooks`): the texture bindings, in either stage, whose bound
+        // texture has `LINEAR` magnification over a `NEAREST_MIPMAP_*`
+        // minification filter.
+        let magnify_to_half: Vec<u32> = uniform_bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.is_sampler)
+            .filter_map(|(i, b)| {
+                let entry = interface.get(attrib_count as usize + i);
+                let loc = entry.map_or(i as u32, |e| e.location);
+                let unit = sampler_bindings.get(&loc).copied().unwrap_or(0);
+                // The slot the sampler's own type reads: a unit may hold both
+                // a 2D texture and a cube map.
+                let is_cube = entry.is_some_and(|e| e.gl_type == GL_SAMPLER_CUBE);
+                let t = state.texture_units.get(unit as usize).and_then(|u| {
+                    state.texture(if is_cube { u.bound_cube } else { u.bound_texture })
+                })?;
+                let applies = t.mag_filter == state::TexFilter::Linear
+                    && matches!(
+                        t.min_filter,
+                        state::TexFilter::NearestMipmapNearest | state::TexFilter::NearestMipmapLinear
+                    );
+                applies.then_some([b.vertex_binding, b.fragment_binding])
+            })
+            .flatten()
+            .flatten()
+            .collect();
+        glsl::apply_lod_threshold(&mut vs_module, &magnify_to_half);
+        glsl::apply_lod_threshold(&mut fs_module, &magnify_to_half);
         let frag_locations = fragment_output_locations(&fs_module);
         let uses_fb_height = fs_module
             .global_variables
@@ -27833,6 +27863,158 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             [0, 255, 0, 255],
             "TEXTURE_LOD_BIAS 2.0 must push the effective LOD past 1.0, \
              selecting level 1 (green) instead: {biased:?}"
+        );
+    }
+
+    /// GL magnifies with the magnification filter up to LOD `0.5` when it is
+    /// `LINEAR` and the minification filter is `NEAREST_MIPMAP_*`, where a GPU
+    /// would already have switched to the minification filter at LOD `> 0`.
+    /// A `textureLod` at LOD `0.3` on the boundary between a black and a white
+    /// texel must blend for that filter pair and stay pure for `NEAREST`
+    /// magnification.
+    #[test]
+    fn draw_prog_explicit_lod_up_to_half_magnifies_for_linear_mag_nearest_mipmap_min() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+
+        const RGBA8: u32 = 0;
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT: u32 = 0x1406;
+        const GL_NEAREST: u32 = 0x2600;
+        const GL_LINEAR: u32 = 0x2601;
+        const GL_NEAREST_MIPMAP_NEAREST: u32 = 0x2700;
+        const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+        const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+
+        let vs_src = b"attribute vec4 position;\nvarying vec2 uv;\nvoid main() { gl_Position = position; uv = position.xy * 0.5 + 0.5; }\n";
+        let fs_src = b"#extension GL_EXT_shader_texture_lod : enable\nprecision mediump float;\nvarying vec2 uv;\nuniform sampler2D tex;\nvoid main() { gl_FragColor = texture2DLodEXT(tex, vec2(0.5, 0.5), 0.3); }\n";
+        #[rustfmt::skip]
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0, -1.0, 0.0, 1.0,
+             1.0,  1.0, 0.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_level0 = 0x1200u32; // 4x4 RGBA8, red
+        let a_level1 = 0x1300u32; // 2x2 RGBA8, green
+        let a_verts = 0x2000u32;
+
+        let level0_px: Vec<u8> = [[0u8, 0, 0, 255], [255, 255, 255, 255]].concat().repeat(2);
+        let grey_1x1 = [128u8, 128, 128, 255];
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_level0), &level0_px);
+        mem.write(MemLoc::Aperture(a_level1), &grey_1x1);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+
+        let base_commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            cmd(proto::OP_SHADER_SOURCE, &[1, a_vs, vs_src.len() as u32]),
+            cmd(proto::OP_SHADER_SOURCE, &[2, a_fs, fs_src.len() as u32]),
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGBA8, 2, 2, 8, a_level0, level0_px.len() as u32],
+            ),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 1, RGBA8, 1, 1, 4, a_level1, 4],
+            ),
+            cmd(proto::OP_TEX_BIND, &[0, 1]),
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
+            ),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_UNIFORM_SAMPLER, &[1, 0, 0]),
+        ];
+
+        let mut run = |extra: Vec<Vec<u8>>| -> [u8; 4] {
+            let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+            let mut commands = base_commands.clone();
+            commands.extend(extra);
+            commands.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6])); // GL_TRIANGLES
+            let mut ring: Vec<u8> = commands.concat();
+            let total = ring.len() as u32;
+            ring.resize(ring.len() + 4, 0);
+            let mut out = Vec::new();
+            ctx.submit(
+                &ring,
+                total,
+                &super::super::ring::DeviceConfig::default(),
+                &mut out,
+            );
+            assert_eq!(ctx.error_code, 0, "unexpected protocol error");
+            assert_eq!(
+                ctx.state.gl_error(),
+                state::GL_NO_ERROR,
+                "unexpected GL error"
+            );
+            let errs = renderer.execute(&out, &mut mem);
+            assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+            let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
+            pixels[(2 * 4 + 2) * 4..][..4].try_into().unwrap()
+        };
+
+        let filters = |min: u32, mag: u32| {
+            vec![
+                cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MIN_FILTER, min]),
+                cmd(proto::OP_TEX_PARAM, &[1, GL_TEXTURE_MAG_FILTER, mag]),
+            ]
+        };
+        let blended = run(filters(GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR));
+        assert!(
+            (100..=160).contains(&blended[0]),
+            "LINEAR mag over NEAREST_MIPMAP_NEAREST min at LOD 0.3 must filter linearly: {blended:?}"
+        );
+        // Any other pair keeps the GPU's own switch at LOD > 0: NEAREST min
+        // over LINEAR mag at LOD 0.3 is one texel.
+        let min_only = run(filters(GL_NEAREST, GL_LINEAR));
+        assert!(
+            min_only[0] == 0 || min_only[0] == 255,
+            "NEAREST min at LOD 0.3 must stay a single texel: {min_only:?}"
+        );
+        let sharp = run(filters(GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST));
+        assert!(
+            sharp[0] == 0 || sharp[0] == 255,
+            "NEAREST mag must stay a single texel: {sharp:?}"
         );
     }
 }

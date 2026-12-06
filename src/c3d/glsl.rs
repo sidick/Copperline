@@ -198,6 +198,7 @@ pub fn rewrite_to_core_profile_cube(source: &str, stage: ShaderStage, cube_as_ar
         out = replace_word(&out, "textureCube", "texture2DArray");
         out = add_cube_array_helpers(&out);
     }
+    out = add_lod_threshold_hooks(&out);
     out = inject_varying_locations(
         &out,
         match stage {
@@ -332,6 +333,119 @@ fn add_cube_array_helpers(source: &str) -> String {
         }
     }
     format!("{keep}{source}")
+}
+
+/// Sentinel base for [`add_lod_threshold_hooks`]: `LOD_THRESHOLD_SENTINEL +
+/// binding` is the placeholder literal for the texture at `binding`.
+const LOD_THRESHOLD_SENTINEL: f32 = 1_000_000.0;
+
+/// GL magnifies, with the magnification filter, any lookup whose LOD is at
+/// most `c`, where `c` is `0.5` when the magnification filter is `LINEAR`
+/// and the minification filter is `NEAREST_MIPMAP_NEAREST` or
+/// `NEAREST_MIPMAP_LINEAR`, and `0` otherwise. A GPU switches to its
+/// minification filter as soon as the LOD exceeds `0`, so for that one
+/// filter pair an explicit-LOD lookup with a LOD in `(0, 0.5]` filters
+/// wrongly. Which pair a sampler has is draw-time state, so each explicit-LOD
+/// call (`textureLod`, `textureProjLod`, `c3d_cube_lod`) gets its LOD wrapped
+/// as `c3d_lf(lod, <placeholder>)`, and [`apply_lod_threshold`] patches each
+/// placeholder literal per draw: to `0.5` for that pair (the lookup then
+/// reads LOD `0`, the magnification path), or to a value no LOD is below.
+/// Implicit-LOD lookups take their LOD from derivatives and are not touched.
+fn add_lod_threshold_hooks(source: &str) -> String {
+    let mut bindings: Vec<(String, u32)> = Vec::new();
+    let marker = "layout(binding = ";
+    let mut from = 0;
+    while let Some(rel) = source[from..].find(marker) {
+        let start = from + rel + marker.len();
+        from = start;
+        let digits = source[start..].bytes().take_while(|b| b.is_ascii_digit()).count();
+        let Ok(binding) = source[start..start + digits].parse::<u32>() else { continue };
+        let tail = &source[start + digits..];
+        let Some(tail) = tail.strip_prefix(") uniform ") else { continue };
+        let Some(tail) = ["texture2DArray ", "texture2D ", "textureCube "]
+            .iter()
+            .find_map(|t| tail.strip_prefix(t))
+        else {
+            continue;
+        };
+        let name_len = tail.bytes().take_while(|&b| is_ident_char(b)).count();
+        if tail[name_len..].starts_with('[') {
+            continue; // a sampler array: its elements share one binding
+        }
+        if let Some(base) = tail[..name_len].strip_suffix("_tex") {
+            bindings.push((base.to_string(), binding));
+        }
+    }
+    if bindings.is_empty() {
+        return source.to_string();
+    }
+    let mut calls: Vec<(usize, usize)> = Vec::new(); // (call start, lod arg index)
+    for (name, lod_arg) in [("textureLod(", 2), ("textureProjLod(", 2), ("c3d_cube_lod(", 3)] {
+        let mut at = 0;
+        while let Some(rel) = source[at..].find(name) {
+            let pos = at + rel;
+            if pos == 0 || !is_ident_char(source.as_bytes()[pos - 1]) {
+                calls.push((pos, lod_arg));
+            }
+            at = pos + name.len();
+        }
+    }
+    calls.sort_unstable();
+    let mut out = source.to_string();
+    let mut changed = false;
+    for &(at, lod_arg) in calls.iter().rev() {
+        let open = at + out[at..].find('(').expect("matched on a '('");
+        let Some(after_close) = matching_paren(&out, open) else { continue };
+        let inner = out[open + 1..after_close - 1].to_string();
+        let parts = split_top_level(&inner);
+        if parts.len() != lod_arg + 1 {
+            continue;
+        }
+        let first = inner[parts[0].0..parts[0].1].trim();
+        let first = first
+            .strip_prefix("sampler2D(")
+            .or_else(|| first.strip_prefix("samplerCube("))
+            .unwrap_or(first);
+        let name_len = first.bytes().take_while(|&b| is_ident_char(b)).count();
+        let Some(base) = first[..name_len].strip_suffix("_tex") else { continue };
+        let Some(&(_, binding)) = bindings.iter().find(|(n, _)| n == base) else { continue };
+        let (ls, le) = parts[lod_arg];
+        let wrapped = format!(
+            " c3d_lf({}, {:.1})",
+            inner[ls..le].trim(),
+            LOD_THRESHOLD_SENTINEL + binding as f32
+        );
+        out.replace_range(open + 1 + ls..open + 1 + le, &wrapped);
+        changed = true;
+    }
+    if !changed {
+        return source.to_string();
+    }
+    format!("float c3d_lf(float l, float thr) {{ return l <= thr ? 0.0 : l; }}\n{out}")
+}
+
+/// Patches the placeholders [`add_lod_threshold_hooks`] left in `module`:
+/// `0.5` for each texture binding in `magnify_to_half` (a `LINEAR`
+/// magnification filter over a `NEAREST_MIPMAP_*` minification one), and a
+/// threshold no LOD falls under for every other.
+pub fn apply_lod_threshold(module: &mut naga::Module, magnify_to_half: &[u32]) {
+    let patch = |exprs: &mut naga::Arena<naga::Expression>| {
+        for (_, expr) in exprs.iter_mut() {
+            let naga::Expression::Literal(naga::Literal::F32(v)) = *expr else { continue };
+            let off = v - LOD_THRESHOLD_SENTINEL;
+            if !(0.0..100_000.0).contains(&off) || off.fract() != 0.0 {
+                continue;
+            }
+            let thr = if magnify_to_half.contains(&(off as u32)) { 0.5 } else { f32::MIN };
+            *expr = naga::Expression::Literal(naga::Literal::F32(thr));
+        }
+    };
+    for (_, func) in module.functions.iter_mut() {
+        patch(&mut func.expressions);
+    }
+    for ep in module.entry_points.iter_mut() {
+        patch(&mut ep.function.expressions);
+    }
 }
 
 /// A texture rendered into through a framebuffer holds its image top row
@@ -5006,6 +5120,27 @@ mod tests {
                     )
             });
             assert!(arrayed, "cube_tex must be a 2D-array image");
+        }
+    }
+
+    /// An explicit-LOD lookup compiles with its LOD wrapped in the
+    /// threshold hook, and `apply_lod_threshold` leaves no placeholder.
+    #[test]
+    fn explicit_lod_lookups_get_a_patchable_threshold() {
+        let frag = "#extension GL_EXT_shader_texture_lod : enable\nprecision mediump float;\n\
+                    uniform sampler2D tex;\nuniform samplerCube cube;\nvarying vec3 d;\n\
+                    void main() { gl_FragColor = texture2DLodEXT(tex, d.xy, 0.3) + textureCubeLodEXT(cube, d, 0.2); }\n";
+        for cube_as_array in [false, true] {
+            let result = compile_cube(frag, ShaderStage::Fragment, cube_as_array);
+            let CompileResult::Ok(mut module) = result else {
+                panic!("{result:?}\n{}", rewrite_to_core_profile_cube(frag, ShaderStage::Fragment, cube_as_array))
+            };
+            apply_lod_threshold(&mut module, &[]);
+            let leftover = module.functions.iter().map(|(_, f)| &f.expressions)
+                .chain(module.entry_points.iter().map(|e| &e.function.expressions))
+                .flat_map(|a| a.iter())
+                .any(|(_, e)| matches!(e, naga::Expression::Literal(naga::Literal::F32(v)) if *v >= LOD_THRESHOLD_SENTINEL));
+            assert!(!leftover, "a placeholder literal survived apply_lod_threshold");
         }
     }
 
