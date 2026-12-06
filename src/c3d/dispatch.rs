@@ -1141,7 +1141,11 @@ impl Context {
                 let Some(cap) = self.decode_gl(state::Capability::from_gl(cap)) else {
                     return;
                 };
-                if cap == state::Capability::StencilTest && !config.programmable {
+                if matches!(
+                    cap,
+                    state::Capability::StencilTest | state::Capability::CubeMapSeamless
+                ) && !config.programmable
+                {
                     self.state.raise_gl_error(GlError::InvalidEnum);
                     return;
                 }
@@ -1151,7 +1155,11 @@ impl Context {
                 let Some(cap) = self.decode_gl(state::Capability::from_gl(cap)) else {
                     return;
                 };
-                if cap == state::Capability::StencilTest && !config.programmable {
+                if matches!(
+                    cap,
+                    state::Capability::StencilTest | state::Capability::CubeMapSeamless
+                ) && !config.programmable
+                {
                     self.state.raise_gl_error(GlError::InvalidEnum);
                     return;
                 }

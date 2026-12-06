@@ -138,6 +138,15 @@ use naga::ShaderStage;
 /// token is a GLSL ES reserved word or built-in name a shader cannot
 /// otherwise use as an identifier.
 pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
+    rewrite_to_core_profile_cube(source, stage, false)
+}
+
+/// [`rewrite_to_core_profile`], optionally lowering every `samplerCube`
+/// lookup to the per-face (non-seamless) form: `cube_as_array` declares
+/// the cube's texture as a six-layer `texture2DArray` and routes
+/// `textureCube*` through the `c3d_cube*` helpers of [`CUBE_ARRAY_HELPERS`],
+/// which pick the face and sample it with clamp-to-edge, as GLES2 specifies.
+pub fn rewrite_to_core_profile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> String {
     let mut out = strip_es_version_directive(source);
     out = strip_precision_statements(&out);
     // Precision qualifiers mean nothing to the f32 GPU path and naga rejects
@@ -167,14 +176,28 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
         ("texture2DProjLodEXT", "textureProjLod", "sampler2D"),
         ("texture2DGradEXT", "textureGrad", "sampler2D"),
         ("texture2DProjGradEXT", "textureProjGrad", "sampler2D"),
+    ] {
+        out = rewrite_sampler_calls(&out, name, replacement, ctor);
+    }
+    for (name, replacement, ctor) in [
         ("textureCube", "texture", "samplerCube"),
         ("textureCubeLod", "textureLod", "samplerCube"),
         ("textureCubeLodEXT", "textureLod", "samplerCube"),
         ("textureCubeGradEXT", "textureGrad", "samplerCube"),
     ] {
+        let (replacement, ctor) = match (cube_as_array, name) {
+            (false, _) => (replacement, ctor),
+            (true, "textureCube") => ("c3d_cube", ""),
+            (true, "textureCubeGradEXT") => ("c3d_cube_grad", ""),
+            (true, _) => ("c3d_cube_lod", ""),
+        };
         out = rewrite_sampler_calls(&out, name, replacement, ctor);
     }
     out = inject_uniform_bindings(&out, stage);
+    if cube_as_array {
+        out = replace_word(&out, "textureCube", "texture2DArray");
+        out = add_cube_array_helpers(&out);
+    }
     out = inject_varying_locations(
         &out,
         match stage {
@@ -224,6 +247,91 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
         out = format!("{decls}{rewritten}");
     }
     out
+}
+
+/// GLSL for a non-seamless `samplerCube` ([`rewrite_to_core_profile_cube`]):
+/// the cube is a six-layer `texture2DArray` and the face is chosen here, so
+/// the sampler's own clamp-to-edge keeps every tap inside the selected face
+/// (GLES2; a hardware cube view always filters across edges). `S`/`T`/`M`
+/// are the face's `sc`/`tc`/major-axis directions of the GL cube-map table,
+/// layers `+X, -X, +Y, -Y, +Z, -Z`. The implicit-LOD lookups sample with the
+/// analytic gradient of the face coordinates, so the level is continuous
+/// across face boundaries, which a derivative of the per-pixel face
+/// coordinate would not be.
+const CUBE_ARRAY_HELPERS: &str = "\
+void c3d_cube_face(vec3 d, out vec3 fs, out vec3 ft, out vec3 fm, out float ff) {
+  vec3 a = abs(d);
+  if (a.x >= a.y && a.x >= a.z) {
+    if (d.x >= 0.0) { fs = vec3(0.0, 0.0, -1.0); ft = vec3(0.0, -1.0, 0.0); fm = vec3(1.0, 0.0, 0.0); ff = 0.0; }
+    else { fs = vec3(0.0, 0.0, 1.0); ft = vec3(0.0, -1.0, 0.0); fm = vec3(-1.0, 0.0, 0.0); ff = 1.0; }
+  } else if (a.y >= a.z) {
+    if (d.y >= 0.0) { fs = vec3(1.0, 0.0, 0.0); ft = vec3(0.0, 0.0, 1.0); fm = vec3(0.0, 1.0, 0.0); ff = 2.0; }
+    else { fs = vec3(1.0, 0.0, 0.0); ft = vec3(0.0, 0.0, -1.0); fm = vec3(0.0, -1.0, 0.0); ff = 3.0; }
+  } else {
+    if (d.z >= 0.0) { fs = vec3(1.0, 0.0, 0.0); ft = vec3(0.0, -1.0, 0.0); fm = vec3(0.0, 0.0, 1.0); ff = 4.0; }
+    else { fs = vec3(-1.0, 0.0, 0.0); ft = vec3(0.0, -1.0, 0.0); fm = vec3(0.0, 0.0, -1.0); ff = 5.0; }
+  }
+}
+vec3 c3d_cube_coord(vec3 d) {
+  vec3 fs; vec3 ft; vec3 fm; float ff;
+  c3d_cube_face(d, fs, ft, fm, ff);
+  float ma = dot(d, fm);
+  return vec3(0.5 * (dot(d, fs) / ma + 1.0), 0.5 * (dot(d, ft) / ma + 1.0), ff);
+}
+void c3d_cube_grads(vec3 d, vec3 dx, vec3 dy, float k, out vec2 gx, out vec2 gy) {
+  vec3 fs; vec3 ft; vec3 fm; float ff;
+  c3d_cube_face(d, fs, ft, fm, ff);
+  float ma = dot(d, fm);
+  float sc = dot(d, fs);
+  float tc = dot(d, ft);
+  float inv = 0.5 * k / (ma * ma);
+  gx = vec2(dot(dx, fs) * ma - sc * dot(dx, fm), dot(dx, ft) * ma - tc * dot(dx, fm)) * inv;
+  gy = vec2(dot(dy, fs) * ma - sc * dot(dy, fm), dot(dy, ft) * ma - tc * dot(dy, fm)) * inv;
+}
+vec4 c3d_cube_lod(texture2DArray t, sampler sm, vec3 d, float lod) {
+  return textureLod(sampler2DArray(t, sm), c3d_cube_coord(d), lod);
+}
+vec4 c3d_cube_grad(texture2DArray t, sampler sm, vec3 d, vec3 dx, vec3 dy) {
+  vec2 gx; vec2 gy;
+  c3d_cube_grads(d, dx, dy, 1.0, gx, gy);
+  return textureGrad(sampler2DArray(t, sm), c3d_cube_coord(d), gx, gy);
+}
+vec4 c3d_cube(texture2DArray t, sampler sm, vec3 d) {
+  vec2 gx; vec2 gy;
+  c3d_cube_grads(d, dFdx(d), dFdy(d), 1.0, gx, gy);
+  return textureGrad(sampler2DArray(t, sm), c3d_cube_coord(d), gx, gy);
+}
+vec4 c3d_cube(texture2DArray t, sampler sm, vec3 d, float bias) {
+  vec2 gx; vec2 gy;
+  c3d_cube_grads(d, dFdx(d), dFdy(d), exp2(bias), gx, gy);
+  return textureGrad(sampler2DArray(t, sm), c3d_cube_coord(d), gx, gy);
+}
+";
+
+/// Prepends [`CUBE_ARRAY_HELPERS`], keeping only the entry points the
+/// source calls: the implicit-LOD ones use derivatives, which a vertex
+/// shader cannot (it only ever reaches `c3d_cube_lod`).
+fn add_cube_array_helpers(source: &str) -> String {
+    let uses = |name: &str| contains_word(source, name);
+    if !uses("c3d_cube") && !uses("c3d_cube_lod") && !uses("c3d_cube_grad") {
+        return source.to_string();
+    }
+    let mut keep = String::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for line in CUBE_ARRAY_HELPERS.lines() {
+        cur.push_str(line);
+        cur.push('\n');
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if depth == 0 {
+            let derivs = cur.contains("dFdx(");
+            if !derivs || uses("c3d_cube") {
+                keep.push_str(&cur);
+            }
+            cur.clear();
+        }
+    }
+    format!("{keep}{source}")
 }
 
 /// A texture rendered into through a framebuffer holds its image top row
@@ -829,8 +937,14 @@ fn rewrite_sampler_calls(
         let remainder = &after_ident[index_len..];
         out.push_str(replacement);
         out.push('(');
-        out.push_str(sampler_ctor);
-        out.push('(');
+        // An empty constructor passes the texture and sampler as two
+        // arguments (`c3d_cube(x_tex, x_samp, ...)`) rather than as one
+        // combined `sampler2D(x_tex, x_samp)`.
+        let combined = !sampler_ctor.is_empty();
+        if combined {
+            out.push_str(sampler_ctor);
+            out.push('(');
+        }
         out.push_str(ident);
         out.push_str("_tex");
         out.push_str(index_suffix);
@@ -838,7 +952,9 @@ fn rewrite_sampler_calls(
         out.push_str(ident);
         out.push_str("_samp");
         out.push_str(index_suffix);
-        out.push(')');
+        if combined {
+            out.push(')');
+        }
         rest = remainder;
     }
     out
@@ -3562,6 +3678,13 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
 }
 
 pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
+    compile_cube(source, stage, false)
+}
+
+/// [`compile`], with `samplerCube` lookups lowered per face when
+/// `cube_as_array` (see [`rewrite_to_core_profile_cube`]): the non-seamless
+/// variant a draw with `TEXTURE_CUBE_MAP_SEAMLESS` disabled runs.
+pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> CompileResult {
     use glsl_lang::ast::TranslationUnit;
     use glsl_lang::parse::{DefaultParse, ParseOptions};
 
@@ -3594,7 +3717,7 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
     }
 
     let lowered = apply_source_rewrites(source, &rewrites);
-    let rewritten = rewrite_to_core_profile(&lowered, stage);
+    let rewritten = rewrite_to_core_profile_cube(&lowered, stage, cube_as_array);
     let mut frontend = naga::front::glsl::Frontend::default();
     let options = naga::front::glsl::Options::from(stage);
     match frontend.parse(&options, &rewritten) {
@@ -4851,6 +4974,39 @@ mod tests {
                    void main() {\n    gl_FragColor = textureCube(cube, dir);\n}\n";
         let result = compile(src, ShaderStage::Fragment);
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// The non-seamless variant declares the cube as a 2D-array image and
+    /// compiles for every lookup form, in both stages.
+    #[test]
+    fn non_seamless_cube_variant_compiles_and_uses_an_array_image() {
+        let frag = "#extension GL_EXT_shader_texture_lod : enable\nprecision mediump float;\n\
+                    uniform samplerCube cube;\nvarying vec3 dir;\n\
+                    vec4 pick(samplerCube c, vec3 d) { return textureCube(c, d, 0.5); }\n\
+                    void main() {\n    gl_FragColor = textureCube(cube, dir) + pick(cube, dir)\n\
+                    + textureCubeLodEXT(cube, dir, 1.0) + textureCubeGradEXT(cube, dir, dFdx(dir), dFdy(dir));\n}\n";
+        let vert = "uniform samplerCube cube;\nattribute vec3 p;\nvarying vec4 v;\n\
+                    void main() { v = textureCube(cube, p); gl_Position = vec4(p, 1.0); }\n";
+        for (src, stage) in [(frag, ShaderStage::Fragment), (vert, ShaderStage::Vertex)] {
+            let result = compile_cube(src, stage, true);
+            let CompileResult::Ok(module) = result else {
+                panic!("{result:?}\n{}", rewrite_to_core_profile_cube(src, stage, true))
+            };
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("non-seamless cube module must validate");
+            let arrayed = module.global_variables.iter().any(|(_, gv)| {
+                gv.name.as_deref() == Some("cube_tex")
+                    && matches!(
+                        module.types[gv.ty].inner,
+                        naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. }
+                    )
+            });
+            assert!(arrayed, "cube_tex must be a 2D-array image");
+        }
     }
 
     #[test]

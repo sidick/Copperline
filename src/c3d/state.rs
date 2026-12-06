@@ -563,6 +563,12 @@ pub enum Capability {
     /// other capability-gated opcode group; this type only decodes the
     /// wire enumerant.
     StencilTest,
+    /// `GL_TEXTURE_CUBE_MAP_SEAMLESS` (`ARB_seamless_cube_map`'s enumerant),
+    /// `CAP_PROGRAMMABLE`, default **enabled**: a `samplerCube` lookup
+    /// filters across a face edge into the adjacent face. Disabled, each
+    /// face clamps to its own edge, GLES2's behaviour. Gated like
+    /// `StencilTest`, in `dispatch.rs`.
+    CubeMapSeamless,
 }
 
 impl Capability {
@@ -587,6 +593,7 @@ impl Capability {
             0x0C60 => Capability::TextureGenS,       // GL_TEXTURE_GEN_S
             0x0C61 => Capability::TextureGenT,       // GL_TEXTURE_GEN_T
             0x0B90 => Capability::StencilTest,       // GL_STENCIL_TEST
+            0x884F => Capability::CubeMapSeamless,   // GL_TEXTURE_CUBE_MAP_SEAMLESS
             v @ 0x4000..=0x4007 => Capability::Light(LightId::from_gl(v)?),
             v @ 0x3000..=0x3005 => Capability::ClipPlane(ClipPlaneId::from_gl(v)?),
             _ => return None,
@@ -1282,6 +1289,8 @@ pub struct Enables {
     pub texture_gen_t: Vec<bool>,
     /// `STENCIL_TEST`, `CAP_PROGRAMMABLE`.
     pub stencil_test: bool,
+    /// `TEXTURE_CUBE_MAP_SEAMLESS`, `CAP_PROGRAMMABLE`; initially enabled.
+    pub cube_map_seamless: bool,
 }
 
 impl Enables {
@@ -1305,6 +1314,7 @@ impl Enables {
             texture_gen_s: vec![false; texture_units],
             texture_gen_t: vec![false; texture_units],
             stencil_test: false,
+            cube_map_seamless: true,
         }
     }
 }
@@ -2503,6 +2513,7 @@ impl State {
             Capability::TextureGenS => self.per_unit_flag(&self.enables.texture_gen_s),
             Capability::TextureGenT => self.per_unit_flag(&self.enables.texture_gen_t),
             Capability::StencilTest => self.enables.stencil_test,
+            Capability::CubeMapSeamless => self.enables.cube_map_seamless,
         }
     }
 
@@ -2539,6 +2550,7 @@ impl State {
                 }
             }
             Capability::StencilTest => self.enables.stencil_test = value,
+            Capability::CubeMapSeamless => self.enables.cube_map_seamless = value,
             Capability::Texture2D => {
                 if let Some(f) = self.enables.texture_2d.get_mut(unit) {
                     *f = value;

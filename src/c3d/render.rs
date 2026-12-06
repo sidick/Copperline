@@ -4068,6 +4068,12 @@ pub struct Renderer {
 struct ShaderSlot {
     source: Option<String>,
     compiled: Option<glsl::CompileResult>,
+    /// The same source compiled with every `samplerCube` lowered to
+    /// per-face, clamp-to-edge sampling over a 2D-array view (see
+    /// [`glsl::compile_cube`]): what a draw runs while
+    /// `TEXTURE_CUBE_MAP_SEAMLESS` is disabled. `None` when the source names
+    /// no `samplerCube` (nothing to lower) or when `compiled` failed.
+    cube_array: Option<Box<naga::Module>>,
 }
 
 /// One program object's renderer-owned state. `bound_attrib_locations` is
@@ -4128,6 +4134,11 @@ struct ProgramSlot {
     /// [attached shaders], discarding the loaded binary's effect", per
     /// the spec.
     binary_modules: Option<(Box<naga::Module>, Box<naga::Module>)>,
+    /// `Some` for a `PROGRAM_LINK`ed program with a `samplerCube` in either
+    /// stage: the two stages' non-seamless variants (see
+    /// [`ShaderSlot::cube_array`]; a stage without one contributes its
+    /// ordinary module), snapshotted at link like `binary_modules`.
+    cube_array_modules: Option<(Box<naga::Module>, Box<naga::Module>)>,
     /// The exact bytes `PROGRAM_GET_BINARY` writes for this program right
     /// now: `Some` iff `link_status` and the device supports program
     /// binaries at all, `None` otherwise (including immediately after
@@ -11526,6 +11537,7 @@ impl Renderer {
         let slot = self.shaders.entry((namespace, id)).or_default();
         slot.source = Some(text);
         slot.compiled = None;
+        slot.cube_array = None;
         Ok(())
     }
 
@@ -11546,7 +11558,20 @@ impl Renderer {
             .and_then(|s| s.source.clone())
             .unwrap_or_default();
         let result = glsl::compile(&source, shader_stage(kind));
-        self.shaders.entry(key).or_default().compiled = Some(result);
+        let cube_array = if result.is_ok() && source.contains("samplerCube") {
+            match glsl::compile_cube(&source, shader_stage(kind), true) {
+                glsl::CompileResult::Ok(m) => Some(m),
+                glsl::CompileResult::Err(e) => {
+                    log::warn!("c3d: non-seamless cube variant of shader {id} failed to compile: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let slot = self.shaders.entry(key).or_default();
+        slot.compiled = Some(result);
+        slot.cube_array = cube_array;
         Ok(())
     }
 
@@ -11736,7 +11761,30 @@ impl Renderer {
             _ => None,
         };
 
+        let cube_array_modules = if link_status {
+            match (vertex, fragment) {
+                (Some(v), Some(f)) => {
+                    let stage = |id: u32| {
+                        let slot = self.shaders.get(&(namespace, id))?;
+                        let module = match (&slot.cube_array, slot.compiled.as_ref()) {
+                            (Some(m), _) => (**m).clone(),
+                            (None, Some(glsl::CompileResult::Ok(m))) => (**m).clone(),
+                            _ => return None,
+                        };
+                        Some((slot.cube_array.is_some(), Box::new(module)))
+                    };
+                    match (stage(v), stage(f)) {
+                        (Some((vc, vm)), Some((fc, fm))) if vc || fc => Some((vm, fm)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let slot = self.programs.entry((namespace, program)).or_default();
+        slot.cube_array_modules = cube_array_modules;
         slot.link_status = link_status;
         slot.validate_status = false; // a new link invalidates any previous validation
         slot.info_log = info_log;
@@ -11807,6 +11855,7 @@ impl Renderer {
             slot.linked_vertex = None;
             slot.linked_fragment = None;
             slot.binary_modules = None;
+            slot.cube_array_modules = None;
             slot.interface = Vec::new();
             slot.attrib_count = 0;
             slot.uniform_bindings = Vec::new();
@@ -11841,6 +11890,7 @@ impl Renderer {
         slot.linked_vertex = None;
         slot.linked_fragment = None;
         slot.binary_modules = Some((Box::new(blob.vertex_module), Box::new(blob.fragment_module)));
+        slot.cube_array_modules = None;
         slot.interface = blob.interface;
         slot.attrib_count = blob.attrib_count;
         slot.uniform_bindings = blob.uniform_bindings;
@@ -12330,7 +12380,18 @@ impl Renderer {
         // looked up by shader id instead, as before -- see
         // `ProgramSlot::binary_modules`'s doc comment for why these are
         // two separate paths rather than one.
-        let (mut vs_module, mut fs_module) = if let Some((vs, fs)) = &prog.binary_modules {
+        // `TEXTURE_CUBE_MAP_SEAMLESS` disabled: `samplerCube` lookups run the
+        // per-face variants snapshotted at `PROGRAM_LINK`, and each cube
+        // texture is bound through a 2D-array view. A program loaded from a
+        // binary has no such snapshot, so it stays seamless.
+        let cube_as_array = !state.is_enabled(state::Capability::CubeMapSeamless)
+            && prog.cube_array_modules.is_some();
+        let (mut vs_module, mut fs_module) = if let Some((vs, fs)) = prog
+            .cube_array_modules
+            .as_ref()
+            .filter(|_| cube_as_array)
+            .or(prog.binary_modules.as_ref())
+        {
             ((**vs).clone(), (**fs).clone())
         } else {
             let (Some(vs_id), Some(fs_id)) = (prog.linked_vertex, prog.linked_fragment) else {
@@ -13082,6 +13143,7 @@ impl Renderer {
                 std::num::NonZeroU32::new(texture_ids.len() as u32).filter(|n| n.get() > 1);
             let view_dimension = match want_kind {
                 TexKind::Flat => wgpu::TextureViewDimension::D2,
+                TexKind::Cube if cube_as_array => wgpu::TextureViewDimension::D2Array,
                 TexKind::Cube => wgpu::TextureViewDimension::Cube,
             };
             for (slot, visibility) in [
@@ -13135,6 +13197,27 @@ impl Renderer {
             bind_group_slot_textures.into_iter().partition(|(_, ids)| ids.len() > 1);
         let (array_slot_samplers, bind_group_slot_samplers): (Vec<_>, Vec<_>) =
             bind_group_slot_samplers.into_iter().partition(|(_, keys)| keys.len() > 1);
+        // A cube texture a non-seamless draw samples: its six layers seen as
+        // a 2D array, one view per texture, alive until the bind groups
+        // below are built.
+        let cube_array_views: HashMap<u32, wgpu::TextureView> = if cube_as_array {
+            sampler_textures
+                .iter()
+                .filter(|(_, kind, _)| *kind == TexKind::Cube)
+                .flat_map(|(_, _, ids)| ids.iter().copied())
+                .map(|id| {
+                    let view = self.textures[&(state.namespace(), id)].texture.create_view(
+                        &wgpu::TextureViewDescriptor {
+                            dimension: Some(wgpu::TextureViewDimension::D2Array),
+                            ..Default::default()
+                        },
+                    );
+                    (id, view)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let build_group = |label: &'static str,
                            layout_entries: &[wgpu::BindGroupLayoutEntry],
                            slot_buffers: &[(u32, usize)],
@@ -13166,7 +13249,11 @@ impl Renderer {
                 .iter()
                 .map(|(_, ids)| {
                     ids.iter()
-                        .map(|id| &self.textures[&(state.namespace(), *id)].view)
+                        .map(|id| {
+                            cube_array_views
+                                .get(id)
+                                .unwrap_or(&self.textures[&(state.namespace(), *id)].view)
+                        })
                         .collect()
                 })
                 .collect();
@@ -23084,6 +23171,161 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         assert!(
             seam[0] > 20 && seam[1] > 20,
             "seam direction should blend red and green across the +X/+Y edge, got {seam:?}"
+        );
+    }
+
+    /// `TEXTURE_CUBE_MAP_SEAMLESS` disabled (GLES2): every face still samples
+    /// its own colour, but a lookup exactly on the +X/+Y edge no longer blends
+    /// across it -- each face clamps to its own edge, so the result is one
+    /// face's pure colour.
+    #[test]
+    fn draw_prog_with_cube_seamless_disabled_clamps_each_face_to_its_own_edge() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+
+        const A8R8G8B8: u32 = 5;
+        const GL_VERTEX_SHADER: u32 = 0x8B31;
+        const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+        const GL_FLOAT_VEC3: u32 = 0x8B51;
+
+        let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
+        let fs_src = b"precision mediump float;\nuniform samplerCube cube;\nuniform vec3 dir;\nvoid main() { gl_FragColor = textureCube(cube, dir); }\n";
+
+        // Face order: +X, -X, +Y, -Y, +Z, -Z.
+        let red = [255, 0, 0, 255];
+        let cyan = [0, 255, 255, 255];
+        let green = [0, 255, 0, 255];
+        let magenta = [255, 0, 255, 255];
+        let blue = [0, 0, 255, 255];
+        let yellow = [255, 255, 0, 255];
+        let colors = [red, cyan, green, magenta, blue, yellow];
+
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, //
+            1.0, -1.0, 0.0, 1.0, //
+            -1.0, 1.0, 0.0, 1.0, //
+            1.0, -1.0, 0.0, 1.0, //
+            1.0, 1.0, 0.0, 1.0, //
+            -1.0, 1.0, 0.0, 1.0,
+        ];
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
+
+        let a_vs = 0x1000u32;
+        let a_fs = 0x1100u32;
+        let a_cube = 0x2000u32; // 6 faces * 64 bytes = 384 bytes
+        let a_verts = 0x2400u32;
+
+        let mut mem = TestMemory::new(65536);
+        mem.write(MemLoc::Aperture(a_vs), vs_src);
+        mem.write(MemLoc::Aperture(a_fs), fs_src);
+        mem.write(MemLoc::Aperture(a_verts), &verts_bytes);
+
+        fn reference(address: u32, length: u32) -> [u32; 2] {
+            [address, length]
+        }
+
+        let iface_addr = 0x5200u32;
+        let link_commands = vec![
+            cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
+            cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
+            {
+                let r = reference(a_vs, vs_src.len() as u32);
+                cmd(proto::OP_SHADER_SOURCE, &[1, r[0], r[1]])
+            },
+            {
+                let r = reference(a_fs, fs_src.len() as u32);
+                cmd(proto::OP_SHADER_SOURCE, &[2, r[0], r[1]])
+            },
+            cmd(proto::OP_SHADER_COMPILE, &[1]),
+            cmd(proto::OP_SHADER_COMPILE, &[2]),
+            cmd(proto::OP_PROGRAM_CREATE, &[1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
+            cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
+            cmd(proto::OP_PROGRAM_LINK, &[1]),
+            cmd(proto::OP_PROGRAM_INTERFACE, &[1, iface_addr, 512]),
+            cmd(proto::OP_USE_PROGRAM, &[1]),
+        ];
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &link_commands);
+        // Uniform locations are assigned by the compile pipeline, not by
+        // this test -- look them up by name via `PROGRAM_INTERFACE`
+        // rather than assuming a declaration-order numbering that isn't
+        // part of the spec's contract.
+        let [cube_loc, dir_loc] =
+            program_interface_locations(&mut mem, iface_addr, &["cube", "dir"]);
+
+        let mut commands = vec![
+            cmd(proto::OP_DISABLE, &[0x884F]), // GL_TEXTURE_CUBE_MAP_SEAMLESS
+            cmd(proto::OP_BUFFER_CREATE, &[1]),
+            {
+                let r = reference(a_verts, verts_bytes.len() as u32);
+                cmd(
+                    proto::OP_BUFFER_DATA,
+                    &[1, verts_bytes.len() as u32, 0x88E4, r[0], r[1]],
+                )
+            },
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
+            cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
+            cmd(proto::OP_UNIFORM_SAMPLER, &[1, cube_loc, 0]),
+        ];
+        commands.extend(cube_commands(&mut mem, 1, a_cube, colors));
+        commands.push(cmd(proto::OP_TEX_BIND, &[0, 1]));
+
+        // One draw per test direction, each into its own tiny surface so
+        // every direction's result is independently readable.
+        let directions: [(u32, [f32; 3]); 7] = [
+            (10, [1.0, 0.0, 0.0]),  // +X: red
+            (11, [-1.0, 0.0, 0.0]), // -X: cyan
+            (12, [0.0, 1.0, 0.0]),  // +Y: green
+            (13, [0.0, -1.0, 0.0]), // -Y: magenta
+            (14, [0.0, 0.0, 1.0]),  // +Z: blue
+            (15, [0.0, 0.0, -1.0]), // -Z: yellow
+            (16, [1.0, 1.0, 0.0]),  // seam: +X/+Y edge
+        ];
+        for (surf_id, dir) in directions {
+            commands.push(cmd(
+                proto::OP_SURFACE_DEFINE,
+                &[surf_id, 2, 2, 8, A8R8G8B8, 0, 0],
+            ));
+            commands.push(cmd(proto::OP_SET_DRAW_SURFACE, &[surf_id]));
+            commands.push(cmd(
+                proto::OP_UNIFORM,
+                &[
+                    1,
+                    dir_loc,
+                    GL_FLOAT_VEC3,
+                    1,
+                    dir[0].to_bits(),
+                    dir[1].to_bits(),
+                    dir[2].to_bits(),
+                ],
+            ));
+            commands.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6])); // GL_TRIANGLES
+        }
+
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
+
+        for (i, &expected) in colors.iter().enumerate() {
+            let surf_id = 10 + i as u32;
+            let (_, _, pixels) = renderer.read_surface_rgba8(surf_id).unwrap();
+            assert_eq!(
+                &pixels[0..4],
+                &expected[..],
+                "face {i} direction should sample its own colour: {pixels:?}"
+            );
+        }
+
+        let (_, _, seam_pixels) = renderer.read_surface_rgba8(16).unwrap();
+        let seam = &seam_pixels[0..4];
+        assert!(
+            seam == &red[..] || seam == &green[..],
+            "with seamless disabled the seam direction must be one face's pure colour, got {seam:?}"
         );
     }
 
