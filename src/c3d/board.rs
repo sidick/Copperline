@@ -1287,16 +1287,7 @@ impl C3dBoard {
                     // The group's objects live as long as any member holds
                     // them; the last one out takes the renderer's copies
                     // and the group's (now dead) bookkeeping entry with it.
-                    let group_alive = self
-                        .share_groups
-                        .get(&group)
-                        .is_some_and(|g| g.textures.upgrade().is_some());
-                    if group != 0 && !group_alive {
-                        self.share_groups.remove(&group);
-                        if let Some(renderer) = self.renderer.as_mut() {
-                            renderer.release_namespace(state::Namespace::Shared(group));
-                        }
-                    }
+                    self.release_share_group_if_dead(group);
                 } else if value & CTX_CONTROL_RESET != 0 {
                     let namespace = self.contexts[n].ctx.state.namespace();
                     let retired = self.contexts[n].ctx.state.release_retired();
@@ -1351,6 +1342,7 @@ impl C3dBoard {
                 if self.caps0 & proto::CAP_SHARED_CONTEXTS != 0
                     && !self.contexts[n].decoded =>
             {
+                let previous = self.contexts[n].ctx.state.share_group();
                 if value == 0 {
                     self.contexts[n].ctx.state.set_private();
                 } else {
@@ -1367,10 +1359,33 @@ impl C3dBoard {
                         sync_objects,
                     );
                 }
+                // Leaving a group (rewriting the register before the first
+                // command) can empty it too.
+                if previous != value {
+                    self.release_share_group_if_dead(previous);
+                }
             }
             _ => {} // RO offsets (STATUS, RING_HEAD, FENCE_COMPLETED, ERROR_CODE/OFFSET, GL_ERROR) discard writes
         }
         self.update_irq_status(n);
+    }
+
+    /// Forgets share group `group` once no context holds its objects any
+    /// more (its stores' `Rc`s are all gone), and releases the renderer's
+    /// copies under it. A no-op for `0` (private) and for a group that
+    /// still has a member.
+    fn release_share_group_if_dead(&mut self, group: u32) {
+        let alive = self
+            .share_groups
+            .get(&group)
+            .is_some_and(|g| g.textures.upgrade().is_some());
+        if group == 0 || alive {
+            return;
+        }
+        self.share_groups.remove(&group);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.release_namespace(state::Namespace::Shared(group));
+        }
     }
 
     /// The doorbell: `RING_TAIL` has just been written `new_tail`. See
@@ -1639,9 +1654,10 @@ impl C3dBoard {
     /// created on disk until [`Self::trace_snapshot`]/[`Self::trace_stop`]
     /// replays the buffered records through it. Both modes write the
     /// `C3DT` header against this board's *actual* capability mask
-    /// (`self.caps0`, not the [`CAPS0`] constant -- a capture taken under
-    /// `[c3d] mask_caps` must replay against that reduced set, not
-    /// whatever the board could do unmasked) and the protocol version it
+    /// (`self.caps0`, not the [`CAPS0`] constant): the mask names what the
+    /// trace exercises, which `copperline-c3d-trace` checks its own device
+    /// provides (it replays on the full board, so a `mask_caps` capture's
+    /// reduced-device rejections are not reproduced) and the protocol version it
     /// implements, so a later `copperline-c3d-trace run`/`compare` knows
     /// up front whether it can even attempt replay.
     pub fn trace_start(
@@ -1686,6 +1702,9 @@ impl C3dBoard {
     /// guarantee, rather than silently discarding whatever was still
     /// buffered.
     pub fn trace_stop(&mut self) -> Option<TraceCaptureStatus> {
+        // A stop also cancels a trigger still waiting for its texture, or it
+        // would start a capture nobody wants after the fact.
+        self.pending_trigger = None;
         match self.capture.take()? {
             CaptureMode::Direct(cap) => Some(TraceCaptureStatus::direct(&cap)),
             CaptureMode::Rolling(roll) => match roll.write_to(&roll.path.clone()) {
@@ -1848,6 +1867,11 @@ impl C3dBoard {
         // themselves are identical either way, only the offsets they are
         // addressed by differ.
         let appended = appended_ring_bytes(ring_bytes, old_tail, new_tail);
+        // A doorbell that appended nothing (every WAIT_SYNC retry) has
+        // nothing to record.
+        if appended.is_empty() && blobs.is_empty() {
+            return Ok(());
+        }
         match mode {
             CaptureMode::Direct(cap) => {
                 for (space, address, data) in &blobs {
@@ -4267,6 +4291,27 @@ mod tests {
             b.write(ctl, 4, 0, &mut h);
             assert!(b.share_groups.is_empty(), "group {group} left a dead entry");
         }
+    }
+
+    /// Rewriting SHARE_GROUP before the first command must not leave the
+    /// abandoned groups' bookkeeping behind, and a stop cancels a trigger
+    /// still waiting for its texture.
+    #[test]
+    fn rewriting_share_group_prunes_dead_groups_and_stop_cancels_a_trigger() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        b.write(context_page(0) + creg::CONTROL, 4, CTX_CONTROL_ALLOC | CTX_CONTROL_ENABLE, &mut h);
+        for group in [1, 2, 3, 0, 4] {
+            b.write(context_page(0) + creg::SHARE_GROUP, 4, group, &mut h);
+        }
+        assert_eq!(b.share_groups.len(), 1, "only the group still in use");
+        assert!(b.share_groups.contains_key(&4));
+
+        b.trace_arm_on_texture_bind(42, Some(std::env::temp_dir().join("c3d-never.c3dtrace")), None);
+        assert!(b.trace_trigger_pending().is_some());
+        assert!(b.trace_stop().is_none(), "nothing was capturing");
+        assert!(b.trace_trigger_pending().is_none(), "stop cancels the trigger");
     }
 
     /// A programmable board's raised limits (8 texture units) survive a

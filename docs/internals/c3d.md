@@ -441,8 +441,9 @@ project's spec-first loop exists to surface.
   Every doorbell writes `BLOB` sections for the refs it actually
   resolved (ahead of its own `RING` section, matching the container's
   "materialised... before the `RING` section that references them"
-  contract) then one `RING` section for the `[old_head, new_tail)` span
-  the guest appended -- `TraceCapture::drop` best-effort-flushes the
+  contract) then one `RING` section for the `[old_tail, new_tail)` span
+  the guest appended (a doorbell that appends nothing, such as a `WAIT_SYNC`
+  retry, records nothing) -- `TraceCapture::drop` best-effort-flushes the
   file on the way out (mirroring `VideoRecorder`'s own `Drop`,
   `src/recorder.rs`), so quitting without an explicit `trace_stop`
   still leaves a loadable trace. A `RING` section's own `ring_tail`

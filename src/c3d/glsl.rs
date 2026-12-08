@@ -2513,12 +2513,16 @@ fn preprocess(source: &str) -> Result<String, String> {
     // `?` would overflow the stack of the thread running the emulator.
     // Nothing legitimate comes near this.
     const MAX_DIRECTIVE_LINE: usize = 2048;
-    if source
-        .lines()
-        .any(|l| l.len() > MAX_DIRECTIVE_LINE && l.trim_start().starts_with('#'))
-    {
+    // Only `#if`/`#elif` expressions are evaluated recursively (a long
+    // `#define` is harmless), and a backslash continuation joins lines.
+    let logical = source.replace("\\\r\n", "").replace("\\\n", "");
+    if logical.lines().any(|l| {
+        let directive = l.trim_start().strip_prefix('#').map(str::trim_start);
+        l.len() > MAX_DIRECTIVE_LINE
+            && directive.is_some_and(|d| d.starts_with("if") || d.starts_with("elif"))
+    }) {
         return Err(format!(
-            "preprocessor directive longer than {MAX_DIRECTIVE_LINE} characters"
+            "'#if' expression longer than {MAX_DIRECTIVE_LINE} characters"
         ));
     }
     use glsl_lang_pp::exts::EMPTY_REGISTRY;
@@ -3843,7 +3847,7 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
     // at worst a slow compile, never a stack overflow that aborts the whole
     // emulator. Real shaders are a few KiB; dEQP's largest are far below
     // the cap.
-    const MAX_SOURCE_BYTES: usize = 256 * 1024;
+    const MAX_SOURCE_BYTES: usize = 128 * 1024;
     const COMPILE_STACK_BYTES: usize = 512 * 1024 * 1024;
     if source.len() > MAX_SOURCE_BYTES {
         return CompileResult::Err(format!(
@@ -3851,19 +3855,26 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
             source.len()
         ));
     }
+    // Half a gigabyte covers the deepest recursion the size cap allows (a
+    // few KiB of frames per nesting level, at most ~64K levels). The stack is
+    // only address space until touched; if the host will not map it (an
+    // address-space ulimit, strict overcommit) fall back to the caller's own
+    // stack rather than refuse every shader.
     std::thread::scope(|scope| {
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("c3d-glsl-compile".into())
             .stack_size(COMPILE_STACK_BYTES)
-            .spawn_scoped(scope, || compile_cube_unbounded(source, stage, cube_as_array))
-            .map_err(|e| format!("could not start the shader compiler thread: {e}"))
-            .and_then(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| "the shader compiler failed internally".to_string())
-            })
+            .spawn_scoped(scope, || compile_cube_unbounded(source, stage, cube_as_array));
+        match spawned {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|_| CompileResult::Err("the shader compiler failed internally".into())),
+            Err(e) => {
+                log::warn!("c3d: shader compiler thread not started ({e}); compiling inline");
+                compile_cube_unbounded(source, stage, cube_as_array)
+            }
+        }
     })
-    .unwrap_or_else(CompileResult::Err)
 }
 
 fn compile_cube_unbounded(source: &str, stage: ShaderStage, cube_as_array: bool) -> CompileResult {
@@ -5491,6 +5502,12 @@ mod tests {
         assert!(preprocess(&paren).is_err());
         let ternary = format!("#if {}1\n#endif\n", "1?".repeat(200_000));
         assert!(preprocess(&ternary).is_err());
+        // A long (non-#if) directive is harmless and must still compile.
+        let long_define = format!(
+            "#define TABLE {}0.0\nprecision mediump float;\nvoid main() {{ gl_FragColor = vec4(TABLE); }}\n",
+            "0.0+".repeat(1000)
+        );
+        assert!(compile(&long_define, ShaderStage::Fragment).is_ok());
         // Under the line cap the evaluator's own nesting limit applies.
         let under = format!("#if {}1\n#endif\n", "!".repeat(1500));
         assert!(preprocess(&under).is_err());

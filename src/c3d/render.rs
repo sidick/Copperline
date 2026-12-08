@@ -2121,7 +2121,7 @@ const MAX_ARRAY_DRAW_VERTICES: u32 = 1_000_000;
 /// multi-gigabyte `Vec` allocation, which aborts the whole process.
 const MAX_PROG_DRAW_VERTICES: u64 = 4 * 1024 * 1024;
 
-/// Largest uniform array a `PROGRAM_BINARY` blob may declare; far above
+/// Largest uniform array a linked program (or a `PROGRAM_BINARY` blob) may declare; far above
 /// any GLES2 `MAX_*_UNIFORM_VECTORS`, it only bounds the default blob
 /// allocated per entry.
 const MAX_PROGRAM_BINARY_ARRAY_SIZE: u32 = 1 << 16;
@@ -11690,7 +11690,7 @@ impl Renderer {
             },
             _ => None,
         };
-        let (link_status, info_log) = match (vertex, compiled(vertex), fragment, compiled(fragment))
+        let (mut link_status, mut info_log) = match (vertex, compiled(vertex), fragment, compiled(fragment))
         {
             (Some(_), Some(true), Some(_), Some(true)) if mismatch.is_some() => {
                 (false, mismatch.unwrap_or_default())
@@ -11794,6 +11794,20 @@ impl Renderer {
                     }
                 }
             }
+        }
+
+        // A guest-declared uniform array is sized by the guest: refuse an
+        // absurd one here rather than allocate `stride * array_size` bytes
+        // of default value for it (the GLSL limits are builtins only).
+        if link_status && interface.iter().any(|e| e.array_size > MAX_PROGRAM_BINARY_ARRAY_SIZE) {
+            link_status = false;
+            info_log = format!(
+                "a uniform array has more than {MAX_PROGRAM_BINARY_ARRAY_SIZE} elements"
+            );
+            interface.clear();
+            attrib_count = 0;
+            uniform_bindings.clear();
+            linked_modules = None;
         }
 
         // `PROGRAM_GET_BINARY`'s eventual result, built once here rather
@@ -24603,6 +24617,41 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             0,
             "a format-matching but undeserializable blob should fail like a bad link, not succeed or panic"
         );
+    }
+
+    /// A uniform array's size is the guest's: linking `uniform vec4 u[100000000]`
+    /// must fail rather than allocate its default value (1.6 GB).
+    #[test]
+    fn linking_a_program_with_an_absurd_uniform_array_fails() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let ns = Namespace::Private(0);
+        let vs = b"attribute vec4 p;\nvoid main() { gl_Position = p; }\n";
+        let fs = b"precision mediump float;\nuniform vec4 u[100000000];\nvoid main() { gl_FragColor = u[3]; }\n";
+        let mut mem = TestMemory::new(16384);
+        for (id, kind, src, at) in [
+            (1, state::ShaderKind::Vertex, &vs[..], 0x1000u32),
+            (2, state::ShaderKind::Fragment, &fs[..], 0x2000u32),
+        ] {
+            mem.write(MemLoc::Aperture(at), src);
+            let source = Ref {
+                address: at,
+                space: RefSpace::Aperture,
+                length: src.len() as u32,
+            };
+            renderer.op_shader_source(id, source, ns, &mut mem).unwrap();
+            renderer.op_shader_compile(id, kind, ns).unwrap();
+        }
+        renderer.op_program_link(1, Some(1), Some(2), ns).unwrap();
+        let slot = &renderer.programs[&(ns, 1)];
+        assert!(!slot.link_status);
+        assert!(slot.info_log.contains("uniform array"), "{}", slot.info_log);
     }
 
     /// A well-formed blob whose interface table contradicts itself
