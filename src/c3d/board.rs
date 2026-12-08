@@ -1491,7 +1491,8 @@ impl C3dBoard {
             // would otherwise also satisfy the earlier, deferred one
             // before its bytes reached guest RAM.
             let deferred = self.pending_dma.len() > queued_before
-                || self.contexts[n].deferred_fence.is_some();
+                || self.contexts[n].deferred_fence.is_some()
+                || self.contexts[n].deferred_fence_ready.is_some();
             let last_fence = ops.iter().rev().find_map(|op| match op {
                 RenderOp::Fence { id } => Some(*id),
                 _ => None,
@@ -4193,6 +4194,38 @@ mod tests {
         assert_eq!(run(0, 1), (true, false), "raised once, stays cleared");
         assert_eq!(run(0, 0xFFFF_FFFF), (false, false), "unsigned compare");
         assert_eq!(run(proto::CAP_IRQ, 1), (false, false), "no CAP_IRQ, no INT2");
+    }
+
+    /// The held-back fence is completed one tick after its write is
+    /// handed to the bus; a later fence submitted in between must wait for
+    /// it too, or completing the earlier one afterwards would move
+    /// FENCE_COMPLETED backwards.
+    #[test]
+    fn fence_progress_never_moves_backwards_across_a_ready_deferred_fence() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context_n(&mut b, &mut h, 0, 0);
+        let opcode_len = |op: u16, words: u32| ((op as u32) << 16) | words;
+        let first = [
+            opcode_len(proto::OP_QUERY, 4),
+            0x0B00,
+            0x0000_0200,
+            0x8000_0000 | 16,
+            opcode_len(proto::OP_FENCE, 2),
+            5,
+        ];
+        let mut tail = 0u32;
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &first);
+        if b.renderer.is_none() {
+            eprintln!("skipping: no wgpu adapter available");
+            return;
+        }
+        b.take_pending_dma_writes(); // fence 5 is now "ready", not complete
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &[opcode_len(proto::OP_FENCE, 2), 6]);
+        b.take_pending_dma_writes();
+        b.take_pending_dma_writes();
+        assert_eq!(b.read(context_page(0) + creg::FENCE_COMPLETED, 4, &mut h), 6);
     }
 
     /// Idle unless a guest-address write or its held-back fence is waiting

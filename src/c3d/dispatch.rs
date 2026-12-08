@@ -989,7 +989,9 @@ impl Context {
     /// The renderer calls this once every op up to and including fence
     /// `id` has actually taken effect. `submit`/`apply` never call it.
     pub fn complete_fence(&mut self, id: u32) {
-        self.fence_completed = id;
+        // Fence IDs only ever increase, so progress never moves backwards
+        // (a held-back earlier fence may be completed after a later one).
+        self.fence_completed = self.fence_completed.max(id);
     }
 
     /// `ERROR_ACK`: clears the protocol-error latch and un-halts the
@@ -2071,11 +2073,15 @@ impl Context {
             }
             Command::ShaderDestroy { id } => self.state.shader_destroy(id),
             Command::ShaderSource { id, source } => {
-                out.push(RenderOp::ShaderSource {
-                    id,
-                    source,
-                    namespace: self.state.namespace(),
-                });
+                // Only a created shader has storage to fill: an unknown id
+                // would otherwise allocate a renderer slot per guest id.
+                if self.state.shader(id).is_some() {
+                    out.push(RenderOp::ShaderSource {
+                        id,
+                        source,
+                        namespace: self.state.namespace(),
+                    });
+                }
             }
             Command::ShaderCompile { id } => {
                 if let Some(kind) = self.state.shader(id).map(|s| s.kind) {
@@ -2098,12 +2104,16 @@ impl Context {
                 program,
                 index,
                 name,
-            } => out.push(RenderOp::ProgramBindAttribLocation {
-                program,
-                index,
-                name,
-                namespace: self.state.namespace(),
-            }),
+            } => {
+                if self.state.program(program).is_some() {
+                    out.push(RenderOp::ProgramBindAttribLocation {
+                        program,
+                        index,
+                        name,
+                        namespace: self.state.namespace(),
+                    });
+                }
+            }
             Command::ProgramLink { program } => {
                 if let Some(prog) = self.state.program(program) {
                     out.push(RenderOp::ProgramLink {
@@ -3208,6 +3218,8 @@ mod tests {
         let ring = ring_of(&commands);
         let mut out = Vec::new();
         ctx.submit(&ring, total, &config(), &mut out);
+        // Creating an object also releases any stale renderer storage under its id.
+        out.retain(|op| !matches!(op, RenderOp::Rekey { .. }));
         assert!(
             out.is_empty(),
             "program lifecycle ops carry no refs and push no RenderOp"
@@ -3228,6 +3240,8 @@ mod tests {
         let ring = ring_of(&commands);
         let mut out = Vec::new();
         ctx.submit(&ring, total, &config(), &mut out);
+        // Creating an object also releases any stale renderer storage under its id.
+        out.retain(|op| !matches!(op, RenderOp::Rekey { .. }));
         assert_eq!(out.len(), 2);
         assert!(matches!(out[0], RenderOp::ShaderSource { id: 1, .. }));
         assert!(matches!(
@@ -3418,6 +3432,8 @@ mod tests {
         let ring = ring_of(&commands);
         let mut out = Vec::new();
         ctx.submit(&ring, total, &config(), &mut out);
+        // Creating an object also releases any stale renderer storage under its id.
+        out.retain(|op| !matches!(op, RenderOp::Rekey { .. }));
         assert!(matches!(
             out.as_slice(),
             [RenderOp::DrawArraysProg {
@@ -3477,10 +3493,34 @@ mod tests {
         let ring = ring_of(&commands);
         let mut out = Vec::new();
         ctx.submit(&ring, total, &config(), &mut out);
+        // Creating an object also releases any stale renderer storage under its id.
+        out.retain(|op| !matches!(op, RenderOp::Rekey { .. }));
         assert!(matches!(
             out.as_slice(),
             [RenderOp::ProgramInterface { program: 1, .. }]
         ));
+    }
+
+    /// Re-creating an id drops whatever the renderer still holds for it
+    /// (link status, interface, uniforms), and SHADER_SOURCE for an id that
+    /// was never created reaches no renderer slot at all.
+    #[test]
+    fn recreating_a_program_releases_its_renderer_state_and_unknown_shader_source_is_dropped() {
+        let mut ctx = context();
+        let commands = [
+            cmd(OP_PROGRAM_CREATE, &[3]),
+            cmd(OP_PROGRAM_CREATE, &[3]),
+            cmd(OP_SHADER_SOURCE, &[9, 0x0010_0000, 4]),
+        ];
+        let total: u32 = commands.iter().map(|c| c.len() as u32).sum();
+        let ring = ring_of(&commands);
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &config(), &mut out);
+        let drop3 = RenderOp::Rekey {
+            namespace: state::Namespace::Private(0),
+            rekey: state::Rekey { kind: state::RekeyKind::Program, old: 3, new: 0 },
+        };
+        assert_eq!(out, vec![drop3.clone(), drop3]);
     }
 
     #[test]

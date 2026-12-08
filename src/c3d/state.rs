@@ -3523,6 +3523,8 @@ impl State {
     /// alongside this -- see `dispatch.rs`'s `Command::ShaderCreate` arm).
     pub fn shader_create(&mut self, id: u32, kind: ShaderKind) {
         self.shaders.borrow_mut().insert(id, ShaderObject { kind });
+        // Re-creating an id starts from nothing on the renderer side too.
+        self.rekeys.push(Rekey { kind: RekeyKind::Shader, old: id, new: 0 });
     }
 
     /// `SHADER_DESTROY`: releases the object and detaches it from every
@@ -3553,6 +3555,7 @@ impl State {
         self.programs
             .borrow_mut()
             .insert(id, ProgramObject::default());
+        self.rekeys.push(Rekey { kind: RekeyKind::Program, old: id, new: 0 });
     }
 
     /// `PROGRAM_DESTROY`: releases the object. If it was the current
