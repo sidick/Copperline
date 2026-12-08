@@ -36,6 +36,16 @@ pub fn set_expansion_budget(events: i64) {
     EXPANSION_BUDGET.with(|b| b.set(events));
 }
 
+/// Spends `events` of this thread's macro-expansion budget; `false` once it
+/// is exhausted (the caller should stop producing output).
+fn charge_expansion(events: usize) -> bool {
+    EXPANSION_BUDGET.with(|b| {
+        let left = b.get().saturating_sub(events as i64);
+        b.set(left);
+        left > 0
+    })
+}
+
 /// Whether this thread's macro-expansion budget ran out since it was set.
 pub fn expansion_budget_exhausted() -> bool {
     EXPANSION_BUDGET.with(|b| b.get() <= 0)
@@ -399,7 +409,13 @@ impl Definition {
                     if kind == IDENT_KW {
                         // unwrap: try_as_str after into_unescaped
                         if let Some(value) = args.get(text.try_as_str().unwrap()) {
-                            // There is an argument with those tokens
+                            // There is an argument with those tokens. A body
+                            // that repeats a parameter multiplies an
+                            // already-expanded argument, so the copies are
+                            // charged as they are made.
+                            if !charge_expansion(value.len()) {
+                                continue;
+                            }
                             for subs_token in value.iter() {
                                 tokens.push(OutputToken::from_token(subs_token));
                             }

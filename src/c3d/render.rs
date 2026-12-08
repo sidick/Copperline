@@ -14322,9 +14322,19 @@ impl Renderer {
     /// back would need its own context-aware accessor; none exists yet
     /// because nothing has needed one.
     pub fn read_surface_rgba8(&self, id: u32) -> Result<(u32, u32, Vec<u8>), RenderError> {
+        self.read_context_surface_rgba8(0, id)
+    }
+
+    /// [`Self::read_surface_rgba8`] for a surface owned by `context`
+    /// (surfaces are never shared, so they live under the owner's index).
+    pub fn read_context_surface_rgba8(
+        &self,
+        context: u32,
+        id: u32,
+    ) -> Result<(u32, u32, Vec<u8>), RenderError> {
         let gpu = self
             .surfaces
-            .get(&(Namespace::Private(0), id))
+            .get(&(Namespace::Private(context), id))
             .ok_or(RenderError::UnknownObject("surface", id))?;
         let pixels = self.copy_texture_to_cpu(&gpu.color, gpu.def.width, gpu.def.height)?;
         Ok((gpu.def.width, gpu.def.height, pixels))

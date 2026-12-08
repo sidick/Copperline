@@ -495,7 +495,7 @@ fn replay_watching(
                     if surface_id == 0 {
                         continue;
                     }
-                    match renderer.read_surface_rgba8(surface_id) {
+                    match renderer.read_context_surface_rgba8(r.context, surface_id) {
                         Ok((width, height, rgba)) => frames.push(CapturedFrame {
                             context: r.context,
                             fence_id: *id,

@@ -692,6 +692,9 @@ struct RollingCapture {
     /// (`c3d.trace_start` replacing a running capture with the other
     /// kind) starts both the buffer and the logical numbering fresh.
     logical_tail: std::collections::HashMap<usize, u32>,
+    /// Set once an explicit stop has written the buffer, so `Drop` (which
+    /// exists for the exit-without-a-stop case) does not write it again.
+    finalized: bool,
 }
 
 impl RollingCapture {
@@ -703,6 +706,7 @@ impl RollingCapture {
             bytes: 0,
             byte_budget,
             logical_tail: std::collections::HashMap::new(),
+            finalized: false,
         }
     }
 
@@ -791,7 +795,7 @@ impl Drop for RollingCapture {
     /// stop/snapshot has already written the same records, so this just
     /// rewrites that file.
     fn drop(&mut self) {
-        if self.records.is_empty() {
+        if self.finalized || self.records.is_empty() {
             return;
         }
         if let Err(e) = self.write_to(&self.path) {
@@ -1694,7 +1698,10 @@ impl C3dBoard {
         path: Option<PathBuf>,
         rolling_bytes: Option<u64>,
     ) -> io::Result<()> {
-        self.pending_trigger = None;
+        // Replacing a running capture finalises it first -- before the new
+        // file is created, so a rolling capture's write on drop can never
+        // land on (and interleave with) the new capture's file.
+        let _ = self.trace_stop();
         let path = path
             .or_else(|| self.configured_trace_path.clone())
             .unwrap_or_else(crate::paths::c3d_trace_file);
@@ -1736,8 +1743,12 @@ impl C3dBoard {
         self.pending_trigger = None;
         match self.capture.take()? {
             CaptureMode::Direct(cap) => Some(TraceCaptureStatus::direct(&cap)),
-            CaptureMode::Rolling(roll) => match roll.write_to(&roll.path.clone()) {
-                Ok(status) => Some(status),
+            CaptureMode::Rolling(mut roll) => match roll.write_to(&roll.path.clone()) {
+                Ok(status) => {
+                    // Written: dropping `roll` must not write it again.
+                    roll.finalized = true;
+                    Some(status)
+                }
                 Err(e) => {
                     log::warn!(
                         "c3d: rolling trace capture {} failed to finalise on stop: {e}",
@@ -1793,11 +1804,10 @@ impl C3dBoard {
     /// Arm a trigger: no capture starts (buffered or on disk) until
     /// texture `texture_id` is bound on any context, at which point this
     /// resolves into an ordinary [`Self::trace_start`] call with `path`/
-    /// `rolling_bytes`. Replaces any trigger armed earlier; does not
-    /// touch a capture already running (matching `trace_start`'s own
-    /// "an explicit start always wins" stance -- arming a trigger while
-    /// already capturing just means "and also do this if it stops and
-    /// you want to re-trigger", not "stop now").
+    /// `rolling_bytes`. Replaces any trigger armed earlier, and stops (and
+    /// finalises) a capture already running, exactly as `trace_start`
+    /// replaces one -- otherwise the trigger firing later would silently
+    /// overwrite that capture's file mid-stream.
     pub fn trace_arm_on_texture_bind(
         &mut self,
         texture_id: u32,
@@ -3821,7 +3831,11 @@ mod tests {
         // easy to reason about exactly. Budget 20: doorbells 1+2 fit
         // (16 <= 20); doorbell 3 pushes it to 24 > 20, evicting doorbell
         // 1 (fence id 1) and leaving 16 bytes (fence ids 2, 3).
-        b.trace_start(None, Some(20))
+        let rolling_path = std::env::temp_dir().join(format!(
+            "copperline-c3d-rolling-evict-{}.c3dtrace",
+            std::process::id()
+        ));
+        b.trace_start(Some(rolling_path.clone()), Some(20))
             .expect("arm a rolling capture");
         let mut tail = 0u32;
         for id in 1u32..=3 {
@@ -3864,6 +3878,9 @@ mod tests {
             vec![2, 3],
             "only the two most recent doorbells should have survived eviction"
         );
+        // Finalise the capture (a rolling one also writes on drop) and clean up.
+        let _ = b.trace_stop();
+        let _ = std::fs::remove_file(&rolling_path);
     }
 
     #[test]
@@ -3876,7 +3893,12 @@ mod tests {
         let mut h = host(&mut mem);
         setup_ring_context(&mut b, &mut h);
 
-        b.trace_start(None, Some(1)).expect("arm a rolling capture");
+        let rolling_path = std::env::temp_dir().join(format!(
+            "copperline-c3d-rolling-single-{}.c3dtrace",
+            std::process::id()
+        ));
+        b.trace_start(Some(rolling_path.clone()), Some(1))
+            .expect("arm a rolling capture");
         let mut tail = 0u32;
         submit_doorbell(&mut b, &mut h, &mut tail, &fence_cmd(1));
 
@@ -3886,6 +3908,9 @@ mod tests {
             "the one oversized record is kept, not dropped"
         );
         assert_eq!(status.bytes, 8);
+        // Finalise the capture (a rolling one also writes on drop) and clean up.
+        let _ = b.trace_stop();
+        let _ = std::fs::remove_file(&rolling_path);
     }
 
     #[test]
@@ -4359,10 +4384,11 @@ mod tests {
         let cmds = [
             opcode_len(proto::OP_BUFFER_CREATE, 2),
             1,
-            // id, size (far above the per-buffer cap), null ref
+            // id, size (far above the per-buffer cap), usage, null ref
             opcode_len(proto::OP_BUFFER_DATA, 6),
             1,
             0x7FFF_0000,
+            0x88E4,
             0,
             0,
         ];
@@ -4406,6 +4432,37 @@ mod tests {
         assert!(b.trace_status().is_none(), "arming replaced the running capture");
         assert!(b.trace_trigger_pending().is_some());
         let _ = std::fs::remove_file(&first);
+    }
+
+    /// Replacing a running rolling capture with one on the same path must
+    /// not let the old capture's write land on the new capture's file.
+    #[test]
+    fn replacing_a_rolling_capture_on_the_same_path_leaves_a_clean_trace() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context(&mut b, &mut h);
+        let path = std::env::temp_dir().join(format!(
+            "copperline-c3d-replace-same-path-{}.c3dtrace",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        b.trace_start(Some(path.clone()), Some(1 << 20)).expect("rolling");
+        let mut tail = 0u32;
+        submit_doorbell(&mut b, &mut h, &mut tail, &fence_cmd(1));
+        b.trace_start(Some(path.clone()), None).expect("direct, same path");
+        let status = b.trace_stop().expect("running");
+        assert_eq!(status.rings, 0, "the new capture saw nothing");
+        let bytes = std::fs::read(&path).expect("read");
+        let _ = std::fs::remove_file(&path);
+        let sections: Vec<_> = crate::c3d::trace::TraceReader::new(&bytes).collect();
+        assert!(sections.iter().all(Result::is_ok), "well-formed");
+        assert!(
+            !sections
+                .iter()
+                .any(|s| matches!(s, Ok(crate::c3d::trace::Section::Ring(_)))),
+            "no ring bytes from the replaced capture"
+        );
     }
 
     /// A programmable board's raised limits (8 texture units) survive a
