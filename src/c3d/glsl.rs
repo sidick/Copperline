@@ -2510,6 +2510,19 @@ fn enclosing_block_end(text: &str, pos: usize) -> usize {
 /// Preprocessor errors (`#error`, a bad `#if`, a mismatched macro call) come
 /// back as a compile error.
 fn preprocess(source: &str) -> Result<String, String> {
+    // The preprocessor evaluates `#if` expressions recursively, over text
+    // the guest wrote: a directive line of tens of thousands of `!`, `(` or
+    // `?` would overflow the stack of the thread running the emulator.
+    // Nothing legitimate comes near this.
+    const MAX_DIRECTIVE_LINE: usize = 2048;
+    if source
+        .lines()
+        .any(|l| l.len() > MAX_DIRECTIVE_LINE && l.trim_start().starts_with('#'))
+    {
+        return Err(format!(
+            "preprocessor directive longer than {MAX_DIRECTIVE_LINE} characters"
+        ));
+    }
     use glsl_lang_pp::exts::EMPTY_REGISTRY;
     use glsl_lang_pp::processor::{
         event::{DirectiveKind, Event},
@@ -2760,8 +2773,13 @@ fn eval_if(
         macros: &'a std::collections::HashMap<String, String>,
         predefined: &'a std::collections::HashSet<String>,
         depth: u32,
+        /// Current recursion depth of `unary`/`ternary`: the expression is
+        /// guest text, and `!!!!...`, `((((...` or `1?1?1?...` would
+        /// otherwise recurse until the emulator's stack overflows.
+        nest: u32,
         strict: bool,
     }
+    const MAX_NEST: u32 = 128;
     fn lex(s: &str) -> Vec<String> {
         let b = s.as_bytes();
         let mut out = Vec::new();
@@ -2802,6 +2820,15 @@ fn eval_if(
             }
         }
         fn ternary(&mut self, ev: bool) -> Result<i64, String> {
+            if self.nest >= MAX_NEST {
+                return Err("expression nested too deeply".into());
+            }
+            self.nest += 1;
+            let r = self.ternary_inner(ev);
+            self.nest -= 1;
+            r
+        }
+        fn ternary_inner(&mut self, ev: bool) -> Result<i64, String> {
             let c = self.binary(0, ev)?;
             if self.eat("?") {
                 let a = self.ternary(ev && c != 0)?;
@@ -2872,6 +2899,15 @@ fn eval_if(
             Ok(lhs)
         }
         fn unary(&mut self, ev: bool) -> Result<i64, String> {
+            if self.nest >= MAX_NEST {
+                return Err("expression nested too deeply".into());
+            }
+            self.nest += 1;
+            let r = self.unary_inner(ev);
+            self.nest -= 1;
+            r
+        }
+        fn unary_inner(&mut self, ev: bool) -> Result<i64, String> {
             let tok = self.peek().to_string();
             match tok.as_str() {
                 "!" => {
@@ -2961,6 +2997,7 @@ fn eval_if(
         macros,
         predefined,
         depth: 0,
+        nest: 0,
         strict,
     };
     let value = p.ternary(true)?;
@@ -5391,6 +5428,22 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&m)
             .expect("the narrowed conversions must validate");
+    }
+
+    /// `#if` text is guest-supplied: unbounded unary/paren/ternary nesting
+    /// must be a compile error, not a stack overflow that takes the
+    /// emulator down.
+    #[test]
+    fn a_deeply_nested_if_expression_is_an_error_not_a_stack_overflow() {
+        let bang = format!("#if {}1\n#endif\n", "!".repeat(200_000));
+        assert!(preprocess(&bang).is_err());
+        let paren = format!("#if {}1{}\n#endif\n", "(".repeat(200_000), ")".repeat(200_000));
+        assert!(preprocess(&paren).is_err());
+        let ternary = format!("#if {}1\n#endif\n", "1?".repeat(200_000));
+        assert!(preprocess(&ternary).is_err());
+        // Under the line cap the evaluator's own nesting limit applies.
+        let under = format!("#if {}1\n#endif\n", "!".repeat(1500));
+        assert!(preprocess(&under).is_err());
     }
 
     #[test]
