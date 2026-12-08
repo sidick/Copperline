@@ -2113,6 +2113,23 @@ fn fetch_array_vertex_gl(
 /// `CAP_TRANSFORM`-less baseline device is a plausible target for.
 const MAX_ARRAY_DRAW_VERTICES: u32 = 1_000_000;
 
+/// Ceiling for the programmable draws (`DRAW_ARRAYS_PROG`/
+/// `DRAW_ELEMENTS_PROG`), on both the index `count` and the highest
+/// vertex the draw touches (`max(index) + 1`, which sizes the per-draw
+/// repack buffers even for a constant attribute that reads no guest
+/// bytes). Without it a guest-chosen `count` or index drives a
+/// multi-gigabyte `Vec` allocation, which aborts the whole process.
+const MAX_PROG_DRAW_VERTICES: u64 = 4 * 1024 * 1024;
+
+/// Largest uniform array a `PROGRAM_BINARY` blob may declare; far above
+/// any GLES2 `MAX_*_UNIFORM_VECTORS`, it only bounds the default blob
+/// allocated per entry.
+const MAX_PROGRAM_BINARY_ARRAY_SIZE: u32 = 1 << 16;
+
+/// Ceiling for one `BUFFER_DATA` allocation: the size is guest-chosen and
+/// a null ref allocates it zero-filled without any guest read to bound it.
+const MAX_BUFFER_BYTES: u32 = 256 * 1024 * 1024;
+
 /// Rejects a `DRAW_ARRAYS_WIN`/`DRAW_ELEMENTS_WIN` `count` above
 /// [`MAX_ARRAY_DRAW_VERTICES`] -- see that constant's doc comment. Called
 /// before any allocation or `count`-scaled arithmetic in both
@@ -11889,6 +11906,22 @@ impl Renderer {
             }
         };
 
+        // The blob is guest-supplied bytes: its interface table is indexed
+        // and sized by the later UNIFORM/draw paths, so a self-inconsistent
+        // one is rejected here, like any other undeserializable blob.
+        let interface_is_sound = blob.attrib_count as usize <= blob.interface.len()
+            && blob.interface.iter().all(|e| {
+                e.array_size <= MAX_PROGRAM_BINARY_ARRAY_SIZE
+                    && e.location.checked_add(e.array_size.max(1)).is_some()
+            });
+        if !interface_is_sound {
+            fail(
+                slot,
+                "PROGRAM_BINARY blob has an inconsistent interface table".to_string(),
+            );
+            return Ok(());
+        }
+
         slot.link_status = true;
         slot.validate_status = false;
         slot.info_log = String::new();
@@ -12217,6 +12250,9 @@ impl Renderer {
         namespace: Namespace,
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
+        if size > MAX_BUFFER_BYTES {
+            return Err(RenderError::LimitExceeded("BUFFER_DATA size"));
+        }
         let bytes = if data.address == 0 && data.length == 0 {
             vec![0u8; size as usize]
         } else {
@@ -12253,7 +12289,10 @@ impl Renderer {
             .get_mut(&(namespace, id))
             .ok_or(RenderError::UnknownObject("buffer", id))?;
         let (offset, size) = (offset as usize, size as usize);
-        let Some(dest) = buffer.get_mut(offset..offset + size) else {
+        let Some(dest) = offset
+            .checked_add(size)
+            .and_then(|end| buffer.get_mut(offset..end))
+        else {
             return Err(RenderError::ShortPayload("BUFFER_SUBDATA range"));
         };
         dest.copy_from_slice(&src);
@@ -12267,7 +12306,13 @@ impl Renderer {
         count: u32,
         state: &State,
     ) -> Result<(), RenderError> {
-        let base_indices: Vec<u32> = (first..first + count).collect();
+        if u64::from(count) > MAX_PROG_DRAW_VERTICES {
+            return Err(RenderError::LimitExceeded("DRAW_ARRAYS_PROG count"));
+        }
+        let end = first
+            .checked_add(count)
+            .ok_or(RenderError::LimitExceeded("DRAW_ARRAYS_PROG first + count"))?;
+        let base_indices: Vec<u32> = (first..end).collect();
         self.draw_prog(prim, count, &base_indices, state)
     }
 
@@ -12301,6 +12346,9 @@ impl Renderer {
                 .inspect_err(|_| log::warn!("c3d: DRAW_ELEMENTS_PROG index_type {other:#x}"));
             }
         };
+        if u64::from(count) > MAX_PROG_DRAW_VERTICES {
+            return Err(RenderError::LimitExceeded("DRAW_ELEMENTS_PROG count"));
+        }
         let needed = count as usize * bytes_per_index;
         let bytes = mem.read(loc, needed).ok_or_else(|| {
             RenderError::BadMemory(format!("DRAW_ELEMENTS_PROG read from {loc:?}"))
@@ -12584,6 +12632,9 @@ impl Renderer {
             .copied()
             .max()
             .map_or(0, |m| m as usize + 1);
+        if vertex_count as u64 > MAX_PROG_DRAW_VERTICES {
+            return Err(RenderError::LimitExceeded("programmable draw highest vertex"));
+        }
 
         let inputs = vertex_shader_inputs_typed(&vs_module);
         let mut layouts = Vec::with_capacity(inputs.len());
@@ -14715,6 +14766,43 @@ mod tests {
             aperture: vec![0u8; 16],
         };
         let err = parse_array_window_vertices(format, u32::MAX, &descriptors, &current(), &mut mem)
+            .unwrap_err();
+        assert!(matches!(err, RenderError::LimitExceeded(_)));
+    }
+
+    /// The programmable draws and `BUFFER_DATA` take guest-chosen sizes
+    /// with no memory read to bound them (a null-ref `BUFFER_DATA`, a
+    /// `DRAW_ARRAYS_PROG` count): each must be an ordinary error, not a
+    /// multi-gigabyte allocation or an overflowing `first + count`.
+    #[test]
+    fn programmable_draw_and_buffer_sizes_are_bounded() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let state = State::new(state::Limits::default());
+        let mut mem = TestMemory {
+            aperture: vec![0u8; 16],
+        };
+        let err = renderer
+            .op_draw_arrays_prog(PrimitiveType::Triangles, 0, u32::MAX, &state)
+            .unwrap_err();
+        assert!(matches!(err, RenderError::LimitExceeded(_)));
+        let err = renderer
+            .op_draw_arrays_prog(PrimitiveType::Triangles, u32::MAX, 3, &state)
+            .unwrap_err();
+        assert!(matches!(err, RenderError::LimitExceeded(_)));
+        let null = Ref {
+            address: 0,
+            space: RefSpace::Aperture,
+            length: 0,
+        };
+        let err = renderer
+            .op_buffer_data(1, u32::MAX, null, Namespace::Private(0), &mut mem)
             .unwrap_err();
         assert!(matches!(err, RenderError::LimitExceeded(_)));
     }
@@ -24429,6 +24517,42 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             0,
             "a format-matching but undeserializable blob should fail like a bad link, not succeed or panic"
         );
+    }
+
+    /// A well-formed blob whose interface table contradicts itself
+    /// (`attrib_count` past the table's end) must fail like a bad link:
+    /// accepted, the next `UNIFORM` would slice out of range and panic.
+    #[test]
+    fn program_binary_with_an_inconsistent_interface_fails_instead_of_panicking_later() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let blob = ProgramBinaryBlob {
+            vertex_module: naga::Module::default(),
+            fragment_module: naga::Module::default(),
+            interface: Vec::new(),
+            attrib_count: 1000,
+            uniform_bindings: Vec::new(),
+        };
+        let bytes = bincode::serialize(&blob).unwrap();
+        let mut mem = TestMemory::new(16384);
+        mem.write(MemLoc::Aperture(0x1000), &bytes);
+        let data = Ref {
+            address: 0x1000,
+            space: RefSpace::Aperture,
+            length: bytes.len() as u32,
+        };
+        let ns = Namespace::Private(0);
+        renderer
+            .op_program_binary(1, PROGRAM_BINARY_FORMAT, data, ns, &mut mem)
+            .unwrap();
+        assert!(!renderer.programs[&(ns, 1)].link_status);
+        assert!(!renderer.uniform_location_is_valid(1, 0, ns));
     }
 
     /// `PROGRAM_GET_BINARY` against a program that has never been linked

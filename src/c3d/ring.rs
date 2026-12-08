@@ -353,7 +353,14 @@ impl<'a> RingCursor<'a> {
             pending_overrun: false,
             linear: false,
         };
-        if ring_size >= 4 {
+        if head > ring_size || tail > ring_size {
+            // RING_BASE/RING_SIZE can be rewritten (or the aperture
+            // clips the ring) so the saved offsets lie outside the ring
+            // now backing them: nothing sensible can be decoded, and
+            // the arithmetic below would underflow.
+            cursor.halted = true;
+            cursor.pending_overrun = true;
+        } else if ring_size >= 4 {
             let occupied = if tail >= head {
                 tail - head
             } else {
@@ -2261,6 +2268,7 @@ impl<'a> RingCursor<'a> {
             return Err(self.raise(ErrorCode::BadArg, start));
         }
         let descriptors = &body[12..];
+        self.validate_descriptor_refs(descriptors, descriptor_count, start)?;
         Ok((prim, format, count, descriptors))
     }
 
@@ -2302,6 +2310,7 @@ impl<'a> RingCursor<'a> {
             return Err(self.raise(ErrorCode::BadArg, start));
         }
         let descriptors = &body[32..];
+        self.validate_descriptor_refs(descriptors, descriptor_count, start)?;
         Ok((
             prim,
             format,
@@ -2312,6 +2321,23 @@ impl<'a> RingCursor<'a> {
             index_ref,
             descriptors,
         ))
+    }
+
+    /// Validates the `ref` inside each of `count` array descriptors
+    /// (`type, stride_bytes, ref[2]`), exactly as any other ref-bearing
+    /// command's refs are.
+    fn validate_descriptor_refs(
+        &mut self,
+        descriptors: &[u8],
+        count: u32,
+        start: u32,
+    ) -> Result<(), Step<'a>> {
+        for i in 0..count as usize {
+            let at = i * proto::DESCRIPTOR_WORDS as usize;
+            let data = Ref::decode(w32(descriptors, at + 2), w32(descriptors, at + 3));
+            self.validate_ref(data, start)?;
+        }
+        Ok(())
     }
 
     /// Validates a ref against the structural rules ring.rs owns: longword
@@ -2810,6 +2836,20 @@ mod tests {
         assert_eq!(cursor.head(), head, "head does not advance on overrun");
     }
 
+    /// RING_BASE rewritten near the aperture end clips the ring below the
+    /// saved head: the cursor must halt with E_RING_OVERRUN instead of
+    /// underflowing `ring_size - head` and indexing out of bounds.
+    #[test]
+    fn a_head_beyond_the_ring_that_now_backs_it_is_an_overrun_not_a_panic() {
+        let ring = vec![0u8; 16];
+        let mut cursor = RingCursor::new(&ring, 0x800, 0x810, config(true));
+        assert!(cursor.is_halted());
+        assert_eq!(cursor.step(), Some(err(ErrorCode::RingOverrun, 0x800, true)));
+        assert!(cursor.step().is_none());
+        let mut cursor = RingCursor::new(&ring, 0, 0x40, config(true));
+        assert_eq!(cursor.step(), Some(err(ErrorCode::RingOverrun, 0, true)));
+    }
+
     #[test]
     fn nop_padding_to_the_ring_end_is_consumed_and_head_wraps_to_zero() {
         // Ring of 16 bytes; head at byte 8; a NOP with length covering the
@@ -3059,6 +3099,32 @@ mod tests {
         let ring = ring_with(4096, 0, &words);
         let step = decode_one(&ring, 0, correct_length * 4);
         assert_eq!(step, err(ErrorCode::BadArg, 0, false));
+    }
+
+    /// An array descriptor's ref is a ref like any other: space `1`
+    /// without CAP_GUESTMEM, a misaligned address or an aperture overflow
+    /// is E_BAD_REF, not something left to fail later in the renderer.
+    #[test]
+    fn array_descriptor_refs_are_validated_like_any_other_ref() {
+        let format = VertexFormat(2 << VertexFormat::POS_COUNT_SHIFT);
+        let len = 1 + 3 + DESCRIPTOR_WORDS;
+        let draw = |addr: u32, word_b: u32| {
+            let words = [header(OP_DRAW_ARRAYS, len as u16), 4, format.0, 1, 0, 0, addr, word_b];
+            ring_with(4096, 0, &words)
+        };
+        let no_guestmem = config(false);
+        // Space 1 (bit 31 of the length word) needs CAP_GUESTMEM.
+        let ring = draw(0x1000, 0x8000_0008);
+        assert_eq!(
+            decode_one_with(&ring, 0, len * 4, no_guestmem),
+            err(ErrorCode::BadRef, 0, false)
+        );
+        // Misaligned.
+        let ring = draw(0x1002, 8);
+        assert_eq!(decode_one(&ring, 0, len * 4), err(ErrorCode::BadRef, 0, false));
+        // Runs off the end of the aperture.
+        let ring = draw(0xFFFF_FFF0, 0x20);
+        assert_eq!(decode_one(&ring, 0, len * 4), err(ErrorCode::BadRef, 0, false));
     }
 
     #[test]
