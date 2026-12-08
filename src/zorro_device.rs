@@ -208,6 +208,15 @@ fn dma_span_region(mem: &Memory, addr: u32, len: usize) -> Option<DmaRegion> {
         return None;
     }
 
+    // A board asserting /OVR owns its window ahead of every other bank, as
+    // in `dma_ram_range`. Resolved on the first byte, like the rest.
+    if mem.zorro.override_ram(addr, 1).is_some() {
+        return mem
+            .zorro
+            .override_ram(addr, len)
+            .map(|(board, off)| DmaRegion::Zorro { board, off });
+    }
+
     let chip = mem.chip_ram.len() as u64;
     if a < chip {
         return (end <= chip).then_some(DmaRegion::Chip(a as usize));
@@ -1479,6 +1488,28 @@ mod tests {
             .copy_from_slice(&[1, 2, 3, 4]);
         assert!(host.wrote_memory() && host.touched_memory());
         assert_eq!(mem.chip_ram[0x20..0x24], [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn bulk_dma_honours_an_ovr_board_over_chip_ram() {
+        // A board asserting /OVR answers its window ahead of chip RAM, for a
+        // bulk transfer as for the per-byte decode.
+        let mut mem = mem_with(0x20000, 0);
+        mem.zorro.controller = crate::buster::Revision::A2000;
+        let mut ram = crate::zorro::BoardSpec::fast_ram(65536);
+        ram.timing.ovr = true;
+        mem.zorro.add_board_configured_at(ram, 0x10000).unwrap();
+        let data: Vec<u8> = (1..=0x20u8).collect();
+        {
+            let mut host = DeviceHost::new(&mut mem);
+            host.dma_write(0x10000, &data);
+            let mut back = vec![0u8; data.len()];
+            host.dma_read(0x10000, &mut back);
+            assert_eq!(back, data);
+            assert_eq!(host.dma_read_byte(0x10003), Some(4));
+        }
+        assert_eq!(mem.zorro.board_ram(0)[..0x20], data[..]);
+        assert!(mem.chip_ram[0x10000..0x10020].iter().all(|&b| b == 0));
     }
 
     #[test]
