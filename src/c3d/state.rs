@@ -2238,6 +2238,14 @@ pub struct State {
     /// never saved.
     #[serde(skip)]
     rekeys: Vec<Rekey>,
+    /// Retired renderbuffer/texture ids this context created (see
+    /// [`State::collect_retired_renderbuffers`]). The retired objects sit in
+    /// the shared maps but are attached only by *this* context's
+    /// framebuffers, so only this context may decide they are unreferenced.
+    #[serde(default)]
+    retired_renderbuffers: BTreeSet<u32>,
+    #[serde(default)]
+    retired_textures: BTreeSet<u32>,
     draw_framebuffer: u32,
     read_framebuffer: u32,
 
@@ -2320,6 +2328,8 @@ impl Clone for State {
             framebuffers: self.framebuffers.clone(),
             renderbuffers: Rc::new(RefCell::new(self.renderbuffers.borrow().clone())),
             rekeys: Vec::new(),
+            retired_renderbuffers: self.retired_renderbuffers.clone(),
+            retired_textures: self.retired_textures.clone(),
             draw_framebuffer: self.draw_framebuffer,
             read_framebuffer: self.read_framebuffer,
             sync_objects: Rc::new(RefCell::new(self.sync_objects.borrow().clone())),
@@ -2366,6 +2376,8 @@ impl State {
             framebuffers: BTreeMap::new(),
             renderbuffers: Rc::new(RefCell::new(BTreeMap::new())),
             rekeys: Vec::new(),
+            retired_renderbuffers: BTreeSet::new(),
+            retired_textures: BTreeSet::new(),
             draw_framebuffer: 0,
             read_framebuffer: 0,
             sync_objects: Rc::new(RefCell::new(BTreeMap::new())),
@@ -3209,6 +3221,7 @@ impl State {
                     }
                 }
             }
+            self.retired_textures.insert(retired);
             self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: id, new: retired });
         } else {
             self.textures.borrow_mut().remove(&id);
@@ -3917,6 +3930,7 @@ impl State {
                     fb.stencil_rb = Some(retired);
                 }
             }
+            self.retired_renderbuffers.insert(retired);
             self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: id, new: retired });
         } else {
             self.renderbuffers.borrow_mut().remove(&id);
@@ -3952,9 +3966,14 @@ impl State {
             .borrow()
             .keys()
             .copied()
-            .filter(|&k| k >= RETIRED_RENDERBUFFER_BASE && !referenced_rb.contains(&k))
+            .filter(|&k| {
+                k >= RETIRED_RENDERBUFFER_BASE
+                    && self.retired_renderbuffers.contains(&k)
+                    && !referenced_rb.contains(&k)
+            })
             .collect();
         for key in dead_rb {
+            self.retired_renderbuffers.remove(&key);
             self.renderbuffers.borrow_mut().remove(&key);
             self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: key, new: 0 });
         }
@@ -3963,9 +3982,14 @@ impl State {
             .borrow()
             .keys()
             .copied()
-            .filter(|&k| k >= RETIRED_TEXTURE_BASE && !referenced_tex.contains(&k))
+            .filter(|&k| {
+                k >= RETIRED_TEXTURE_BASE
+                    && self.retired_textures.contains(&k)
+                    && !referenced_tex.contains(&k)
+            })
             .collect();
         for key in dead_tex {
+            self.retired_textures.remove(&key);
             self.textures.borrow_mut().remove(&key);
             self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: key, new: 0 });
         }
@@ -6927,6 +6951,46 @@ mod tests {
         assert!(s.texture(kept).is_none(), "replacing the attachment releases the retired texture");
         s.tex_destroy(2);
         assert_eq!(s.framebuffer(1).unwrap().colors[0], None);
+    }
+
+    /// A retired texture sits in the shared map but is attached only by its
+    /// owner's framebuffers: another context in the group, whose own
+    /// framebuffers never reference it, must not collect it.
+    #[test]
+    fn another_contexts_retired_texture_is_not_collected_by_a_share_group_member() {
+        let mut a = state();
+        let mut b = state();
+        b.set_share_group(
+            1,
+            Rc::clone(&a.textures),
+            Rc::clone(&a.shaders),
+            Rc::clone(&a.programs),
+            Rc::clone(&a.buffers),
+            Rc::clone(&a.renderbuffers),
+            Rc::clone(&a.sync_objects),
+        );
+        a.share_group = 1;
+        a.framebuffer_create(1);
+        a.bind_framebuffer(FramebufferTarget::Both, 1);
+        a.tex_create(1);
+        a.framebuffer_attach_texture(
+            FramebufferTarget::Draw,
+            FramebufferAttachmentPoint::Color(0),
+            1,
+            0,
+        )
+        .unwrap();
+        a.bind_framebuffer(FramebufferTarget::Both, 0);
+        a.tex_destroy(1);
+        let Some(FramebufferAttachment::Texture { id: kept, .. }) =
+            a.framebuffer(1).unwrap().colors[0]
+        else {
+            panic!("the attachment must survive");
+        };
+        b.tex_create(7);
+        b.tex_destroy(7);
+        assert!(b.take_rekeys().iter().all(|r| r.old != kept), "not b's to collect");
+        assert!(a.texture(kept).is_some(), "still attached by a's framebuffer");
     }
 
     #[test]
