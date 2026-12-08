@@ -1283,14 +1283,17 @@ impl C3dBoard {
                         ContextSlot::new(n as u32, self.caps0 & proto::CAP_PROGRAMMABLE != 0);
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.release_private(n as u32);
-                        // The group's objects live as long as any member
-                        // holds them; the last one out takes the renderer's
-                        // copies with it.
-                        let group_alive = self
-                            .share_groups
-                            .get(&group)
-                            .is_some_and(|g| g.textures.upgrade().is_some());
-                        if group != 0 && !group_alive {
+                    }
+                    // The group's objects live as long as any member holds
+                    // them; the last one out takes the renderer's copies
+                    // and the group's (now dead) bookkeeping entry with it.
+                    let group_alive = self
+                        .share_groups
+                        .get(&group)
+                        .is_some_and(|g| g.textures.upgrade().is_some());
+                    if group != 0 && !group_alive {
+                        self.share_groups.remove(&group);
+                        if let Some(renderer) = self.renderer.as_mut() {
                             renderer.release_namespace(state::Namespace::Shared(group));
                         }
                     }
@@ -4247,6 +4250,23 @@ mod tests {
         assert_eq!(run(0, 1), (true, false), "raised once, stays cleared");
         assert_eq!(run(0, 0xFFFF_FFFF), (false, false), "unsigned compare");
         assert_eq!(run(proto::CAP_IRQ, 1), (false, false), "no CAP_IRQ, no INT2");
+    }
+
+    /// Share-group bookkeeping dies with its last member: a guest cycling
+    /// through fresh group numbers must not grow the table without bound.
+    #[test]
+    fn a_share_group_entry_is_dropped_when_its_last_member_is_freed() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        let ctl = context_page(0) + creg::CONTROL;
+        for group in 1..=3 {
+            b.write(ctl, 4, CTX_CONTROL_ALLOC | CTX_CONTROL_ENABLE, &mut h);
+            b.write(context_page(0) + creg::SHARE_GROUP, 4, group, &mut h);
+            assert_eq!(b.share_groups.len(), 1);
+            b.write(ctl, 4, 0, &mut h);
+            assert!(b.share_groups.is_empty(), "group {group} left a dead entry");
+        }
     }
 
     /// A programmable board's raised limits (8 texture units) survive a

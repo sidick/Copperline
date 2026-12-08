@@ -781,6 +781,13 @@ pub struct Context {
     /// -- re-decodes from the same `ring_head` and finds the dependency
     /// satisfied.
     pub awaiting_sync: bool,
+
+    /// `(fence id, draw surface)` for each `FENCE` the latest `submit`
+    /// decoded: the surface bound *at that point in the stream*, which a
+    /// replay reading frames back per fence needs and the final state
+    /// cannot tell it. Transient (cleared at the start of every submit).
+    #[serde(skip)]
+    pub fence_surfaces: Vec<(u32, u32)>,
 }
 
 impl Context {
@@ -797,6 +804,7 @@ impl Context {
             last_command: String::new(),
             halted: false,
             awaiting_sync: false,
+            fence_surfaces: Vec::new(),
         }
     }
 
@@ -866,6 +874,7 @@ impl Context {
         fetch_call_buffer: &mut dyn FnMut(Ref) -> Option<Vec<u8>>,
     ) {
         self.ring_tail = new_tail;
+        self.fence_surfaces.clear();
         if self.halted {
             return;
         }
@@ -1073,7 +1082,10 @@ impl Context {
         }
         match cmd {
             Command::Nop | Command::Flush | Command::Finish => {}
-            Command::Fence { id } => out.push(RenderOp::Fence { id }),
+            Command::Fence { id } => {
+                self.fence_surfaces.push((id, self.state.draw_surface()));
+                out.push(RenderOp::Fence { id });
+            }
             Command::CtxResetState => self.state.reset_state(),
             // Intercepted in `submit_with`/`apply_call_buffer` before `apply`
             // is ever called for it (handling it means fetching more bytes

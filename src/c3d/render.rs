@@ -2126,6 +2126,11 @@ const MAX_PROG_DRAW_VERTICES: u64 = 4 * 1024 * 1024;
 /// allocated per entry.
 const MAX_PROGRAM_BINARY_ARRAY_SIZE: u32 = 1 << 16;
 
+/// Ceiling for all buffer storage together: each call passing the
+/// per-allocation cap would otherwise still let many buffers exhaust the
+/// host's memory.
+const MAX_TOTAL_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+
 /// Ceiling for one `BUFFER_DATA` allocation: the size is guest-chosen and
 /// a null ref allocates it zero-filled without any guest read to bound it.
 const MAX_BUFFER_BYTES: u32 = 256 * 1024 * 1024;
@@ -12282,6 +12287,15 @@ impl Renderer {
     ) -> Result<(), RenderError> {
         if size > MAX_BUFFER_BYTES {
             return Err(RenderError::LimitExceeded("BUFFER_DATA size"));
+        }
+        let others: usize = self
+            .buffers
+            .iter()
+            .filter(|(key, _)| **key != (namespace, id))
+            .map(|(_, bytes)| bytes.len())
+            .sum();
+        if others.saturating_add(size as usize) > MAX_TOTAL_BUFFER_BYTES {
+            return Err(RenderError::LimitExceeded("BUFFER_DATA total buffer storage"));
         }
         let bytes = if data.address == 0 && data.length == 0 {
             vec![0u8; size as usize]

@@ -336,25 +336,30 @@ fn replay_watching(
     let mut mem = FlatMemory::new();
     let mut frames = Vec::new();
     let mut errors = Vec::new();
-    // The capabilities the trace was captured under decide what a context
-    // may do (texture units, programmable, guest memory...): replaying a
-    // programmable capture with the baseline limits would drop its binds,
-    // and a `mask_caps` capture must be held to its reduced set.
-    let mut caps0 = u32::MAX;
-    let mut config = DeviceConfig::default();
-    let mut limits = Limits::default();
+    // The replay device is Copperline's full board: the header's mask names
+    // the capabilities the trace *exercises* (a capture taken under
+    // `mask_caps` writes its reduced set, a hand-built trace only the bits
+    // it needs), so it is a requirement on the device, not its definition.
+    // Contexts get the full board's limits (8 texture units with
+    // CAP_PROGRAMMABLE), not the baseline's.
+    let device_caps = copperline::c3d::board::CAPS0;
+    let config = copperline::c3d::board::device_config_for_caps(
+        device_caps,
+        DeviceConfig::default().aperture_size,
+        copperline::c3d::render::probe_bc_compression_supported(),
+    );
+    let limits = copperline::c3d::board::limits_for_caps(device_caps);
 
     for section in TraceReader::new(bytes) {
         let section = section.map_err(|e| e.to_string())?;
         match section {
             Section::Header(h) => {
-                caps0 = h.capability_mask;
-                config = copperline::c3d::board::device_config_for_caps(
-                    caps0,
-                    DeviceConfig::default().aperture_size,
-                    copperline::c3d::render::probe_bc_compression_supported(),
-                );
-                limits = copperline::c3d::board::limits_for_caps(caps0);
+                if h.capability_mask & !device_caps != 0 {
+                    return Err(format!(
+                        "trace needs capabilities this device lacks: {}",
+                        describe_caps(h.capability_mask & !device_caps)
+                    ));
+                }
             }
             Section::Aperture(a) => mem.put(false, a.offset, a.data)?,
             Section::Blob(b) => {
@@ -467,7 +472,12 @@ fn replay_watching(
                             );
                         }
                     }
-                    let surface_id = entry.ctx.state.draw_surface();
+                    let surface_id = entry
+                        .ctx
+                        .fence_surfaces
+                        .iter()
+                        .find(|(fence, _)| fence == id)
+                        .map_or_else(|| entry.ctx.state.draw_surface(), |&(_, surface)| surface);
                     // `0` is the spec's own "no surface" sentinel
                     // (`c3d-cmd-surfaces`'s `SET_DRAW_SURFACE`): a trace
                     // with nothing to render -- e.g. one exercising only
