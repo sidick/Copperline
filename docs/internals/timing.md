@@ -10,6 +10,7 @@ model is in [](cpu.md). Every rule here is backed by named regression tests
 plus `src/bus/tests.rs` and `src/video/bitplane/tests.rs`), and many by a
 golden probe render (see [](#cross-checking-against-hardware)).
 
+(custom-register-read-sampling)=
 ## Custom-register read sampling
 
 On the arbitrated 68000 path, CLXDAT is sampled and cleared at the start
@@ -17,6 +18,41 @@ of its granted word transfer. Pixels clocked during that word or its trailing
 CPU clock belong to the next read. Paula INTREQR retains its independently
 calibrated end-of-slot sample. Byte reads select their lane; long reads sample
 each custom-bus word separately. Other registers retain their existing phases.
+
+A 68000 long read is two word cycles on the chips' 16-bit bus. Its first
+word is returned when its own cycle completes, where a word read of that
+register starting at the same position returns it, and its second word two
+colour clocks later. A MOVE.L from VPOSR therefore pairs a V8 that is two
+colour clocks older than the VHPOSR half, and the pair tears when the
+counter steps in between, as on hardware. The 68020+ data-return path and
+the A1200's one-grant longword are unchanged. Test:
+`long_read_returns_its_first_word_when_that_word_cycle_completes`; golden
+probe `posprobe-long` (vAmiga-verified).
+
+A long write is two word cycles in the same way, on every board and
+whichever instruction makes it. Each word reaches its register when its own
+cycle ends, where a word write of that register starting at the same
+position lands it, so the first word lands two colour clocks before the
+second: COLOR00 of a long write to `$DFF180` changes two colour clocks
+before COLOR01, and BPLxPTH before BPLxPTL. A predecrement destination is
+the exception: MOVE.L to `-(An)` writes its low word first, so there the
+second register of the pair changes first. The 68000 core runs some long
+writes as two word cycles itself: MOVE.L from a register or an immediate to
+`(An)`, `d16(An)` and `d8(An,Xn)`, MOVE.L to `(An)+` and `-(An)`, and the
+writeback of a read-modify-write instruction. The rest arrive at the bus
+whole: MOVE.L to an absolute address, MOVE.L from memory to `(An)`,
+`d16(An)` or `d8(An,Xn)`, MOVEM.L to memory, a long stack push (BSR, JSR,
+LINK, PEA), and every long write of a 68010 or a 68020+ but the 68010's
+MOVE.L to `-(An)` and its read-modify-write writebacks. The CPU bus
+splits those into the two word cycles before the address decode, so each
+cycle also selects what its own address selects. Only a 68020 or later can
+run a long at an odd address (the 68000 and 68010 take an address error
+first); its bus sizing moves that long through the 16-bit port as a byte, a
+word and a byte (MC68020UM 5.2.2), and the split does the same, for reads
+and writes. Tests: `long_register_access_is_two_word_cycles_on_a_68000_board`,
+`aga_long_register_access_is_two_separately_decoded_word_cycles`,
+`odd_long_register_access_is_a_byte_a_word_and_a_byte`; golden
+probe `regprobe-longwrite` (vAmiga-verified).
 
 Live collision scans use the absolute pixel-comparator conversion
 `x = 4 * H - 2 * DIW_HSTART_FB0`, matching the window and sprite coordinates.
@@ -26,9 +62,9 @@ x=62 during that clock. Reading CLXDAT at the transfer's start must not include
 that later pixel. DMA grants, rendered positions and register-write events
 are unchanged.
 
-Saved A500 kind72/73 sweeps in `amiga-hardware-probes` now match all719
-qualified cases:29 early observations repaired in total, including the final
-eight. The561 unmatched timing cohorts remain excluded, not counted as matches.
+Saved A500 kind72/73 sweeps in `amiga-hardware-probes` now match all 719
+qualified cases: 29 early observations repaired in total, including the final
+eight. The 561 unmatched timing cohorts remain excluded, not counted as matches.
 This is scoped validation, not a claim of complete collision accuracy. Named
 regressions in `src/bus/tests.rs` check the absolute DIW boundary and retention
 of bus-tail collisions across byte/word/long reads. Graphical fixture
@@ -52,7 +88,10 @@ disk, which is equivalent because their fixed slots never overlap.)
    that saturates the line needs that clock: Nexus 7's plasma-zoom text
    reloads 128+3 palette entries per 3-line band between two beam WAITs,
    and blocking E2 slips the chain ~6 cck per band until its BPLCON4
-   sprite-bank flip drifts into the sprite window.
+   sprite-bank flip drifts into the sprite window. The
+   [CPU read turnaround note](a500-copper-refresh-2026-10-19.md) records A500
+   captures in which a stock OCS/ECS CPU read immediately following Copper
+   ownership waits rather than crossing into the line-end refresh.
 2. **Disk DMA** -- fixed slots 7/9/B, when DSKEN is set and a transfer is
    live.
 3. **Audio DMA** -- one fixed slot per Paula channel (D/F/11/13), claimed
@@ -147,10 +186,42 @@ survives it fetch, and those pointers stay one wide-fetch word ahead of the
 rest for the remainder of the display. Microcosm's CD32 status panel is the
 regression example: its Copper repoints seven bitplanes and drops DDFSTRT
 `$2C` to `$18` in one burst that overruns the line, committing the new value
-at hpos ~`$1E` on the panel's first line, which desynchronised BPL5 and BPL1
+at hpos ~`$1E` on the panel's first line, which desynchronized BPL5 and BPL1
 (lo-res slots 6 and 7) from the other five planes and speckled the whole
 panel. Covered by the `ddfprobe-ddfmiss` golden probe, verified against
 vAmiga 5.0b1's `A1200_2MB` AGA setup.
+
+A DDFSTOP that fires before DDFSTRT on the line finds no run to stop, and the
+stop flop only latches while a run is up. So the run DDFSTRT then starts
+continues to the hardwired stop drain, as in the flop walk, and is not an
+empty window. A DDFSTOP above `$FF` lands below the start through the
+register mask the same way. The Aladdin AGA intro is the regression example
+(issue #1029). Its 64-bit screens program DDFSTRT `$38` / DDFSTOP `$0100`,
+expecting six lo-res gulps per line. Reading that pair as no fetch window
+left the Disney logo, the disk prompt, the Virgin screen and the title menu
+blank. Covered by the `ddfprobe-agaearlystop` golden probe.
+
+The value window has no run state, so three neighbouring rules are applied
+explicitly. A run that has stopped stays stopped for the line: a DDFSTOP
+written after the run's stop (or the hard stop) has fired cannot restart it,
+because only a DDFSTRT match starts a run. The outgoing value is held for the
+rest of that line (`record_ddfstop_write_after_run_end`), and the renderer
+takes the captured wide-FMODE row's word count rather than the largest window
+among the line's mid-line DDF writes. On Alice, a DDFSTRT below `$18` only
+latches BPHSTART and the run starts at SHW. The renderer therefore counts its
+words from `$18`, as the bus fetches them; OCS keeps the raw comparator
+origin. Finally, bitplane DMA only takes sprite 7's slot on a line inside the
+vertical display window, so a DDF pair armed during vertical blank leaves
+the sprite's control-word fetch on line `$19` alone. Covered by the
+`ddfprobe-agaearlystop2` and `ddfprobe-spr7vblank` golden probes.
+
+One case remains unmodelled. On an ECS Agnus or AGA Alice the DDFSTRT match also latches
+BPHSTART across the line end, and SHW at `$18` restarts a run from it. A
+DDFSTOP at or below `$18` clears that latch first, but a DDFSTOP between
+`$18` and DDFSTRT ends the restarted run instead, so the line fetches two
+runs: `$18` to DDFSTOP and DDFSTRT to `$D8`. The A500 ECS and A1200
+photographs of vAmigaTS `Agnus/DDF/DDF/hwstop2` agree on this. The value
+window keeps only the DDFSTRT run.
 
 Slow RAM at `$C00000` is arbitrated through Agnus *like chip RAM*: a CPU
 access to slow RAM contends with DMA even though the RAM is outside the
@@ -169,6 +240,92 @@ aligned longword use the AGA fetch latch and do not request or wait for the
 same value twice. This read/write asymmetry is covered by
 `aga_68020_chip_reads_wait_for_data_but_writes_are_posted`.
 
+The custom registers stay a 16-bit port on those boards. Gayle and Fat Gary
+end a register cycle with DSACK1 alone (Fat Gary specification, "Chip
+Registers"), so the CPU runs a long register access as two word cycles and
+takes two granted slots, as on a 68000 board, where a long chip-RAM access
+takes one. The two cycles are separate bus cycles: each decodes its own
+address, a read samples each register on its own cycle, and a write lands
+each word where a word write of that register would. Tests:
+`aga_custom_register_long_access_runs_two_word_cycles`,
+`aga_long_register_access_is_two_separately_decoded_word_cycles`; golden
+probe `busprobe-reglong`.
+
+The 16-bit boards run a long register access as the same two word cycles
+(see "Custom-register read sampling"). A 68020 or faster on one of them,
+the A3000's 68030 or an accelerator, pays the register data wait once per
+word cycle, as beside Alice.
+
+### Buster and Super Buster
+
+The expansion arbiter runs on the machine clock. A2091 DMA consumes one
+16-bit word per transfer while the controller owns the bus. A4091 instruction fetch, table lookup, SCSI
+payload and the read and write halves of a memory move each consume
+bus cycles. A transfer to chip RAM competes for the same Agnus port as
+a CPU access. Disk mechanics can drop the request between transfers.
+DMA to local fast RAM or another expansion card leaves Agnus free.
+The A3000 Super DMAC requests the local channel. It has priority at
+an arbitration boundary, followed by Zorro III and Zorro II.
+
+On a B2000 the first requesting slot wins and holds ownership through
+its transfer. Two responding cards, or an expansion response alongside
+the DIP's internal address decode, generate a bus error. Super Buster
+qualifies the card response with the motherboard address select and
+rotates service among waiting Zorro II cards. Level II (9/11) schedules
+up to eight completed cycles per Zorro III grant. A master asserting LOCK
+retains its grant until an unlocked cycle completes. An unclaimed grant
+expires after 16 colour clocks (about 4.5 us). The specification gives
+"several microseconds" for this interval. Once the master asserts FCS,
+slave wait states no longer count against the grant deadline. Revision 7 can address a
+Zorro III slave, but cannot grant a Zorro III master. Revision 11 services
+one registered Zorro III master at a time. Revision 9 models a registration
+coincident with the start of a Zorro III slave cycle by blocking further
+Zorro III grants until reset.
+
+Zorro II presents a 16-bit port. Super Buster presents a 32-bit Zorro III
+port and the native AutoConfig aperture at `$FF000000`, where A8 selects
+the low nibble. A burst-enabled cache can fill four longwords from Zorro III
+RAM on a Level II controller, starting with the demanded longword and
+wrapping within its 16-byte line. External boards describe their slave wait,
+OVR and MTACK signals in [board metadata](../zorro.md#slave-timing-on-buster-backplanes).
+An A4091 can DMA to chip, motherboard,
+accelerator and Zorro III RAM, read system ROM and access another Zorro III
+card's registers. An incompatible Zorro II target raises the
+53C710 bus-fault status. The board's interrupt output drives INT2. If the
+guest has programmed the vector latch at board offset `$880003`, a Level II
+acknowledge polls the active slots and takes the first responding vector.
+
+The timing unit is the colour clock. Nominal ready-slave timings and
+registration overlap are quantized to that unit. The model does not
+resolve the propagation delays of a specific daughterboard or the
+sub-clock synchronizer failures reported for particular revision 9 cards.
+Memory TAS, CAS and CAS2 hold the CPU grant across the operand transfers,
+including both addresses of CAS2. A bus fault releases the grant before
+the exception frame is written. A locked operand read reaches the bus even on a data-cache hit. The
+68030 refreshes a cacheable operand and the 68040/060 evicts the matching
+line. A locked chip write waits for its Agnus slot before the CPU releases
+Buster.
+Register TAS leaves arbitration free.
+
+The bundled HostSocket service reads and writes full 32-bit guest pointers
+synchronously when the guest rings its doorbell. DMA-capable WebAssembly
+expansion cards use their physical slot's request line and
+bus width. Reads sample guest RAM at each grant. Successful callbacks
+queue their writes for transfer, and their interrupt outputs become
+visible after the queue drains. A save during a grant preserves the
+slot owner, arbitration history and the byte cursor of the active card.
+The 68040 MMU also retains resident translations across a save, preserving
+the bus clocks of later accesses. A pre-Buster state resumes its original
+DMA timing. [WebAssembly DMA interface](../zorro.md#module-abi)
+
+Hardware references include [LIV2's B2000 replacement RTL](https://github.com/LIV2/Bluster/blob/dev/RTL/Bluster.v),
+[Commodore's A4000/A3000 Hardware Developer Notes](https://amiga.net.au/files/Tech_Amiga/Commodore_A4000-A3000_Hardware_Developer_Notes_v1.11_ocr.pdf),
+[the Zorro III bus specification](https://www.devili.iki.fi/mirrors/haynie/zorroiii/docs/zorro3.pdf),
+[Haynie's Fat Buster II design specification](https://github.com/nonarkitten/amiga_replacement_project/blob/master/buster/390539-0x_Fat_Buster_specification.pdf),
+[Haynie on the production revisions](https://bboah.claunia.com/buster.html),
+[E3B's production DMA observations](https://www.e3b.de/usb/main_faq_e.html),
+and the [A4091 board PALs](https://github.com/A4091/a4091-logic).
+
 ### Deferred timed-device ticks
 
 The chipset and beam advance every colour clock, but the *timed devices*
@@ -182,7 +339,7 @@ boundary for interrupt recognition. Read-only custom registers
 (INTREQ/INTENA/ADKCON/DSKLEN/AUDxxx/SERDAT) flush first, so a device always
 reflects time right up to the moment it is read or written. The CIA E-clock
 divider and every device tick are exact under batching, so observable timing
-is unchanged -- the accumulator is a host-CPU optimisation only, and it is
+is unchanged -- the accumulator is a host-CPU optimization only, and it is
 flushed to zero at every frame boundary (so it is never serialized into a
 save state).
 
@@ -207,8 +364,8 @@ the two BLTPRI settings match both hardware and WinUAE in masked state and
 elapsed colour clocks: 20,736 hardware trials total, with no mismatches. The
 priority-on busy and IRQ ROM source IDs are `93adfec44fe58ea38aba0e07e81f7949d1eaf519dc6bcc5914d10f2f5d2ccf1f`
 and `18786132832d8aab99388ce1a1c52fbd12ff01465f40a73d21c71799f07edd53`.
-The full capture provenance and scope are documented in the probe repository
-at `docs/rom-timing-isolation-2026-10-14.md`.
+The full capture provenance and scope are documented in the sibling
+`amiga-hardware-probes` repository at `docs/rom-timing-isolation-2026-10-14.md`.
 
 ### Sprite DMA control rewrites
 
@@ -330,7 +487,15 @@ before it leave the comparator dormant; at it, the comparator runs every
 eligible slot again and wakes the Copper at the slot it always would. A
 WAIT already at its position, including one held by a running blitter,
 gets no bound: the wake slot and the blitter-finished condition stay with
-the per-clock path. The bound is dropped by whatever can move the wake --
+the per-clock path. The position search counts every line at its own
+length, projecting NTSC's alternating long and short lines: a masked WAIT
+can be true for only a couple of colour clocks (`WAIT $FFDF,$FFDE` on line
+255 matches comparator positions `$DE` and `$DF` alone), so a bound
+counted at the arming line's length could land past the whole window and
+leave the Copper asleep to the field wrap
+(`ntsc_masked_line_255_wait_wakes_through_alternating_line_lengths`
+checks both phases against resolving the comparator afresh every clock).
+The bound is dropped by whatever can move the wake --
 a COPJMP strobe, VPOSW/VHPOSW, a DMACON write that changes the Copper's
 own DMA gate, a sleep/wake transition, reset -- and is never saved.
 
@@ -380,12 +545,12 @@ ahead of ordinary COLORxx replay. Tests:
 `color_register_writes_use_final_output_position`.
 
 BPLCON0's HAM select rides that same colour-selection phase: it does not
-feed the bitplane shifter, it picks how the already-serialised index
+feed the bitplane shifter, it picks how the already-serialized index
 becomes a colour. A HAM change and a `COLORxx` write carried by the same
 chip-bus slot therefore reach the picture at the same pixel, so the
 renderer samples the HAM bit `DENISE_HAM_SELECT_PIPELINE_FB` framebuffer
 pixels left of the generic register domain the rest of BPLCON0 (plane
-count, resolution -- the fetch/serialiser side) is sampled in. vAmiga
+count, resolution -- the fetch/serializer side) is sampled in. vAmiga
 models the same relation from the other end: `Denise::setBPLCON0` records
 the change one colour clock after the bus slot and then backs it up by one
 colour clock, landing on the `pos.pixel()` that `Denise::pokeCOLORxx`
@@ -405,11 +570,35 @@ counters; the BFD bit controls whether a satisfied position wait must also
 wait for the blitter to go idle.
 
 - Full-mask waits are satisfied once the beam reaches or passes the target
-  in the current 8-bit vertical phase. Near the end of PAL line 255,
-  low-half targets wait for the short post-rollover tail while high-half
-  targets (e.g. `$fc`) stay satisfied because that phase has passed;
-  partial-mask waits with the high vertical bit set likewise stay
-  satisfied across the line-255-to-256 rollover.
+  in the current 8-bit vertical phase: only V7-V0 are compared. On line
+  255 the low byte is `$ff`, so a WAIT for any other line that is
+  evaluated there is already satisfied and releases at once (a list that
+  runs `WAIT $FF07` then `WAIT $0801` moves on during line 255). A list
+  reaches lines 256 and up by holding the Copper to the end of line 255
+  first: behind `WAIT $FFDF` (or `$FFE1`, `$FFDD`) the next WAIT's
+  comparison only happens after the low byte has wrapped to `$00`, which
+  falls out of the instruction-tail and line-end blackout timing below
+  rather than out of a special case for line 255. Partial-mask waits
+  with the high vertical bit set stay satisfied across the
+  line-255-to-256 rollover. Tests:
+  `full_mask_wait_compares_eight_vertical_bits_across_line_255`,
+  `copper_wait_evaluated_on_line_255_is_already_satisfied`,
+  `copper_wait_fetched_at_the_end_of_line_255_is_evaluated_after_the_wrap`,
+  and the vAmiga-verified `copprobe-wait255` golden render.
+- A WAIT whose masked target lies beyond every masked position of line
+  255 never releases and acts as the list end: the Copper halts until the
+  vertical-blank restart (`CopperWait::is_end_of_list`; `$FFFF,$FFFE` is
+  the usual form). Masking does not keep beam order, so the reachability
+  test takes the largest masked value of *any* position up to `$E2`, not
+  `$E2` masked: with HE `$D6`, `WAIT $FFDF,$FFD6` targets `$D6` and
+  releases at h=`$D6`, although `$E2` masks to only `$C2`. Judging it
+  unreachable halted the Commodore A600 dealer demo's lower-panel list,
+  which carries that WAIT in one of its two buffers, so the Copper never
+  reached the COP1LC rewrite that switches back to the main list and every
+  part behind it rendered black (issue 1068). Tests:
+  `sparse_horizontal_mask_wait_on_line_255_releases_before_line_end`,
+  `masked_unreachable_waits_are_end_of_list`, and the vAmiga-verified
+  `copprobe-wait255mask` golden render.
 - With BFD clear a position-satisfied wait parks while the blitter is
   busy and resumes once the scheduled blit consumes its slots; with BFD
   set it ignores a busy blitter.
@@ -433,7 +622,20 @@ wait for the blitter to go idle.
 
 - A CPU write to COPJMP1/COPJMP2 loads the Copper program counter
   immediately, but the target list has no visible effect until the Copper
-  gets DMA slots to fetch it.
+  gets DMA slots to fetch it. The Copper first spends one access-parity
+  cycle requesting the bus, with no memory cycle (vAmiga's COP_REQ_DMA),
+  and fetches the first word on the Copper cycle after that, so the first
+  MOVE of the new list lands five or six colour clocks after the strobe.
+  That latency is what makes a read-modify-write of the strobe safe:
+  `clr.w COPJMP1` on a 68000 strobes on its read cycle and again on its
+  write cycle four colour clocks later, and the second strobe has to
+  arrive before the first MOVE takes effect. A list that begins by
+  rewriting its own COP1LC would otherwise be restarted from the
+  half-written address (new high word, old low word) whenever the two
+  lists sit in different 64K pages. Tests:
+  `cpu_copjmp1_strobe_spends_a_request_cycle_before_the_first_fetch`,
+  `double_copjmp1_strobe_restarts_a_list_that_rewrites_cop1lc`; golden
+  probe: `timing-test/copprobe-clrjmp.asm` (vAmiga-verified).
 - A CPU *read* of COPJMP1/COPJMP2 fires the same strobe: the register
   decode acts on the address alone (reading a write-only register performs
   a bus write of the floating data-bus residue into it -- the UAE/vAmiga
@@ -564,7 +766,17 @@ find repeatable exceptions at effective A bits 13 and 11, despite matching
 destination data and direct-A flag controls.
 L2 evaluates those old holds before fetching the next C word, and L3
 exposes the queued clear. A blit starting at BSH=15 has no preceding pixel
-and does not trigger this check. Save states preserve the prior A hold and
+and does not trigger this check. The evaluation also needs the preceding
+pixel's step to have moved the line to a new row (a Y step, the same event
+that clears the SING dot latch). Every One ROM wrap capture draws a
+Y-major line that steps in Y on every pixel, while vAmigaTS
+`Agnus/Blitter/line/zero1`, photographed on an A500 with ECS, draws an
+X-major line (SUD set) whose error term stays negative, so it never steps
+in Y: a zero texture there leaves BZERO set through 88 pixels and many
+BSH wraps, with and without USEC and SING. The captures available do not
+separate the Y step from the octant or the initial SIGN state; an X-major
+One ROM length map would. Golden probe `bltprobe-linezero`; test:
+`line_bzero_wrap_needs_a_row_step`. Save states preserve the prior A hold and
 pending clear. The wrap-stage input/reduction exceptions, B-DMA and other
 non-wrap effects remain unresolved; see the
 [One ROM measurement report](a500-line-bzero-2026-10-15.md).
@@ -614,6 +826,7 @@ classification of writes while BBUSY is set:
 | `BLTAFWM`, `BLTALWM` | Deferred | First/last-word masks captured by the scheduled state at BLTSIZE. |
 | `BLT[ABCD]PTH/PTL` | Deferred | Pointer writes do not retarget the already-scheduled transfer. |
 | `BLT[ABCD]MOD` | Deferred | Modulos captured at BLTSIZE. |
+| `BLTADAT` | Deferred | A USEA-off blit uses the value captured at BLTSIZE. A DMA loads each raw fetched word (before the FWM/LWM masks) into the register on its fetch slot, so a later USEA-off blit consumes the last fetched A word, not the last CPU-written one. |
 | `BLTBDAT` | Immediate, write-time shifter | The write runs the B barrel shifter with the BSH/DESC current at write time (unlike BLTADAT/BLTCDAT); USEB-off blits consume that latched hold word. Normal-mode completion resets the next write's old-word input; line completion preserves the raw B carry. B DMA also updates raw data and the hold. |
 | `BLTSIZE` | Deferred restart | A second start strobe drains the current blit first, then starts the replacement from the post-completion pointer state. |
 | `DMACON.DMAEN/BLTEN` | Immediate | Gate blitter bus grants immediately; clearing leaves BBUSY set and preserves the pending blit until re-enabled. |
@@ -623,6 +836,25 @@ No covered mid-operation write is modelled as ignored; less common writes
 are treated as deferred by draining first. Tests:
 `busy_bltcon0_write_disables_remaining_d_output_without_draining_blit`,
 `busy_bltsize_write_finishes_current_blit_then_starts_replacement`.
+
+A line blit steps ASH, SIGN and BSH inside the live BLTCON0/BLTCON1
+registers, and publishes that end state when BBUSY drops. A software write
+to either register while the line is busy replaces those fields outright.
+Every pixel the line then draws on a DMA slot steps the written value, as
+Agnus steps the live register. Rewriting the same control word therefore
+publishes the same end state as not writing it, and a chained line that
+reuses the control words starts from the stepped shifts. The line never
+publishes its snapshot over a written control word.
+
+Pixels that a later deferred write runs during its drain are different:
+hardware never clocks them before that write, so they leave the written
+control words alone. Code that programs its next blit without waiting
+writes BLTCON0/BLTCON1 first. The pointer write that follows drains the
+line, and the area clear behind it must still start from the written
+control words, not as a second line inheriting the old LINE bit and
+octant. Tests:
+`bltcon_writes_during_busy_line_survive_the_drain_into_the_next_blit`,
+`bltcon_rewrite_before_dma_clocked_line_pixels_keeps_stepping_shifts`.
 
 Writes after BBUSY has dropped, while the terminal cycles are still
 pending, program the next blit. They never reach the finishing one:
@@ -672,6 +904,19 @@ CPU grant does. After `BLITTER_SLOWDOWN_CPU_MISS_LIMIT` (3) misses, the
 blitter yields one slot, matching the HRM "one bus cycle in four" rule and
 the Minimig RTL. BLTPRI disables this starvation yield.
 
+On A1200 and A4000 motherboards the blitter-completion signal inhibits BLS.
+When Alice has cleared BBUSY and still has one destination word to write,
+the CPU waits for that write. Fixed DMA can still delay it. The board
+connections are visible on [A1200 rev 1 sheet 2](https://amigawiki.de/dnl/schematics/A1200_R1.pdf),
+[A1200 rev 2 sheet 2](https://amigawiki.de/dnl/schematics/A1200_R2.pdf)
+and the [A4000 rev B Alice sheet](https://amigawiki.de/dnl/schematics/A4000_Rb.pdf).
+[WinUAE's CPU bus cycle](https://github.com/tonioni/WinUAE/blob/ee784914c8d61bb503d137e358b22fcc4758a294/custom.cpp#L12843-L12850)
+describes the seven-plane case. [Minimig's arbiter](https://github.com/MiSTer-devel/Minimig-AGA_MiSTer/blob/575b8e72d96ed9ecad51006d34b3a4483e61d439/rtl/agnus.v#L208)
+also gives the pending write priority. Copperline identifies these boards
+by Alice with Gayle or Fat Gary, including custom chipset configurations.
+The [CD32 Akiko pinout](https://amiga.net.au/files/Tech_Amiga/Commodore_AmigaCD32_Engineering_Change_Release_1993-07-20_ocr.pdf)
+lists BLS as an output on pin 87. Its final-write timing remains unverified.
+
 With BLTPRI set, the blitter wins only a slot where its current micro-cycle
 requests a bus access. Idle startup and pipeline cycles remain available to
 the CPU, including startup-ladder cycles and the empty first-D bubble. Once
@@ -680,13 +925,12 @@ request the bus. The aligned One ROM busy, IRQ and memory observer captures
 match hardware, WinUAE and Copperline for both BLTPRI settings, across 3,456
 trials per observer and setting. The separate kind-22 BZERO matrix also matches
 the tested normal/fill readback; line-texture controls expose additional flag
-behavior that remains under investigation. The historical game-specific
+behaviour that remains under investigation. The historical game-specific
 examples are removed as evidence for the rule.
 
-A 68000 `TAS` read-modify-write is unsafe on chip RAM (the HRM warns
-against it); the `m68k` backend exposes it as a byte read then a byte
-write, so Copperline models `TAS` against chip RAM as two separately
-Agnus-arbitrated accesses, each subject to the same back-pressure rule.
+The HRM cautions against 68000 `TAS` on chip RAM. Its read and write
+each need an Agnus slot. Buster holds off other expansion masters
+through the internal clocks and both operand strobes.
 Tests: `blithog_clear_busy_blitter_yields_to_cpu_only_after_starvation`,
 `bltpri_cpu_uses_first_d_bubble_but_waits_for_bus_accesses`,
 `bltpri_line_blit_bresenham_cycles_stay_cpu_available`,
@@ -699,11 +943,11 @@ Copper's access clock (`copper`), a BLTPRI-clear blitter hold (`blitter`), or
 a BLTPRI-set blitter bus access (`blitter_nasty`). An idle pipeline cycle is
 not attributed to the blitter. The `port` class describes the 020+ chip
 port's two-clock turnaround, a wait on the CPU's own bus unit rather than a
-denial. A synchronous grant sees the CPU's arbitration view, including the
-three-miss yield; a posted 020+ write drains through ordinary arbitration,
-where a busy blitter keeps every requested access cycle. Tests:
+denial. A synchronous grant and the drain of a posted 020+ write both see
+the CPU's arbitration view, including the three-miss yield. Tests:
 `frame_analyzer_attributes_cpu_wait_to_nice_blitter`,
-`frame_analyzer_attributes_cpu_wait_to_bltpri_bus_access`.
+`frame_analyzer_attributes_cpu_wait_to_bltpri_bus_access`,
+`frame_analyzer_attributes_posted_write_drain_waits_to_the_nice_blitter`.
 The analyzer has two recording levels. The cheap level keeps the one-byte
 owner and CPU-wait grids used by the live heatmap. The full level adds one
 24-byte record per raster colour clock and is armed only for an open Frame
@@ -719,10 +963,27 @@ perform a side-effecting memory read. Tests:
 
 ### Area fill
 
-Area fill is applied only when BLTCON1.DESC is set (the HRM requires
-descending mode because the fill carry propagates in descending bit order
-across each row); IFE/EFE in ascending mode is treated as ordinary minterm
-output. With USEC clear, fill adds one extra **idle cycle** (no bus
+Area fill runs whenever BLTCON1.IFE or EFE is set; DESC is not part of
+the condition. EFE selects the exclusive circuit even when IFE is set
+with it (vAmigaTS `Agnus/Blitter/fill` fill6/fill7 against fill4/fill5,
+A500 photos). The fill circuit always works from bit 0 upwards within a
+word and passes its carry to the next word the blitter processes in the
+row, so in ascending mode the carry moves to the word on the right. The HRM
+tells software to fill in descending mode for that reason, but the hardware
+does not disable the fill: vAmigaTS `Agnus/Blitter/fill/fill2`-`fill7`
+(IFE/EFE without DESC) photographed on an A500 with ECS show filled
+ascending output, and vAmiga's blitter applies the fill on `bltconFE()`
+alone. The timing follows the same rule: the Copper-started BBUSY tests
+`Agnus/Blitter/bbusy/copbbusy1f`/`5f`/`9f`/`13f` (BLTCON1 `$0010`, EFE
+without DESC; A500+ and A1200 photos) put the ascending fill bar one
+colour clock per word past the copy bar, the fill-idle cost. Golden probe
+`bltprobe-fillasc` draws copy, descending copy, ascending EFE/IFE and
+descending EFE bars. Tests:
+`area_fill_runs_in_ascending_mode_with_carry_moving_right`,
+`area_fill_in_descending_mode_carries_to_the_left`,
+`ascending_area_fill_has_the_fill_idle_cycle_and_bzero_delay`.
+
+With USEC clear, fill adds one extra **idle cycle** (no bus
 access) per word, placed AFTER the D slot -- the trailing "-" in vAmiga's
 fill micro-programs for USE masks 1/5/9/D ("A0 -- -- A1 D0 -- A2 D1 --").
 So an A->D area fill costs **3 CCK/word** vs 2 for an A->D copy. The fill
@@ -787,12 +1048,16 @@ readback:
    against the combined A500 board/CPU STOP path, rather than a direct
    measurement of Paula's IPL pins. Later sources cannot postpone an earlier
    deadline. CPU mask/acknowledge writes update the bookkeeping; unmasking a
-   latched PORTS level retains its existing immediate behavior. A new
+   latched PORTS level retains its existing immediate behaviour. A new
    Copper-written PORTS request is a source assertion, not an INTENA unmask,
    and receives a recognition deadline.
-2. A running stock 68000 samples candidates at bus-access starts. Its ordinary
-   qualified prefetch poll uses the deadline minus two CCK; a core-marked
-   unqualified operand poll uses the deadline minus four CCK. The core holds
+2. A running stock 68000 or 68010 samples candidates at bus-access starts. Its
+   ordinary qualified prefetch poll uses the deadline minus two CCK; a
+   core-marked unqualified operand poll uses the deadline minus four CCK. The
+   68010 has the 68000's bus interface and takes the same leads: photographs of
+   a 68010 A500 running the vAmigaTS `CPU/Timing` programs place its handlers
+   where a two-CCK lead does on the rows with one and two bitplanes fetching,
+   and four to twelve CPU clocks earlier than no lead does. The core holds
    the selected sample through subsequent accesses. Memory TST polls on its
    operand word (the low word for TST.L); DIVS can mark an internal poll before
    its final prefetch. Other CPU models and accelerated bus ratios retain
@@ -805,6 +1070,37 @@ readback:
    writes that occurred after the data transfer. Long accesses sample the
    INTREQR word in its own slot. Other custom registers retain their separately
    calibrated phases, and the shorter 020+ data-return path is unchanged.
+
+On the 68020 path (any CPU other than the stock-speed 68000) two further
+rules apply, because a faster CPU can open and close an INTENA window
+inside the recognition deadline:
+
+- Paula drives the IPL pins from a registered copy of INTREQ and INTENA,
+  so a mask write is as late reaching the CPU as an unmask write. A source
+  that a CPU write masks while it is still requested stays eligible until
+  the deadline after the mask write, starting from the deadline its unmask
+  armed if that has not passed. An unmask, a branch and a mask write (about
+  three CCK on a 68EC020) therefore still reach the CPU as a three-CCK
+  pulse, six CCK later. Acknowledging the source in INTREQ ends the pulse
+  at once, and PORTS keeps its immediate level path.
+- A 68020 or later holds a request it has sampled above its interrupt mask
+  until the next instruction boundary (IPEND), so the pulse does not have
+  to line up with a boundary. The mask compared is the one in force when
+  the instruction started: an RTE or a move to SR lowers it only as the
+  instruction ends. The 68000 and 68010 keep the poll rules above.
+
+The regression example is the wait loop of the CD32 Classic Lotus Trilogy:
+the Copper sets DSKBLK in INTREQ once a frame, and the game unmasks it for
+two instructions on each pass until its level 1 handler has counted two
+frames. Without the pulse the race screen froze.
+
+This is one edge of a delay line, not the whole of it. An INTREQ
+acknowledge passes through the same Paula register and should trail in the
+same way, which is why a fast CPU must not RTE straight after clearing
+INTREQ. That edge is not modelled: the 68020-path delay has not been
+measured on hardware, and an acknowledge that lingers too long makes
+handlers re-enter. The stock 68000 path has neither rule; its captures do
+not cover a mask write inside the deadline.
 
 The [focused One ROM measurements](a500-irq-focus-2026-10-15.md) match all
 2,212 A500 observations after these corrections; the earlier 2,560-divider
@@ -822,9 +1118,11 @@ an external CIA edge: a Copper INTREQ write can set either bit. A serialized
 origin mask preserves that distinction until acknowledgement. Staged CIA inputs
 also carry an origin tag and use the common running poll phase. Other external
 devices and unmeasured CPU-written external request paths retain their previous
-qualification.
+qualification. The [CPU-written request note](a500-cpu-software-irq-2026-10-19.md)
+records A500 measurements of CPU INTREQ writes and INTENA unmasks of pending
+PORTS, EXTER and COPER requests.
 Paired A500 STOP/running/readback controls and remaining CIA request-visibility
-differences are recorded in the sibling probe repository at
+differences are recorded in the sibling `amiga-hardware-probes` repository at
 `docs/irq-stage-investigation-2026-10-19.md`. These measurements do not justify
 removing the six-clock default or claiming an isolated IPL-pin delay.
 
@@ -846,18 +1144,19 @@ falling phase (two CCK after the rising-edge divider event). An assertion
 delayed by an ICR-read race uses the next rising phase instead. The common
 one-E delayed-output path also uses this phase for mask-enable, TOD, FLAG and
 serial assertions. Electrical phase measurements establish the timer and
-ICR-race behavior; applying the same phase to these other delayed sources is
+ICR-race behaviour; applying the same phase to these other delayed sources is
 an extrapolation, not an independently measured external-source latency.
 Settled SP/TOD/FLAG checks verify acknowledgement order only. This preserves
 the measured approximately six-CPU-clock difference between ordinary and
 race-delayed output, without delaying ICR flags by another whole E-clock.
 
-Paula receives the modeled output through a separate four-CCK input stage.
+Paula receives the modelled output through a separate four-CCK input stage.
 INTREQR remains clear before that stage completes. An ICR acknowledgement
 cancels an unforwarded assertion; once forwarded, Paula retains its own latch
 until INTREQ acknowledgement. A held input does not restart its input delay.
 Absolute event deadlines preserve these stages across batched device advances,
-and pending stages bound stopped-CPU advances.
+and pending stages bound stopped-CPU advances (alongside device-level IRQ
+horizons such as `Paula::next_audio_irq_cck`; see [](chipset.md)).
 
 The first CIA-fed request qualifies two CCK before the generic recognition
 reference: four CCK after raw-request visibility at the unchanged six-CCK
@@ -886,8 +1185,8 @@ must be validated together.
 The sibling probe repository retains the exact ROMs' source fingerprints,
 original four-channel captures and comparison rules in
 `references/cia-recognition-20261024-v1/`. The masked read controls return clear
-in the approximately 1.06–3.53 CPU-clock /AS window after CIA /IRQ and set in the
-5.06–7.53 window. Physical /IPL follows /IRQ by about 8 CPU clocks. These are
+in the approximately 1.06-3.53 CPU-clock /AS window after CIA /IRQ and set in the
+5.06-7.53 window. Physical /IPL follows /IRQ by about 8 CPU clocks. These are
 observed bus intervals, not direct measurements of an internal CPU poll or an
 exact transistor-level Paula latch. Full beam/refresh cohorts remain incomplete;
 do not count observed-range agreement as an exact timing match.
@@ -921,8 +1220,8 @@ byte of the ROM word at `$FFFFF0 + 2 * level`. Normal Kickstart's final
 eight words contain vector numbers 24 through 31. A custom ROM must supply
 these words; Copperline does not replace a missing word with an autovector
 or suppress delivery because a RAM handler is zero. The freezer cartridge
-retains its own acknowledge behavior. The accelerated CPU bus path retains
-autovector delivery. This ROM-data behavior was checked on the One ROM A500
+retains its own acknowledge behaviour. The accelerated CPU bus path retains
+autovector delivery. This ROM-data behaviour was checked on the One ROM A500
 by changing the level-1 word to select the installed vector-30 handler.
 The zero-footer measurement ROM now reproduces the physical machine's
 illegal-instruction fault at `$003020`, rather than completing its trials.
@@ -985,7 +1284,7 @@ into one batch or individual edges. This is a batching consistency correction,
 not a new measurement of physical IRQ propagation or a latency recalibration.
 
 Physical A500 captures from 19 October 2026 additionally constrain the
-Timer-A PB6 and serial output behavior on both CIAs. Pulse mode idles low
+Timer-A PB6 and serial output behaviour on both CIAs. Pulse mode idles low
 and drives high for the underflow pulse, including when DDRB selects input.
 START initializes the toggle latch high. Adjacent zero-latch underflows
 merge into one asserted pulse and therefore produce only one toggle edge;
@@ -993,7 +1292,7 @@ a gap rearms the next edge. High-byte one-shot auto-start also initializes
 the toggle latch. Automatic high-byte start can carry from the old stopped
 counter before the new count's underflow. A500 kind133 crosses old count 0/1/3/15
 with new latch 0/1/3/15 on both CIAs: an old zero produces two carries, while
-an old nonzero produces one. Explicit LOAD and stopped controls remain separate.
+an old non-zero produces one. Explicit LOAD and stopped controls remain separate.
 The earlier new-zero-only rule confused counter history with latch value.
 
 Serial output advances one bit per two Timer-A underflows and asserts SP
@@ -1005,6 +1304,11 @@ or CPU IPL sampling; their separate follow-ups are described above and in
 [the CIA measurement record](a500-cia-output-readback-2026-10-19.md).
 Captures, provenance and comparison rules remain in the sibling
 `amiga-hardware-probes` repository's `docs/cia-hardware-verification-2026-10-19.md`.
+The [serial output buffering note](a500-cia-serial-buffer-2026-10-19.md)
+records A500 SDR captures supporting one pending output byte per CIA.
+The [serial flag note](a500-cia-serial-flag-2026-10-19.md) records the
+captures supporting a four-E-clock SP flag-visibility pipeline after the
+half-clock 15 output event.
 
 Synchronous CPU timer reads sample the reload data mux before the falling
 edge commits the counter. At an eligible PHI2 reload slot, internal count
@@ -1013,7 +1317,7 @@ internal countdown or the continuous period of `latch + 1`. Counter
 inspection and fully stopped reads still expose the actual stored count.
 
 These details were isolated with One ROM on the real 512K-chip/512K-slow PAL
-A500 on 13–14 October 2026: independent reference timers were frozen before
+A500 on 13-14 October 2026: independent reference timers were frozen before
 reading, live reads were bracketed by a reference STOP, and timer B counted
 timer-A underflows. A dense 6240-trial live-read sweep fits the same
 E-clock-calibrated read curve on hardware and Copperline, including 60
@@ -1029,7 +1333,7 @@ NOP counts alone are insufficient.
 ICR's IR bit is a latch: clearing an interrupt mask does not clear a
 previously recorded enabled interrupt. Reading ICR acknowledges the latch.
 Re-enabling a still-pending source arms the IRQ pin even when IR was already
-set. The mask-clear captures constrain this readback behavior, rather than
+set. The mask-clear captures constrain this readback behaviour, rather than
 the electrical pin's precise deassertion edge.
 
 The hardware probe's CIA measurements include register programming, the
@@ -1048,9 +1352,9 @@ its priority, and BLTPRI disables this CPU starvation yield.
 
 One ROM measurements on the same A500 compared D-only, descending-fill and
 line blits with a stopped CPU, normal polling and BLTPRI polling (540 trials).
-For a 220-by-22-word D-only clear, normal polling measured 9923–9934 colour
+For a 220-by-22-word D-only clear, normal polling measured 9923-9934 colour
 clocks. Ignoring fixed-DMA misses during idle blitter phases produced
-9876–9890; counting them produces 9925–9935. The stopped-CPU and BLTPRI
+9876-9890; counting them produces 9925-9935. The stopped-CPU and BLTPRI
 controls are unchanged. These ranges include launch phase, register access
 and readback time; they are not a constant to add to a blit.
 
@@ -1068,7 +1372,7 @@ first. WinUAE Best Compatibility agrees with the hardware ordering.
 The earlier claim that 64 six-plane DIVU operations were 191 colour clocks
 early was derived from a defective test clock. The horizontal VHPOSR byte
 already counts colour clocks; multiplying it by two made the computed time
-jump backwards at a scanline boundary. The corrected test uses
+jump backward at a scanline boundary. The corrected test uses
 `227 * vertical + horizontal`. A NOP replaces the redundant doubling so the
 probe's own instruction size and cycle cost do not change. Raw beam endpoints
 and an independent CIA timer cross-check elapsed measurements. Launch phase
@@ -1082,19 +1386,25 @@ elapsed colour clocks. WinUAE has 1,640 such pairs, also identical. In the
 six-plane, 64-iteration kernels, normal DIVU measures 4763--4767 clocks,
 worst-case DIVU measures 5102, and DIVS measures 5249--5257 on all three.
 These totals include the shared loop and observation overhead.
+The [divider ordering review](m68000-divider-review-2026-10-15.md) records
+the follow-up core fix for signed `$80000000 / -1` overflow and the early DIVS
+IPL poll, replayed against 2,560 physical A500 records.
 
 The stopped-CPU event horizon also includes the pending BLIT assertion:
 the engine can finish its final write while the interrupt countdown still has
 two clocks left. Bounding idle advances only by engine completion would then
 sleep past the source assertion even though running-CPU readback was correct.
 
-The native BLIT source phase is modeled three CCK before its INTREQR readback
+The native BLIT source phase is modelled three CCK before its INTREQR readback
 edge, rather than starting the full recognition interval after readback.
 The synchronized 896-row A500/WinUAE IRQ probe isolates this from identical
 Copper-generated BLIT/COPER/SOFT controls and RAM/ROM handler placement.
 After correction the native NOP-phase cases match; EXG-phase cases remain
 two CCK late. This is an inferred timing model and a documented remaining
 scheduler/poll-phase question, not a direct capture of Paula's IPL pins.
+The later [native BLIT readback note](a500-native-blit-request-2026-10-20.md)
+records an A500 status-first probe after which the native countdown exposes
+the request three CCK after the terminal E cycle starts.
 
 The Copper polling row's fixed beam values overlap after sweeping polling
 phase; they do not establish an additional fixed Copper interrupt delay.
@@ -1113,6 +1423,24 @@ half clocks. This is visible in timing-test rows 19/20/22/27 and in
 line-wrap polling loops that read VHPOSR immediately after INTREQR bits
 become visible.
 
+VPOSR's V8 is the top bit of the same vertical counter, so it steps in the
+same colour clock as VHPOSR's high byte: two reported positions into the
+line (vAmiga applies the one rule to both registers as well). A program
+that brackets a VHPOSR read with two VPOSR reads and retries when they
+differ can therefore trust the line number it assembles; a model that
+steps V8 at a different colour clock makes that idiom read line 0 at the
+255 -> 256 step and line 256 at the frame wrap whenever all three reads
+fall inside the gap, which a fast CPU manages. LOF and LOL are not part of
+the counter and keep the internal frame- and line-wrap timing. Tests:
+`vposr_v8_steps_two_reported_positions_into_the_line`,
+`vposr_v8_and_vhposr_line_byte_never_disagree`; golden probe
+`posprobe-v8`.
+
+A 68000 long read of VPOSR:VHPOSR is two word cycles two colour clocks
+apart, so that pair can still tear when the counter steps between them
+(see [](#custom-register-read-sampling)); only the three-read idiom above
+is safe.
+
 ## Real-time pacing
 
 Pacing never changes emulated behaviour -- it only decides how much
@@ -1127,7 +1455,7 @@ debits a per-frame instruction budget one of two ways, selected by
   tails, chip-bus grants and contention waits -- so the slice's elapsed bus
   CCK is the true hardware cost (`real_slice_accounting` in
   `src/emulator.rs`). Because the m68k core's 68000 cycle totals are exact
-  across its [SingleStepTests validation corpus](https://github.com/benletchford/m68k-rs/tree/m68k-v0.13.0#validation--testing),
+  across its [SingleStepTests validation corpus](https://github.com/benletchford/m68k-rs/tree/m68k-v0.17.1#validation--testing),
   this matches a stock PAL 68000.
 - `instructions`: a flat cycles-per-instruction quota
   (`COPPERLINE_REAL_CPU_CPI`, default 4.0), debited by retired
@@ -1308,7 +1636,11 @@ the AGA sprite-width staircase (a model regression, not a hardware capture).
 The two probes that display live E-clock-referenced counts (`timing-test`
 itself and `bltprobe-pace`) also move whenever the bundled AROS ROM is
 refreshed, because their phase depends on how long the ROM takes to boot.
-`a500-cia-request` and `jit-bus-boundary` can move for the same reason.
+`a500-cia-request` and `jit-bus-boundary` can move for the same reason,
+and so can six probes that measure against the beam from where they start:
+`bltprobe-post`, `posprobe-v8`, `a500-display-boundaries`,
+`irqprobe-window`, `memprobe-chipmirror` and `memprobe-chipmirror-ecs`
+(all six moved with the 2026-11-20 refresh).
 `timing-test/README.md` ("CI golden renders") has the details, including
 the vAmiga cross-checks behind individual probes.
 
@@ -1332,4 +1664,4 @@ show STOP during the E-high transfer before falling-edge decrement/underflow
 commit; this preview does not apply during the LOAD hold. Internal carry and
 timer-A-to-timer-B cascade state are preserved. These constraints come from
 paired measurements of both CIAs, with explicit acknowledge, masked-source,
-zero/one/nonzero-latch and timing-gap controls in `amiga-hardware-probes`.
+zero/one/non-zero-latch and timing-gap controls in `amiga-hardware-probes`.

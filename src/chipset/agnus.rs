@@ -25,6 +25,7 @@ pub const DMACON_DMAEN: u16 = 1 << 9;
 // pin polarities are latched without physical host output.
 #[allow(dead_code)]
 pub const BEAMCON0_BLANKEN: u16 = 1 << 3;
+pub const BEAMCON0_VARCSYEN: u16 = 1 << 4;
 pub const BEAMCON0_PAL: u16 = 1 << 5;
 pub const BEAMCON0_DUAL: u16 = 1 << 6;
 pub const BEAMCON0_VARBEAMEN: u16 = 1 << 7;
@@ -82,6 +83,43 @@ pub fn ddf_hard_stop_lifted(revision: AgnusRevision, beamcon0_lifts: bool, bplco
 }
 const DEFAULT_HTOTAL: u16 = (COLORCLOCKS_PER_LINE - 1) as u16;
 
+/// SPRxCTL bit 6, SV9: the tenth bit of a sprite's vertical start (ECS
+/// Agnus and Alice).
+pub const SPRCTL_SV9: u16 = 0x0040;
+/// SPRxCTL bit 5, EV9: the tenth bit of a sprite's vertical stop (ECS
+/// Agnus and Alice).
+pub const SPRCTL_EV9: u16 = 0x0020;
+
+/// The vertical-start bits a SPRxCTL word supplies: SV8 (bit 2), and SV9
+/// (bit 6) when the comparators are ten bits wide (`v9`, see
+/// [`AgnusRevision::sprite_v9`]).
+pub fn sprite_ctl_vstart_high(ctl: u16, v9: bool) -> i32 {
+    let v8 = i32::from(ctl & 0x0004) << 6;
+    let sv9 = if v9 {
+        i32::from(ctl & SPRCTL_SV9) << 3
+    } else {
+        0
+    };
+    v8 | sv9
+}
+
+/// A sprite's vertical start line from its control words: SV7-SV0 in the
+/// SPRxPOS high byte plus the SPRxCTL high bits.
+pub fn sprite_vstart_from_words(pos: u16, ctl: u16, v9: bool) -> i32 {
+    i32::from(pos >> 8) | sprite_ctl_vstart_high(ctl, v9)
+}
+
+/// A sprite's vertical stop line from SPRxCTL: EV7-EV0 in the high byte,
+/// EV8 (bit 1), and EV9 (bit 5) when the comparators are ten bits wide.
+pub fn sprite_vstop_from_ctl(ctl: u16, v9: bool) -> i32 {
+    let ev9 = if v9 {
+        i32::from(ctl & SPRCTL_EV9) << 4
+    } else {
+        0
+    };
+    i32::from(ctl >> 8) | (i32::from(ctl & 0x0002) << 7) | ev9
+}
+
 const OCS_LORES_BPL_SEQUENCE: [usize; 8] = [8, 4, 6, 2, 7, 3, 5, 1];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -105,7 +143,11 @@ pub enum AgnusRevision {
 impl AgnusRevision {
     fn chipset_id(self, video_standard: VideoStandard) -> u16 {
         match (self, video_standard) {
-            (Self::Ocs, _) => 0x00,
+            // OCS has one part per standard, and the NTSC one sets bit 4:
+            // the AA registers list gives "8361 (regular) or 8370 (fat)
+            // (agnus-ntsc) = 10" and "8367 (pal) or 8371 (fat-pal) = 00".
+            (Self::Ocs, VideoStandard::Pal) => 0x00,
+            (Self::Ocs, VideoStandard::Ntsc) => 0x10,
             // Every ECS Agnus reports the same ID: the HRM's "8372 (Fat-hr)
             // rev 5" = $22 row is a part that apparently never shipped, and the
             // 2 MB Agnus is not distinguishable from the 1 MB one here. $22 is
@@ -125,6 +167,14 @@ impl AgnusRevision {
         !matches!(self, Self::Ocs)
     }
 
+    /// Whether the sprite vertical comparators are ten bits wide. The ECS
+    /// Agnus and Alice take a tenth start and stop bit from SPRxCTL (SV9,
+    /// EV9) so a sprite can sit below line 511 of a programmable scan;
+    /// OCS compares nine bits and leaves those CTL bits unused.
+    pub fn sprite_v9(self) -> bool {
+        self.is_ecs()
+    }
+
     /// Highest chip address this Agnus can drive: the writable DMA pointer
     /// high bits follow the chip's address bus, not the installed RAM.
     /// OCS (8370/8371) stops at 512 KiB, the 8372A at 1 MiB, and the
@@ -135,6 +185,36 @@ impl AgnusRevision {
             Self::Ecs8372Rev4 => 0x000F_FFFF,
             Self::Ecs8375 | Self::AgaAlice => 0x001F_FFFF,
         }
+    }
+
+    /// Address bits Agnus decodes for a CPU access inside the chip-RAM
+    /// window, given the fitted chip RAM. This is the DMA reach except on
+    /// an 8372A board strapped for 512 KiB of chip RAM. The 8372A's A19
+    /// input picks its second 512 KiB DRAM bank, and the motherboard wires
+    /// that pin to CPU A19 only when the second bank is chip RAM (the 1 MiB
+    /// position of JP2 on an A500 rev 6A). In the 512 KiB position the pin
+    /// follows CPU A23 instead, which is what places the second bank at
+    /// $C00000 as trapdoor RAM. A chip-window access then always reaches
+    /// Agnus with A19 low, so the first bank repeats every 512 KiB exactly
+    /// as on an OCS machine.
+    pub fn cpu_chip_decode_mask(self, fitted_chip_ram: usize) -> u32 {
+        if self.second_bank_is_trapdoor(fitted_chip_ram) {
+            0x0007_FFFF
+        } else {
+            self.dma_addr_capability_mask()
+        }
+    }
+
+    /// Whether Agnus's second DRAM bank is the trapdoor RAM rather than
+    /// chip RAM: an 8372A board strapped for 512 KiB of chip RAM (see
+    /// [`Self::cpu_chip_decode_mask`]). The strap only rewires the CPU's
+    /// path into Agnus; DMA keeps the 8372A's full 1 MiB reach, so a DMA
+    /// address with A19 set selects the second bank, which then holds the
+    /// trapdoor RAM, or nothing when none is fitted
+    /// ([`crate::chipset::dma_ram`]).
+    pub fn second_bank_is_trapdoor(self, fitted_chip_ram: usize) -> bool {
+        matches!(self, Self::Ecs8372Rev4)
+            && fitted_chip_ram <= crate::chipset::dma_ram::DRAM_BANK_BYTES
     }
 }
 
@@ -152,6 +232,53 @@ impl VideoStandard {
             Self::Ntsc => NTSC_LINES,
         }
     }
+}
+
+/// Whether a blank window wholly covers a sync pulse. The blank asserts
+/// at its first position and clears at its second, wrapping through the
+/// line (or frame) origin when the first is not below the second; the
+/// pulse is a plain `strt < stop` interval in the same units. A mode's
+/// retrace blank encloses its sync pulse (the porches either side), which
+/// is what tells it from a blank placed anywhere else on the scan.
+pub(crate) fn blank_window_encloses(blank: (u32, u32), sync: (u32, u32)) -> bool {
+    let ((strt, stop), (sync_strt, sync_stop)) = (blank, sync);
+    if strt < stop {
+        strt <= sync_strt && sync_stop <= stop
+    } else {
+        sync_strt >= strt || sync_stop <= stop
+    }
+}
+
+/// Overlap of two horizontal windows on a line of `line_cck` colour
+/// clocks. Each window asserts at its first position and clears at its
+/// second, wrapping through the line origin when the first is not below
+/// the second; the result uses the same convention. Two wrapping windows
+/// can overlap in two pieces; the longer piece is returned.
+fn circular_window_overlap(a: (u32, u32), b: (u32, u32), line_cck: u32) -> Option<(u32, u32)> {
+    let contains = |(strt, stop): (u32, u32), pos: u32| {
+        if strt < stop {
+            pos >= strt && pos < stop
+        } else {
+            pos >= strt || pos < stop
+        }
+    };
+    let both = |pos: u32| contains(a, pos) && contains(b, pos);
+    // Start the walk on a position outside the overlap so that no run
+    // straddles the walk's own origin.
+    let origin = (0..line_cck).find(|&pos| !both(pos))?;
+    let mut best: Option<(u32, u32)> = None;
+    let mut run: Option<(u32, u32)> = None;
+    for step in 1..=line_cck {
+        let pos = (origin + step) % line_cck;
+        if both(pos) {
+            run = Some(run.map_or((pos, 1), |(start, len)| (start, len + 1)));
+        } else if let Some(found) = run.take() {
+            if best.is_none_or(|(_, len)| found.1 > len) {
+                best = Some(found);
+            }
+        }
+    }
+    best.map(|(start, len)| (start, (start + len) % line_cck))
 }
 
 fn beamcon0_reset_value(video_standard: VideoStandard) -> u16 {
@@ -199,6 +326,13 @@ pub struct Agnus {
     /// advance_by_cck(); returned and reset by advance_by_cck().
     pending_tick: AgnusTick,
     video_standard: VideoStandard,
+    /// The board's PAL/NTSC strap, the level the chip samples while reset
+    /// is asserted: the N*_P pin on the 8372A, 8375 and Alice, the part
+    /// fitted on OCS. BEAMCON0 bit 5 reselects the standard afterwards,
+    /// but only until the next reset. `None` comes from a save state
+    /// written before the field existed and means the standard in force.
+    #[serde(default)]
+    board_standard: Option<VideoStandard>,
     revision: AgnusRevision,
     lace: bool,
     beamcon0: u16,
@@ -531,6 +665,24 @@ pub fn effective_bitplane_ddf_stop_hpos(revision: AgnusRevision, bplcon0: u16, r
     raw & ddf_register_mask(revision)
 }
 
+/// The value-range view of one line's bitplane fetch run: the DDF start
+/// and the position the run stops at, or `None` when no run starts.
+///
+/// A DDFSTOP comparator that fires before the DDFSTRT match on the line
+/// finds no run up, and the stop flop only latches while a run is up, so it
+/// cannot stop the run DDFSTRT then starts: that run ends at the hardwired
+/// stop (RHW) instead, as in the flop walk (`chipset::ddf_sequencer`,
+/// vAmiga's `processSignal`). A DDFSTOP above $FF aliases below the start
+/// through the register mask and behaves the same way.
+///
+/// TODO: an ECS Agnus or AGA Alice also latches BPHSTART across the line
+/// end, and SHW at $18 restarts a run from that latch. A DDFSTOP at or below
+/// $18 clears the latch first, leaving the single DDFSTRT run modelled here,
+/// but a DDFSTOP between $18 and DDFSTRT ends the restarted run instead: the
+/// line fetches $18..DDFSTOP and DDFSTRT..$D8 (vAmigaTS Agnus/DDF/hwstop2,
+/// whose A500 ECS and A1200 photos agree). This single window keeps only the
+/// DDFSTRT run. The flop walk has both at FMODE=0 (`bus::ddf_line`); wide
+/// FMODE needs that walk to replace this view.
 pub fn effective_bitplane_ddf_window(
     revision: AgnusRevision,
     bplcon0: u16,
@@ -544,7 +696,7 @@ pub fn effective_bitplane_ddf_window(
     if start == 0 || start > hard_stop {
         return None;
     }
-    if matches!(revision, AgnusRevision::Ocs) && stop == start {
+    if stop < start || (matches!(revision, AgnusRevision::Ocs) && stop == start) {
         stop = hard_stop;
     }
     let start = start.max(hard_start);
@@ -655,25 +807,12 @@ fn bitplane_dma_fetch_timings(
     words_per_row: usize,
     dma_planes: usize,
 ) -> Vec<BitplaneDmaFetchTiming> {
-    // FMODE>0 moves `quantum` consecutive words per fetch slot; the words of
-    // one group share the slot's hpos. Lores keeps the OCS slot sequence
-    // packed into the first eight cycles of the wider fetch unit.
-    let quantum = bitplane_fetch_quantum(fmode);
-    let period = bitplane_fetch_period(bplcon0, fmode);
-    let unit = bitplane_fetch_unit(bplcon0, fmode);
     let mut timings = Vec::new();
     for word_idx in 0..words_per_row {
-        let group = word_idx as u32 / quantum;
         for plane in 0..dma_planes.min(8) {
-            let order = bitplane_fetch_order(bplcon0, plane);
-            let hpos = if bitplane_hires(bplcon0) || bitplane_shres(bplcon0) {
-                ddfstart + group * period
-            } else {
-                ddfstart + group * unit + order
-            };
             timings.push(BitplaneDmaFetchTiming {
-                hpos,
-                order,
+                hpos: bitplane_fetch_slot_hpos(bplcon0, fmode, ddfstart, word_idx, plane),
+                order: bitplane_fetch_order(bplcon0, plane),
                 word_idx,
                 plane,
             });
@@ -681,6 +820,55 @@ fn bitplane_dma_fetch_timings(
     }
     timings.sort_by_key(|timing| (timing.hpos, timing.order, timing.word_idx));
     timings
+}
+
+/// Colour clock of the DMA slot fetching word `word_idx` of `plane`'s row
+/// on a line whose fetch starts at `ddfstart`. FMODE>0 moves `quantum`
+/// consecutive words per slot, so the words of one group share it; lores
+/// keeps the OCS slot sequence packed into the first eight cycles of the
+/// (possibly wider) fetch unit.
+fn bitplane_fetch_slot_hpos(
+    bplcon0: u16,
+    fmode: u16,
+    ddfstart: u32,
+    word_idx: usize,
+    plane: usize,
+) -> u32 {
+    let group = word_idx as u32 / bitplane_fetch_quantum(fmode);
+    if bitplane_hires(bplcon0) || bitplane_shres(bplcon0) {
+        ddfstart + group * bitplane_fetch_period(bplcon0, fmode)
+    } else {
+        ddfstart
+            + group * bitplane_fetch_unit(bplcon0, fmode)
+            + bitplane_fetch_order(bplcon0, plane)
+    }
+}
+
+/// How far one line's bitplane DMA has got when a register write lands at
+/// `hpos`, on the slots `plan_bitplane_dma_fetches` fetches from: the words
+/// of `plane`'s row already fetched (a write on a slot's own colour clock
+/// lands ahead of that fetch) and whether the end-of-row modulos, which
+/// every plane takes with the line's last fetch, have been added. A
+/// BPLxPT write merges into the counter at exactly this point, so later
+/// fetches and the modulo continue from the written address.
+pub fn bitplane_dma_line_progress(
+    bplcon0: u16,
+    fmode: u16,
+    ddfstart: u32,
+    words_per_row: usize,
+    dma_planes: usize,
+    plane: usize,
+    hpos: u32,
+) -> (usize, bool) {
+    let fetched = (0..words_per_row)
+        .take_while(|&word| bitplane_fetch_slot_hpos(bplcon0, fmode, ddfstart, word, plane) < hpos)
+        .count();
+    let last_fetch = words_per_row.checked_sub(1).and_then(|last_word| {
+        (0..dma_planes.min(8))
+            .map(|p| bitplane_fetch_slot_hpos(bplcon0, fmode, ddfstart, last_word, p))
+            .max()
+    });
+    (fetched, last_fetch.is_some_and(|last| last < hpos))
 }
 
 pub(crate) fn bitplane_fetch_order(bplcon0: u16, plane: usize) -> u32 {
@@ -741,6 +929,7 @@ impl Agnus {
             nudge_cck: 0,
             pending_tick: AgnusTick::default(),
             video_standard,
+            board_standard: Some(video_standard),
             revision,
             lace: false,
             beamcon0: beamcon0_reset_value(video_standard),
@@ -773,6 +962,29 @@ impl Agnus {
         self.video_standard
     }
 
+    /// The standard the board straps the chip to, which a reset returns
+    /// it to whatever BEAMCON0 selected in the meantime: "During reset, if
+    /// N*_P is low, the device powers-up in NTSC mode; if N*_P is high, it
+    /// powers-up in PAL mode ... PAL or NTSC modes may be reselected after
+    /// power-up by writing the desired value in the BEAMCON0 register, bit
+    /// 5" (Alice specification, pin description).
+    pub fn board_video_standard(&self) -> VideoStandard {
+        self.board_standard.unwrap_or(self.video_standard)
+    }
+
+    /// Give a state saved before the strap was recorded the standard of the
+    /// machine it describes. The beam keeps the standard it was saved
+    /// running; only the next reset consults the strap.
+    pub fn seed_board_standard(&mut self, standard: VideoStandard) {
+        self.board_standard.get_or_insert(standard);
+    }
+
+    /// Leave the strap unrecorded, as a state from before the field reads.
+    #[cfg(test)]
+    pub(crate) fn forget_board_standard(&mut self) {
+        self.board_standard = None;
+    }
+
     pub fn revision(&self) -> AgnusRevision {
         self.revision
     }
@@ -789,8 +1001,10 @@ impl Agnus {
     }
 
     /// Host/config entry point: authoritatively select the standard, which
-    /// also rewrites the BEAMCON0 PAL bit to match.
+    /// also rewrites the BEAMCON0 PAL bit to match. This is the board
+    /// strap, so it is also what the next reset comes back to.
     pub fn set_video_standard(&mut self, video_standard: VideoStandard) {
+        self.board_standard = Some(video_standard);
         self.beamcon0 =
             (self.beamcon0 & !(1 << 5)) | (beamcon0_reset_value(video_standard) & (1 << 5));
         self.apply_video_standard(video_standard);
@@ -820,10 +1034,11 @@ impl Agnus {
     }
 
     pub fn current_frame_lines(&self) -> u32 {
-        // VARBEAMEN programmable totals (VTOTAL+1) drive the beam entirely and
-        // override the fixed PAL/NTSC short/long-frame selection.
-        if let Some(lines) = self.programmable_frame_lines() {
-            return lines;
+        // VARBEAMEN programmable totals drive the beam entirely and replace
+        // the fixed PAL/NTSC counts; interlace still lengthens the long
+        // field by a line (see `programmable_frame_lines`).
+        if self.beam_is_programmable() {
+            return self.programmable_field_lines();
         }
         if self.lace && !self.lof {
             self.video_standard.short_frame_lines()
@@ -832,23 +1047,21 @@ impl Agnus {
         }
     }
 
+    /// The long field's line count: what a non-interlaced display runs
+    /// every field on a fixed standard, and the longer of the two
+    /// alternating fields under interlace.
     pub fn nominal_frame_lines(&self) -> u32 {
-        if let Some(lines) = self.programmable_frame_lines() {
-            return lines;
+        if let Some(short) = self.programmable_short_field_lines() {
+            return short + u32::from(self.lace);
         }
         self.video_standard.long_frame_lines()
     }
 
     /// Mean colour clocks per video field for a frontend's refresh rate.
-    /// Interlace alternates long/short fields; NTSC can also alternate line
-    /// lengths. Programmable totals replace both standard timing rules.
+    /// Interlace alternates long/short fields, on a programmable scan as
+    /// on a fixed one; NTSC can also alternate line lengths.
     pub fn nominal_frame_cck(&self) -> f64 {
-        let lines = f64::from(self.nominal_frame_lines())
-            - if self.lace && self.programmable_frame_lines().is_none() {
-                0.5
-            } else {
-                0.0
-            };
+        let lines = f64::from(self.nominal_frame_lines()) - if self.lace { 0.5 } else { 0.0 };
         let line = if self.long_line_toggles() {
             f64::from(self.line_cck_for(false) + self.line_cck_for(true)) / 2.0
         } else {
@@ -864,10 +1077,13 @@ impl Agnus {
     /// Color clocks for a line given the long-line (`lol`) state. Single owner
     /// of the programmable-vs-227/228 selection; every beam-walk path (live
     /// advance, the frame/line deadlines, and the bus Copper-prediction clone)
-    /// routes through this so they cannot drift.
+    /// routes through this so they cannot drift. A long line is one colour
+    /// clock longer than a short one on a programmable scan too: STRLONG
+    /// marks "lines with long counts (228 - NTSC, HTOTAL+2 - VARBEAMEN=1
+    /// hires chips only)" (AA register list).
     pub(crate) fn line_cck_for(&self, lol: bool) -> u32 {
-        if let Some(line_cck) = self.programmable_line_cck() {
-            return line_cck;
+        if self.beam_is_programmable() {
+            return self.programmable_line_cck_for(lol);
         }
         if matches!(self.video_standard, VideoStandard::Ntsc) && lol {
             NTSC_LONG_COLORCLOCKS_PER_LINE
@@ -876,13 +1092,37 @@ impl Agnus {
         }
     }
 
-    /// Whether lines alternate long/short. Only NTSC does, and only when the
-    /// beam is not programmable (VARBEAMEN fixes the line length) and LOLDIS is
-    /// clear.
+    /// ECS Agnus or Alice with BEAMCON0.VARBEAMEN: HTOTAL and VTOTAL size
+    /// the scan. The beam loop asks on every colour clock, and on a fixed
+    /// PAL or NTSC scan this one test is all it should pay: the
+    /// programmable arithmetic stays out of line so the compiler cannot
+    /// fold it into the common path as unconditional work.
+    #[inline]
+    fn beam_is_programmable(&self) -> bool {
+        self.beamcon0 & BEAMCON0_VARBEAMEN != 0 && self.revision.is_ecs()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn programmable_line_cck_for(&self, lol: bool) -> u32 {
+        let long = matches!(self.video_standard, VideoStandard::Ntsc) && lol;
+        u32::from(self.htotal).saturating_add(1).max(1) + u32::from(long)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn programmable_field_lines(&self) -> u32 {
+        u32::from(self.vtotal).saturating_add(1).max(1) + u32::from(self.lace && self.lof)
+    }
+
+    /// Whether lines alternate long/short: with the PAL decodes off (an
+    /// NTSC part, or BEAMCON0.PAL clear on ECS/AGA) and LOLDIS clear. A
+    /// programmable beam does not stop the toggle by itself -- "in
+    /// variable beam counter mode this bit [LOLDIS] disables the long
+    /// line/short line toggle" (AA register list, BEAMCON0) -- which is
+    /// why the programmable display modes set LOLDIS.
     pub(crate) fn long_line_toggles(&self) -> bool {
-        matches!(self.video_standard, VideoStandard::Ntsc)
-            && self.programmable_line_cck().is_none()
-            && !self.loldis_active()
+        matches!(self.video_standard, VideoStandard::Ntsc) && !self.loldis_active()
     }
 
     fn loldis_active(&self) -> bool {
@@ -930,9 +1170,27 @@ impl Agnus {
         Some(u32::from(self.htotal).saturating_add(1).max(1))
     }
 
-    /// Programmable frame height (VTOTAL+1) when ECS and VARBEAMEN are set;
-    /// otherwise None and the fixed PAL/NTSC frame counts apply.
+    /// Height of the current field of a programmable scan, when ECS and
+    /// VARBEAMEN are set; otherwise None and the fixed PAL/NTSC frame
+    /// counts apply. VTOTAL is "the line number to reset the counter, so
+    /// there's this many + 1 in a field. The exception is if the LACE bit
+    /// is set (BPLCON0), in which case every other field is this many +2
+    /// & the short field is this many + 1" (AA register list, VTOTAL):
+    /// the long field of an interlaced programmable scan runs one line
+    /// past VTOTAL, which is what offsets the two fields by half a line.
+    ///
+    /// TODO: WinUAE ends the field at VTOTAL + 1 + LOF whatever LACE says,
+    /// so a non-interlaced scan with the long-field latch set would also
+    /// run VTOTAL + 2 lines. The register list words it as an interlace
+    /// exception ("all fields are short if LACE=0"), and that is what is
+    /// modelled until a hardware measurement settles the held-latch case.
     pub fn programmable_frame_lines(&self) -> Option<u32> {
+        let short = self.programmable_short_field_lines()?;
+        Some(short + u32::from(self.lace && self.lof))
+    }
+
+    /// VTOTAL + 1, the short field of a programmable scan.
+    fn programmable_short_field_lines(&self) -> Option<u32> {
         if !self.revision.is_ecs() || self.beamcon0 & BEAMCON0_VARBEAMEN == 0 {
             return None;
         }
@@ -963,13 +1221,28 @@ impl Agnus {
     /// fixed-geometry (non-VARBEAMEN) frames.
     pub fn programmable_visible_window(&self) -> Option<(u32, u32)> {
         let frame_lines = self.programmable_frame_lines()?;
-        let Some((vbstrt, vbstop)) = self.programmable_vertical_blank() else {
-            return Some((0, frame_lines));
-        };
+        Some(
+            self.programmable_unblanked_window()
+                .unwrap_or((0, frame_lines)),
+        )
+    }
+
+    /// The part of [`Self::programmable_visible_window`] a programmed
+    /// vertical blank defines: (VBSTOP, lines to VBSTRT), or None when the
+    /// frame is not VARBEAMEN, VARVBEN is off, the window is degenerate,
+    /// or the blank never clears inside the frame (then the whole frame
+    /// is visible rather than none of it).
+    pub fn programmable_unblanked_window(&self) -> Option<(u32, u32)> {
+        self.programmable_unblanked_window_for(self.programmable_frame_lines()?)
+    }
+
+    /// [`Self::programmable_unblanked_window`] for a field of
+    /// `frame_lines` lines under the programmed blank, so the two fields
+    /// of an interlaced scan can be compared whichever one is current.
+    pub fn programmable_unblanked_window_for(&self, frame_lines: u32) -> Option<(u32, u32)> {
+        let (vbstrt, vbstop) = self.programmable_vertical_blank()?;
         if vbstop >= frame_lines {
-            // Blank never clears inside the frame; treat as no usable
-            // programmable blank rather than an empty display.
-            return Some((0, frame_lines));
+            return None;
         }
         let lines = if vbstrt > vbstop {
             vbstrt - vbstop
@@ -992,26 +1265,69 @@ impl Agnus {
         Some((u32::from(self.hbstrt), u32::from(self.hbstop)))
     }
 
-    pub fn cck_until_next_frame(&self) -> u32 {
-        let mut cck = self.nudge_cck;
-        let mut hpos = self.hpos;
-        let mut vpos = self.vpos;
-        let mut lol = self.lol;
-        let frame_lines = self.current_frame_lines();
-
-        loop {
-            let line_cck = self.line_cck_for(lol);
-            let remaining_line = line_cck.saturating_sub(hpos).max(1);
-            cck = cck.saturating_add(remaining_line);
-            vpos += 1;
-            if self.long_line_toggles() {
-                lol = !lol;
-            }
-            if vpos >= frame_lines {
-                return cck;
-            }
-            hpos = 0;
+    /// The horizontal window Agnus's CSY* pin holds active, in colour
+    /// clocks, for an ECS Denise that takes its blanking from that pin
+    /// (BPLCON3.EXTBLKEN): None when the pin's pulse cannot reach the
+    /// picture.
+    ///
+    /// With BEAMCON0.BLANKEN the pin carries composite blank, so the
+    /// window is HBSTRT..HBSTOP. Without it the pin carries composite
+    /// sync and Denise blanks for the sync pulse alone: the programmed
+    /// pulse HSSTRT..HSSTOP under VARCSYEN, otherwise the hardwired one,
+    /// which lies wholly inside the fixed horizontal blank and so hides
+    /// nothing a display shows. With BLANKEN and VARCSYEN both set the
+    /// pin is active only where the blank window and the programmed sync
+    /// pulse overlap (WinUAE check_vidsyncs).
+    ///
+    /// The pin's vertical component (programmed vertical blank, sync
+    /// serration and equalisation) is not part of this window.
+    pub fn csy_pin_blank_window(&self) -> Option<(u32, u32)> {
+        if !self.revision.is_ecs() {
+            return None;
         }
+        let blank = (self.hbstrt != self.hbstop)
+            .then_some((u32::from(self.hbstrt), u32::from(self.hbstop)));
+        let sync = (self.hsstrt != self.hsstop)
+            .then_some((u32::from(self.hsstrt), u32::from(self.hsstop)));
+        match (
+            self.beamcon0 & BEAMCON0_BLANKEN != 0,
+            self.beamcon0 & BEAMCON0_VARCSYEN != 0,
+        ) {
+            (true, false) => blank,
+            (false, true) => sync,
+            (true, true) => {
+                let (blank, sync) = (blank?, sync?);
+                circular_window_overlap(blank, sync, self.current_line_cck())
+            }
+            (false, false) => None,
+        }
+    }
+
+    /// Colour clocks until the vertical counter wraps: the rest of this
+    /// line, then every whole line left in the field. The bus arbiter asks
+    /// on every quantum, so this is the sum in closed form, not a walk down
+    /// the remaining lines.
+    pub fn cck_until_next_frame(&self) -> u32 {
+        let first = self.line_cck_for(self.lol).saturating_sub(self.hpos).max(1);
+        let following = self
+            .current_frame_lines()
+            .saturating_sub(self.vpos.saturating_add(1));
+        let rest = if following == 0 {
+            0
+        } else if self.long_line_toggles() {
+            // The line after this one has the other length, and they
+            // alternate from there.
+            let long_lines = if self.lol {
+                following / 2
+            } else {
+                following.div_ceil(2)
+            };
+            (following - long_lines) * self.line_cck_for(false)
+                + long_lines * self.line_cck_for(true)
+        } else {
+            following * self.line_cck_for(self.lol)
+        };
+        self.nudge_cck.saturating_add(first).saturating_add(rest)
     }
 
     pub fn cck_until_line_start(&self, target_vpos: u32) -> Option<u32> {
@@ -1036,11 +1352,11 @@ impl Agnus {
             } else {
                 remaining_lines / 2
             };
+            let short_cck = self.line_cck_for(false);
+            let long_extra = self.line_cck_for(true) - short_cck;
             u64::from(remaining_lines)
-                .saturating_mul(u64::from(COLORCLOCKS_PER_LINE))
-                .saturating_add(u64::from(long_lines).saturating_mul(u64::from(
-                    NTSC_LONG_COLORCLOCKS_PER_LINE - COLORCLOCKS_PER_LINE,
-                )))
+                .saturating_mul(u64::from(short_cck))
+                .saturating_add(u64::from(long_lines).saturating_mul(u64::from(long_extra)))
         } else {
             // Uniform line length: PAL, LOLDIS, or programmable VARBEAMEN.
             u64::from(remaining_lines).saturating_mul(u64::from(current_line))
@@ -1176,21 +1492,36 @@ impl Agnus {
         }
     }
 
-    /// Read VPOSR as exposed by the replacement Agnus: top byte is
-    /// {LOF, chipset_id}, low byte is {LOL, 6'b0, V8}. With the light pen
-    /// enabled and a position latched, V8 comes from the latch (LPENV high
-    /// bit); LOF/LOL and the chipset id stay live.
+    /// The vertical counter bits above V7 that VPOSR reads and VPOSW
+    /// writes, as a mask over `vpos >> 8`: V8 alone on OCS, V10-V8 on an
+    /// ECS Agnus or Alice, whose counter is eleven bits wide for the
+    /// programmable scan rates.
+    fn vpos_high_mask(&self) -> u32 {
+        if self.revision.is_ecs() {
+            0x7
+        } else {
+            0x1
+        }
+    }
+
+    /// Read VPOSR: top byte is {LOF, chipset_id}, low byte is
+    /// {LOL, 4'b0, V10, V9, V8}, with V10 and V9 present only on an ECS
+    /// Agnus or Alice. They are the top bits of the same vertical counter
+    /// VHPOSR exposes in its high byte, so the live readback steps them in
+    /// the same colour clock (see [`Agnus::read_vhposr`]). With the light
+    /// pen enabled and a position latched, they come from the latch (the
+    /// LPENV high bits); LOF/LOL and the chipset id stay live.
     pub fn read_vposr(&self) -> u16 {
         let (vpos, lof, lol) = match (self.lpen_latch_active(), self.ersy_freeze) {
             (Some((v, _)), _) => (v, self.lof, self.lol),
             (None, Some(freeze)) => (freeze.vpos, freeze.lof, freeze.lol),
-            (None, None) => (self.read_visible_vpos(), self.lof, self.lol),
+            (None, None) => (self.read_live_beam_position().0, self.lof, self.lol),
         };
-        let v8 = ((vpos >> 8) & 0x01) as u16;
+        let v_high = ((vpos >> 8) & self.vpos_high_mask()) as u16;
         (u16::from(lof) << 15)
             | (self.revision.chipset_id(self.video_standard) << 8)
             | (u16::from(lol) << 7)
-            | v8
+            | v_high
     }
 
     /// Read VHPOSR: top byte = V[7:0], bottom byte = the horizontal beam
@@ -1206,25 +1537,34 @@ impl Agnus {
         let (v, h) = match (self.lpen_latch_active(), self.ersy_freeze) {
             (Some((v, h)), _) => (v, h),
             (None, Some(freeze)) => (freeze.vpos, freeze.hpos),
-            (None, None) => {
-                let line_cck = self.current_line_cck();
-                let mut h = self.hpos + VHPOSR_LOOKAHEAD_CCK;
-                let mut v = self.vpos;
-                if h >= line_cck {
-                    h -= line_cck;
-                    // The first two positions of a line still report the
-                    // previous line number.
-                    if h > 1 {
-                        v += 1;
-                        if v >= self.current_frame_lines() {
-                            v = 0;
-                        }
-                    }
-                }
-                (v, h)
-            }
+            (None, None) => self.read_live_beam_position(),
         };
         (((v & 0xFF) as u16) << 8) | ((h & 0xFF) as u16)
+    }
+
+    /// The live beam position as the position registers report it: the
+    /// vertical counter (all of V8-V0) and the horizontal position in
+    /// colour clocks. The readback runs `VHPOSR_LOOKAHEAD_CCK` ahead of
+    /// the internal counter, and the vertical counter steps two reported
+    /// positions into the line. VPOSR's V8 and VHPOSR's V7-V0 are the same
+    /// counter and both come from here, so a read of one never disagrees
+    /// with a read of the other taken in the same colour clock.
+    fn read_live_beam_position(&self) -> (u32, u32) {
+        let line_cck = self.current_line_cck();
+        let mut h = self.hpos + VHPOSR_LOOKAHEAD_CCK;
+        let mut v = self.vpos;
+        if h >= line_cck {
+            h -= line_cck;
+            // The first two positions of a line still report the
+            // previous line number.
+            if h > 1 {
+                v += 1;
+                if v >= self.current_frame_lines() {
+                    v = 0;
+                }
+            }
+        }
+        (v, h)
     }
 
     /// Mirror BPLCON0.ERSY (bit 1). Setting it with no genlock attached
@@ -1264,9 +1604,14 @@ impl Agnus {
     }
 
     /// The internal LPENV/LPENH latches, exposed through VPOSR/VHPOSR while
-    /// BPLCON0.LPEN is set.
+    /// BPLCON0.LPEN is set and ECS BEAMCON0.LPENDIS is clear. LPENDIS is a
+    /// readback select, not a latch enable: "when the bit is a high the
+    /// light-pen latched value is ignored and the actual beam counter
+    /// position is read" (AA register list, BEAMCON0). The latch keeps
+    /// following the pen underneath and reads back again once LPENDIS is
+    /// cleared.
     fn lpen_latch_active(&self) -> Option<(u32, u32)> {
-        if self.lpen_enabled {
+        if self.lpen_enabled && !self.lpen_readback_disabled() {
             self.lpen_latch
         } else {
             None
@@ -1283,8 +1628,9 @@ impl Agnus {
         }
     }
 
-    /// ECS BEAMCON0.LPENDIS suppresses the light-pen latch entirely.
-    fn lpen_latch_disabled(&self) -> bool {
+    /// ECS BEAMCON0.LPENDIS: the position registers read the running beam
+    /// counters instead of the light-pen latch.
+    fn lpen_readback_disabled(&self) -> bool {
         self.revision.is_ecs() && self.beamcon0 & BEAMCON0_LPENDIS != 0
     }
 
@@ -1296,10 +1642,14 @@ impl Agnus {
     }
 
     /// The LP pin's falling edge at beam position (`vpos`, `hpos`): latch
-    /// it unless the pen is disabled, ECS LPENDIS holds the latch off, or
-    /// this field already latched a pulse.
+    /// it unless the pen is disabled or this field already latched a pulse.
+    /// ECS LPENDIS does not stop the latch; it only hides it from the
+    /// position registers (see [`Agnus::lpen_latch_active`]).
+    // A pen pulse is a rare event beside the beam loop that sweeps for it.
+    #[cold]
+    #[inline(never)]
     fn trigger_light_pen_at(&mut self, vpos: u32, hpos: u32) {
-        if !self.lpen_enabled || self.lpen_latch_disabled() || self.lpen_triggered_this_field {
+        if !self.lpen_enabled || self.lpen_triggered_this_field {
             return;
         }
         self.lpen_latch = Some((vpos, hpos));
@@ -1493,11 +1843,17 @@ impl Agnus {
         }
     }
 
+    /// VPOSW: bit 15 loads the long-field latch and the low bits load the
+    /// vertical counter above V7 (V8 on OCS, V10-V8 on an ECS Agnus or
+    /// Alice). The write also clears the long-line flip-flop, on every
+    /// Agnus that has one running (WinUAE VPOSW: "LOL is always reset when
+    /// VPOSW is written to"); bit 7 is not a load value for it.
     pub fn write_vposw(&mut self, val: u16) {
         self.vpos_read_delay = None;
         self.lof = val & 0x8000 != 0;
+        self.lol = false;
         let low = self.vpos & 0xFF;
-        let high = u32::from(val & 0x0001) << 8;
+        let high = (u32::from(val) & self.vpos_high_mask()) << 8;
         self.vpos = (high | low).min(self.current_frame_lines() - 1);
     }
 
@@ -1541,6 +1897,80 @@ mod tests {
         COLORCLOCKS_PER_LINE, DMACON_BPLEN, DMACON_DMAEN, NTSC_LINES,
         NTSC_LONG_COLORCLOCKS_PER_LINE, PAL_LINES, VHPOSR_LOOKAHEAD_CCK,
     };
+
+    #[test]
+    fn csy_pin_carries_blank_under_blanken_and_sync_otherwise() {
+        use super::{BEAMCON0_BLANKEN, BEAMCON0_VARCSYEN};
+
+        let mut agnus =
+            Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
+        agnus.write_hbstrt(0x10);
+        agnus.write_hbstop(0x30);
+        agnus.write_hsstrt(0x18);
+        agnus.write_hsstop(0x24);
+
+        // Hardwired sync on the pin: its pulse lies in the fixed blank.
+        agnus.write_beamcon0(BEAMCON0_PAL);
+        assert_eq!(agnus.csy_pin_blank_window(), None);
+        // BLANKEN: composite blank.
+        agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_BLANKEN);
+        assert_eq!(agnus.csy_pin_blank_window(), Some((0x10, 0x30)));
+        // VARCSYEN: the programmed sync pulse.
+        agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_VARCSYEN);
+        assert_eq!(agnus.csy_pin_blank_window(), Some((0x18, 0x24)));
+        // Both: active only where blank and sync overlap.
+        agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_BLANKEN | BEAMCON0_VARCSYEN);
+        assert_eq!(agnus.csy_pin_blank_window(), Some((0x18, 0x24)));
+        agnus.write_hsstrt(0x40);
+        agnus.write_hsstop(0x50);
+        assert_eq!(agnus.csy_pin_blank_window(), None);
+        // A degenerate blank window never asserts.
+        agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_BLANKEN);
+        agnus.write_hbstop(0x10);
+        assert_eq!(agnus.csy_pin_blank_window(), None);
+
+        // OCS Agnus has no programmable pin function at all.
+        let mut ocs = Agnus::with_video_standard(VideoStandard::Pal);
+        ocs.write_beamcon0(BEAMCON0_PAL | BEAMCON0_BLANKEN);
+        ocs.write_hbstrt(0x10);
+        ocs.write_hbstop(0x30);
+        assert_eq!(ocs.csy_pin_blank_window(), None);
+    }
+
+    #[test]
+    fn circular_window_overlap_follows_wraps_through_the_line_origin() {
+        use super::circular_window_overlap as overlap;
+
+        // Plain intervals.
+        assert_eq!(overlap((10, 30), (20, 40), 227), Some((20, 30)));
+        assert_eq!(overlap((10, 20), (20, 40), 227), None);
+        // One window wraps through the line origin.
+        assert_eq!(overlap((200, 20), (10, 40), 227), Some((10, 20)));
+        assert_eq!(overlap((200, 20), (190, 210), 227), Some((200, 210)));
+        // Both wrap: the overlap wraps too.
+        assert_eq!(overlap((200, 20), (210, 10), 227), Some((210, 10)));
+        // Two pieces: the longer one is reported.
+        assert_eq!(overlap((200, 100), (90, 205), 227), Some((90, 100)));
+    }
+
+    #[test]
+    fn blank_window_encloses_follows_wraps_through_the_origin() {
+        use super::blank_window_encloses as encloses;
+
+        // The AmigaOS DblNTSC retrace blank and its sync pulse.
+        assert!(encloses((1, 33), (11, 21)));
+        assert!(encloses((1, 33), (1, 33)));
+        assert!(!encloses((1, 33), (0, 21)));
+        assert!(!encloses((1, 33), (11, 34)));
+        // A blank wrapping through the origin covers a pulse on either side.
+        assert!(encloses((478, 22), (7, 14)));
+        assert!(encloses((120, 10), (122, 125)));
+        assert!(!encloses((120, 10), (5, 15)));
+        // A pulse spanning the unblanked middle is not covered.
+        assert!(!encloses((120, 10), (5, 125)));
+        // A slit elsewhere on the line.
+        assert!(!encloses((771, 773), (88, 168)));
+    }
 
     #[test]
     fn nudge_debt_carries_across_small_advances() {
@@ -1660,6 +2090,188 @@ mod tests {
         assert_eq!(agnus.read_vposr(), 0x8001);
     }
 
+    /// The frame deadline is a closed-form sum. It must equal a walk down
+    /// the remaining lines for every standard, field, line phase and
+    /// programmable total, since the bus arbiter schedules against it.
+    #[test]
+    fn cck_until_next_frame_equals_a_walk_down_the_remaining_lines() {
+        fn walk(agnus: &Agnus) -> u32 {
+            let mut cck = agnus.nudge_cck;
+            let mut hpos = agnus.hpos;
+            let mut vpos = agnus.vpos;
+            let mut lol = agnus.lol;
+            let frame_lines = agnus.current_frame_lines();
+            loop {
+                let line_cck = agnus.line_cck_for(lol);
+                cck = cck.saturating_add(line_cck.saturating_sub(hpos).max(1));
+                vpos += 1;
+                if agnus.long_line_toggles() {
+                    lol = !lol;
+                }
+                if vpos >= frame_lines {
+                    return cck;
+                }
+                hpos = 0;
+            }
+        }
+        let mut cases = 0;
+        for standard in [VideoStandard::Pal, VideoStandard::Ntsc] {
+            for revision in [AgnusRevision::Ocs, AgnusRevision::Ecs8372Rev4] {
+                for beamcon0 in [0, BEAMCON0_PAL, BEAMCON0_LOLDIS, BEAMCON0_VARBEAMEN] {
+                    for (lace, lof, lol) in [
+                        (false, false, false),
+                        (false, true, true),
+                        (true, false, true),
+                        (true, true, false),
+                    ] {
+                        let mut agnus = Agnus::with_video_standard_and_revision(standard, revision);
+                        agnus.write_htotal(0x71);
+                        agnus.write_vtotal(0x245);
+                        agnus.write_beamcon0(beamcon0);
+                        agnus.set_lace(lace);
+                        agnus.lof = lof;
+                        agnus.lol = lol;
+                        let lines = agnus.current_frame_lines();
+                        for vpos in [0, 1, 2, lines / 2, lines - 2, lines - 1, lines, lines + 3] {
+                            for hpos in [0, 1, 0x70, 0x71, 0xE2, 0xE3, 0xE4, 0x1FF] {
+                                for nudge in [0, 1] {
+                                    agnus.vpos = vpos;
+                                    agnus.hpos = hpos;
+                                    agnus.nudge_cck = nudge;
+                                    assert_eq!(
+                                        agnus.cck_until_next_frame(),
+                                        walk(&agnus),
+                                        "{standard:?} {revision:?} beamcon0={beamcon0:#x} \
+                                         lace={lace} lof={lof} lol={lol} v={vpos} h={hpos}"
+                                    );
+                                    cases += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 2 * 4 * 4 * 8 * 8 * 2);
+    }
+
+    /// A programmable scan can run past line 511. The ECS Agnus and Alice
+    /// carry the vertical counter to eleven bits, and VPOSR bits 2-0 read
+    /// V10-V8; OCS has a nine-bit counter and reads V8 alone.
+    #[test]
+    fn ecs_vposr_reads_v10_to_v8_of_a_tall_programmable_scan() {
+        for revision in [AgnusRevision::Ecs8372Rev4, AgnusRevision::AgaAlice] {
+            let mut agnus = Agnus::with_video_standard_and_revision(VideoStandard::Pal, revision);
+            agnus.write_vtotal(0x04FF);
+            agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_VARBEAMEN);
+            for (vpos, high) in [(0x0FF, 0), (0x100, 1), (0x200, 2), (0x3A5, 3), (0x4FF, 4)] {
+                agnus.vpos = vpos;
+                agnus.hpos = 0x40;
+                assert_eq!(
+                    agnus.read_vposr() & 0x0007,
+                    high,
+                    "{revision:?} line {vpos:#x}"
+                );
+                assert_eq!(agnus.read_vhposr() >> 8, (vpos & 0xFF) as u16);
+            }
+        }
+        let mut ocs = Agnus::with_video_standard(VideoStandard::Pal);
+        ocs.vpos = 0x100;
+        ocs.hpos = 0x40;
+        assert_eq!(ocs.read_vposr() & 0x0007, 1);
+    }
+
+    /// VPOSW loads V10-V8 on the eleven-bit counter and only V8 on OCS,
+    /// keeping the low byte VHPOSW owns.
+    #[test]
+    fn vposw_loads_v10_to_v8_on_ecs_and_v8_alone_on_ocs() {
+        let mut ecs =
+            Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
+        ecs.write_vtotal(0x07FF);
+        ecs.write_beamcon0(BEAMCON0_PAL | BEAMCON0_VARBEAMEN);
+        ecs.vpos = 0x0034;
+        ecs.write_vposw(0x8005);
+        assert_eq!(ecs.vpos, 0x0534);
+        assert!(ecs.lof);
+        ecs.write_vposw(0x0002);
+        assert_eq!(ecs.vpos, 0x0234);
+        assert!(!ecs.lof);
+
+        let mut ocs = Agnus::with_video_standard(VideoStandard::Pal);
+        ocs.vpos = 0x0034;
+        ocs.write_vposw(0x0006);
+        assert_eq!(ocs.vpos, 0x0034, "V9 and V10 do not exist on OCS");
+        ocs.write_vposw(0x0007);
+        assert_eq!(ocs.vpos, 0x0134);
+    }
+
+    /// SPRxCTL bit 6 (SV9) and bit 5 (EV9) are the tenth vertical start
+    /// and stop bits on the ECS Agnus and Alice; OCS has nine-bit
+    /// comparators and ignores them.
+    #[test]
+    fn sprite_control_words_carry_a_tenth_vertical_bit_on_ecs_only() {
+        use super::{sprite_vstart_from_words, sprite_vstop_from_ctl};
+        // Start line $234, stop line $2A0: SV9 | EV9 | EV7-EV0 = $A0,
+        // SV8 clear, EV8 clear.
+        let (pos, ctl) = (0x3440, 0xA060);
+        assert_eq!(sprite_vstart_from_words(pos, ctl, true), 0x234);
+        assert_eq!(sprite_vstop_from_ctl(ctl, true), 0x2A0);
+        assert_eq!(sprite_vstart_from_words(pos, ctl, false), 0x034);
+        assert_eq!(sprite_vstop_from_ctl(ctl, false), 0x0A0);
+        // All three start bits and all three stop bits together.
+        assert_eq!(sprite_vstart_from_words(0xFF00, 0x0044, true), 0x3FF);
+        assert_eq!(sprite_vstop_from_ctl(0xFF22, true), 0x3FF);
+        assert!(AgnusRevision::Ecs8372Rev4.sprite_v9());
+        assert!(AgnusRevision::Ecs8375.sprite_v9());
+        assert!(AgnusRevision::AgaAlice.sprite_v9());
+        assert!(!AgnusRevision::Ocs.sprite_v9());
+    }
+
+    /// A BEAMCON0 write reselects the standard but leaves the board strap
+    /// alone; the host selecting a standard moves the strap.
+    #[test]
+    fn beamcon0_pal_bit_does_not_move_the_board_standard() {
+        let mut agnus =
+            Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
+        assert_eq!(agnus.board_video_standard(), VideoStandard::Pal);
+        agnus.write_beamcon0(0);
+        assert_eq!(agnus.video_standard(), VideoStandard::Ntsc);
+        assert_eq!(agnus.board_video_standard(), VideoStandard::Pal);
+
+        agnus.set_video_standard(VideoStandard::Ntsc);
+        assert_eq!(agnus.board_video_standard(), VideoStandard::Ntsc);
+        agnus.write_beamcon0(BEAMCON0_PAL);
+        assert_eq!(agnus.video_standard(), VideoStandard::Pal);
+        assert_eq!(agnus.board_video_standard(), VideoStandard::Ntsc);
+    }
+
+    /// A VPOSW write clears the long-line flip-flop whatever bit 7 of the
+    /// written word says, on OCS and ECS alike.
+    #[test]
+    fn vposw_clears_the_long_line_flip_flop() {
+        for revision in [AgnusRevision::Ocs, AgnusRevision::Ecs8372Rev4] {
+            let mut ntsc = Agnus::with_video_standard_and_revision(VideoStandard::Ntsc, revision);
+            ntsc.advance_by_cck(COLORCLOCKS_PER_LINE);
+            assert!(ntsc.lol, "{revision:?}: second NTSC line is long");
+            ntsc.write_vposw(0x8080);
+            assert!(!ntsc.lol, "{revision:?}");
+            assert_eq!(ntsc.read_vposr() & 0x0080, 0);
+            // The alternation carries on from the cleared state.
+            ntsc.advance_by_cck(COLORCLOCKS_PER_LINE);
+            assert!(ntsc.lol, "{revision:?}");
+        }
+    }
+
+    /// The NTSC OCS parts (8361, 8370) identify themselves with bit 4 of
+    /// the ID field, the PAL ones (8367, 8371) with zero.
+    #[test]
+    fn ocs_ntsc_agnus_reports_chipset_id_10() {
+        let ntsc = Agnus::with_video_standard_and_revision(VideoStandard::Ntsc, AgnusRevision::Ocs);
+        assert_eq!(ntsc.read_vposr() & 0x7F00, 0x1000);
+        let pal = Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ocs);
+        assert_eq!(pal.read_vposr() & 0x7F00, 0x0000);
+    }
+
     #[test]
     fn ntsc_timing_has_shorter_frame_and_visible_long_line_state() {
         let mut agnus = Agnus::with_video_standard(VideoStandard::Ntsc);
@@ -1704,21 +2316,71 @@ mod tests {
     }
 
     #[test]
-    fn vposr_v8_bit_observes_line_start_increment_delay() {
+    fn vposr_v8_steps_two_reported_positions_into_the_line() {
         let mut agnus =
             Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
         agnus.vpos = 0xFF;
-        agnus.hpos = COLORCLOCKS_PER_LINE - 1;
+        agnus.hpos = COLORCLOCKS_PER_LINE - VHPOSR_LOOKAHEAD_CCK;
+
+        // V8 is the top bit of the counter VHPOSR shows in its high byte:
+        // it keeps the old line for reported positions 0 and 1 and steps
+        // at position 2, in the same colour clock as V7-V0.
+        assert_eq!(agnus.read_vhposr(), 0xFF00);
+        assert_eq!(agnus.read_vposr(), 0xA000);
+
+        agnus.advance_by_cck(1);
+        assert_eq!(agnus.read_vhposr(), 0xFF01);
+        assert_eq!(agnus.read_vposr(), 0xA000);
+
+        agnus.advance_by_cck(1);
+        assert_eq!(agnus.read_vhposr(), 0x0002);
+        assert_eq!(agnus.read_vposr(), 0xA001);
 
         agnus.advance_by_cck(1);
         assert_eq!(agnus.vpos, 0x100);
-        assert_eq!(agnus.read_vposr(), 0xA000);
-
-        agnus.advance_by_cck(1);
-        assert_eq!(agnus.read_vposr(), 0xA000);
-
-        agnus.advance_by_cck(1);
+        assert_eq!(agnus.read_vhposr(), 0x0003);
         assert_eq!(agnus.read_vposr(), 0xA001);
+    }
+
+    /// The nine-bit line number a program assembles from VPOSR's V8 and
+    /// VHPOSR's V7-V0, both read in the same colour clock.
+    fn reported_line(agnus: &Agnus) -> u32 {
+        (u32::from(agnus.read_vposr() & 1) << 8) | u32::from(agnus.read_vhposr() >> 8)
+    }
+
+    #[test]
+    fn vposr_v8_and_vhposr_line_byte_never_disagree() {
+        // V8 and V7-V0 are one counter. Walking the beam through a whole
+        // frame and into the next, the assembled line number only ever
+        // steps by one line or wraps from the last line to 0: it never
+        // pairs the low byte of one line with the V8 of another (which
+        // reads as line 0 at 255 -> 256 and as line 256 at the frame wrap).
+        for (standard, lines) in [
+            (VideoStandard::Pal, PAL_LINES),
+            (VideoStandard::Ntsc, NTSC_LINES),
+        ] {
+            let mut agnus =
+                Agnus::with_video_standard_and_revision(standard, AgnusRevision::Ecs8372Rev4);
+            let mut previous = reported_line(&agnus);
+            let mut wraps = 0;
+            for _ in 0..(lines + 40) * NTSC_LONG_COLORCLOCKS_PER_LINE {
+                agnus.advance_by_cck(1);
+                let line = reported_line(&agnus);
+                if line != previous {
+                    if line == 0 {
+                        assert!(
+                            previous >= lines - 1,
+                            "{standard:?}: wrapped to line 0 from {previous}"
+                        );
+                        wraps += 1;
+                    } else {
+                        assert_eq!(line, previous + 1, "{standard:?}: line step");
+                    }
+                    previous = line;
+                }
+            }
+            assert_eq!(wraps, 1, "{standard:?}: one frame wrap");
+        }
     }
 
     #[test]
@@ -1745,6 +2407,34 @@ mod tests {
 
         agnus.nudge_hpos();
         assert_eq!(agnus.cck_until_next_frame(), 8);
+    }
+
+    /// The JIT event horizon leans on this: it bounds a batch by the end of
+    /// the scanline and leaves the frame deadline out.
+    #[test]
+    fn frame_deadline_is_never_before_the_end_of_the_scanline() {
+        for standard in [VideoStandard::Pal, VideoStandard::Ntsc] {
+            let mut agnus = Agnus::with_video_standard(standard);
+            let lines = agnus.current_frame_lines();
+            for step in [1, 7, 113, 226, 227, 228, 5000, 70_000] {
+                for _ in 0..40 {
+                    agnus.advance_by_cck(step);
+                    let line = agnus.cck_until_line_ticks(1).unwrap();
+                    let frame = agnus.cck_until_next_frame();
+                    assert!(
+                        frame >= line,
+                        "{standard:?} v={} h={}",
+                        agnus.vpos,
+                        agnus.hpos
+                    );
+                    if agnus.vpos + 1 >= lines {
+                        assert_eq!(frame, line, "last line of the frame");
+                    }
+                    agnus.nudge_hpos();
+                    assert!(agnus.cck_until_next_frame() >= agnus.cck_until_line_ticks(1).unwrap());
+                }
+            }
+        }
     }
 
     #[test]
@@ -2103,6 +2793,101 @@ mod tests {
     }
 
     #[test]
+    fn ddfstop_before_ddfstrt_runs_to_the_hardwired_stop() {
+        // The stop comparator fires before the start, while no run is up,
+        // so the run DDFSTRT starts ends at the hardwired stop. A DDFSTOP
+        // past $FF aliases below the start through the register mask (the
+        // Aladdin AGA intro programs $0100 under a 64-bit fetch).
+        for (revision, ddfstop) in [
+            (AgnusRevision::AgaAlice, 0x0100),
+            (AgnusRevision::AgaAlice, 0x0010),
+            (AgnusRevision::Ecs8372Rev4, 0x0000),
+            (AgnusRevision::Ocs, 0x0030),
+        ] {
+            assert_eq!(
+                effective_bitplane_ddf_window(revision, 0x1200, 0x0038, ddfstop, false),
+                Some((0x0038, 0x00D8)),
+                "{revision:?} DDFSTOP {ddfstop:#06X}"
+            );
+        }
+        assert_eq!(
+            effective_bitplane_ddf_window(AgnusRevision::AgaAlice, 0x1200, 0x0038, 0x0100, true),
+            Some((0x0038, 0x00E0)),
+            "HARDDIS relaxes the stop the run ends at"
+        );
+        // Lo-res BPL64: six 64-pixel gulps, the same row the explicit $D8
+        // stop fetches, not a missing one.
+        for ddfstop in [0x00D8, 0x0100, 0x0010] {
+            assert_eq!(
+                bitplane_words_per_row(AgnusRevision::AgaAlice, 0x1200, 3, 0x0038, ddfstop, false),
+                24,
+                "DDFSTOP {ddfstop:#06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_ddf_window_matches_the_flop_walk_for_single_run_stops() {
+        // Wide-FMODE fetches take the value window; FMODE=0 fetches take
+        // the flop walk. Every stop the window claims to model as a single
+        // run must fetch the flop walk's steady-state word count. (An ECS
+        // or AGA DDFSTOP between $18 and DDFSTRT fetches two runs and is
+        // left out: see the TODO on `effective_bitplane_ddf_window`.)
+        use super::ddf_register_mask;
+        use crate::chipset::ddf_sequencer::{walk_static_line_into, DdfState, DDF_HARD_STOP_CCK};
+
+        const BPLCON0: u16 = 0x1200;
+        let single_run_stops: &[(u16, u16)] = &[
+            (0x0038, 0x00D0),
+            (0x0038, 0x00E0),
+            (0x0038, 0x0000),
+            (0x0038, 0x0010),
+            (0x0038, 0x0018),
+            (0x0038, 0x0100),
+            (0x0060, 0x0000),
+        ];
+        let ocs_only_stops: &[(u16, u16)] = &[(0x00B0, 0x0080), (0x0060, 0x0020), (0x0060, 0x0060)];
+        for (revision, ecs, aga) in [
+            (AgnusRevision::Ocs, false, false),
+            (AgnusRevision::Ecs8372Rev4, true, false),
+            (AgnusRevision::AgaAlice, true, true),
+        ] {
+            let stops = single_run_stops
+                .iter()
+                .chain(ocs_only_stops.iter().filter(|_| !ecs));
+            for &(ddfstrt, ddfstop) in stops {
+                let mask = ddf_register_mask(revision);
+                let mut state = DdfState {
+                    bpv: true,
+                    bmapen: true,
+                    bplcon0: BPLCON0,
+                    ..DdfState::default()
+                };
+                let mut words = 0usize;
+                // The third line carries the flops of a settled display.
+                for _ in 0..3 {
+                    words = 0;
+                    walk_static_line_into(
+                        aga,
+                        ecs,
+                        ddfstrt & mask,
+                        ddfstop & mask,
+                        DDF_HARD_STOP_CCK,
+                        COLORCLOCKS_PER_LINE as u16,
+                        &mut state,
+                        |fetch| words += usize::from(fetch.plane == 0),
+                    );
+                }
+                assert_eq!(
+                    bitplane_words_per_row(revision, BPLCON0, 0, ddfstrt, ddfstop, false),
+                    words,
+                    "{revision:?} DDFSTRT {ddfstrt:#06X} DDFSTOP {ddfstop:#06X}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn harddis_widens_effective_ddf_window() {
         // Without HARDDIS the stop is clamped to 0xD8; with it, to 0xE0.
         assert_eq!(
@@ -2229,23 +3014,104 @@ mod tests {
             Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
         a.write_vtotal(149); // 150-line frame
         a.write_beamcon0(BEAMCON0_PAL | BEAMCON0_VARBEAMEN);
-        a.set_lace(true);
-        a.update_interlace_long_frame(true);
-        // Programmable totals win over the lace short/long selection.
+        // Programmable totals replace the fixed PAL counts, interlaced or
+        // not: nothing here is 312 or 313 lines.
         assert_eq!(a.current_frame_lines(), 150);
+        a.set_lace(true);
+        assert_ne!(a.current_frame_lines(), PAL_LINES);
+        assert_ne!(a.current_frame_lines(), PAL_LINES - 1);
     }
 
+    /// An interlaced programmable scan alternates a short field of
+    /// VTOTAL + 1 lines with a long field of VTOTAL + 2, following the
+    /// long-field latch as the fixed standards do. Without LACE every
+    /// field is VTOTAL + 1 lines whatever the latch holds.
     #[test]
-    fn programmable_frame_does_not_toggle_long_line() {
+    fn interlaced_programmable_scan_adds_a_line_to_the_long_field() {
+        let mut a =
+            Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
+        a.write_htotal(0x81);
+        a.write_vtotal(0x23D);
+        a.write_beamcon0(BEAMCON0_PAL | BEAMCON0_VARBEAMEN);
+        assert!(a.lof, "the latch powers up set");
+        assert_eq!(a.current_frame_lines(), 0x23E, "no LACE: VTOTAL + 1");
+        assert_eq!(a.nominal_frame_lines(), 0x23E);
+
+        // The first laced field after a progressive display is short.
+        a.update_interlace_long_frame(true);
+        assert!(!a.lof);
+        assert_eq!(a.current_frame_lines(), 0x23E);
+        a.update_interlace_long_frame(true);
+        assert!(a.lof);
+        assert_eq!(a.current_frame_lines(), 0x23F, "long field: VTOTAL + 2");
+        assert_eq!(a.nominal_frame_lines(), 0x23F);
+        assert_eq!(a.nominal_frame_cck(), 574.5 * 130.0);
+
+        // The beam really runs that many lines before wrapping.
+        a.vpos = 0;
+        a.hpos = 0;
+        let tick = a.advance_by_cck(0x23E * 130);
+        assert_eq!(tick.new_frames, 0);
+        assert_eq!(a.vpos, 0x23E);
+        assert_eq!(a.read_vposr() & 0x0007, 2);
+        let tick = a.advance_by_cck(130);
+        assert_eq!(tick.new_frames, 1);
+        assert_eq!(a.vpos, 0);
+
+        // VPOSW can force the latch; the field length follows it.
+        a.write_vposw(0x0000);
+        assert_eq!(a.current_frame_lines(), 0x23E);
+        a.write_vposw(0x8000);
+        assert_eq!(a.current_frame_lines(), 0x23F);
+
+        // Leaving interlace with the latch set goes back to VTOTAL + 1.
+        a.update_interlace_long_frame(false);
+        assert!(a.lof);
+        assert_eq!(a.current_frame_lines(), 0x23E);
+    }
+
+    /// VARBEAMEN does not stop the long/short line toggle. With the PAL
+    /// bit and LOLDIS both clear the lines of a programmable scan
+    /// alternate HTOTAL + 1 and HTOTAL + 2 colour clocks; LOLDIS or the
+    /// PAL bit pins them at HTOTAL + 1.
+    #[test]
+    fn programmable_scan_toggles_long_lines_until_loldis_or_pal() {
         let mut a = Agnus::with_video_standard_and_revision(
             VideoStandard::Ntsc,
             AgnusRevision::Ecs8372Rev4,
         );
-        a.write_htotal(140); // programmable line length 141
-        a.write_beamcon0(BEAMCON0_VARBEAMEN); // NTSC + programmable beam
+        a.write_htotal(140); // short line: 141 colour clocks
+        a.write_vtotal(399);
+        a.write_beamcon0(BEAMCON0_VARBEAMEN); // PAL and LOLDIS clear
+        assert!(a.long_line_toggles());
+        assert!(!a.lol);
         assert_eq!(a.current_line_cck(), 141);
+        a.advance_by_cck(141);
+        assert_eq!((a.vpos, a.hpos), (1, 0));
+        assert!(a.lol);
+        assert_eq!(a.current_line_cck(), 142, "long line: HTOTAL + 2");
+        a.advance_by_cck(142);
+        assert_eq!((a.vpos, a.hpos), (2, 0));
+        assert!(!a.lol);
+        assert_eq!(a.read_vposr() & 0x0080, 0);
+
+        // The line-start deadline counts both lengths: two short lines
+        // and one long line from the start of line 2 to line 5.
+        assert_eq!(a.cck_until_line_start(5), Some(141 + 142 + 141));
+        // Mean field length for the refresh rate: 400 lines of 141.5.
+        assert_eq!(a.nominal_frame_cck(), 400.0 * 141.5);
+
+        a.write_beamcon0(BEAMCON0_VARBEAMEN | BEAMCON0_LOLDIS);
         assert!(!a.long_line_toggles());
         a.advance_by_cck(141 * 3);
+        assert_eq!(a.vpos, 5);
+        assert!(!a.lol);
+        assert_eq!(a.current_line_cck(), 141);
+
+        a.write_beamcon0(BEAMCON0_VARBEAMEN | BEAMCON0_PAL);
+        assert!(!a.long_line_toggles());
+        a.advance_by_cck(141 * 3);
+        assert_eq!(a.vpos, 8);
         assert_eq!(a.current_line_cck(), 141);
     }
 
@@ -2513,14 +3379,14 @@ mod tests {
     }
 
     #[test]
-    fn ecs_lpendis_suppresses_light_pen_latch() {
+    fn ecs_lpendis_reads_the_running_counters_past_a_pen_pulse() {
         let mut agnus =
             Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
         agnus.set_lpen(true);
         agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_LPENDIS);
         agnus.advance_by_cck(10 * COLORCLOCKS_PER_LINE + 0x30);
         agnus.trigger_light_pen();
-        // No latch: reads stay live.
+        // The latched value is ignored: reads stay live.
         assert_eq!(
             agnus.read_vhposr(),
             (10 << 8) | (0x30 + VHPOSR_LOOKAHEAD_CCK as u16)
@@ -2530,6 +3396,47 @@ mod tests {
             agnus.read_vhposr(),
             (10 << 8) | (0x32 + VHPOSR_LOOKAHEAD_CCK as u16)
         );
+        // LPENDIS selects the readback only. The pulse was latched
+        // underneath and shows as soon as the bit is cleared.
+        agnus.write_beamcon0(BEAMCON0_PAL);
+        assert_eq!(agnus.read_vhposr(), (10 << 8) | 0x30);
+    }
+
+    /// With LPEN set and no pen pulse the latch freezes at the end of each
+    /// field, and a position latched before LPENDIS was set is still held.
+    /// Neither may reach the position registers while LPENDIS is set: they
+    /// read the running beam, on both VPOSR and VHPOSR.
+    #[test]
+    fn ecs_lpendis_reads_the_running_counters_past_a_held_latch() {
+        let mut agnus =
+            Agnus::with_video_standard_and_revision(VideoStandard::Pal, AgnusRevision::Ecs8372Rev4);
+        agnus.set_lpen(true);
+        // A whole field with no pulse: the end-of-field position is held.
+        agnus.advance_by_cck(PAL_LINES * COLORCLOCKS_PER_LINE + 0x20);
+        let held = agnus.read_vhposr();
+        assert_eq!(held >> 8, ((PAL_LINES - 1) & 0xFF) as u16);
+        assert_eq!(agnus.read_vposr() & 0x0001, 1);
+
+        agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_LPENDIS);
+        assert_eq!(
+            agnus.read_vhposr(),
+            0x20 + VHPOSR_LOOKAHEAD_CCK as u16,
+            "line 0 of the running beam"
+        );
+        assert_eq!(agnus.read_vposr() & 0x0001, 0);
+        agnus.advance_by_cck(3 * COLORCLOCKS_PER_LINE);
+        assert_eq!(
+            agnus.read_vhposr(),
+            (3 << 8) | (0x20 + VHPOSR_LOOKAHEAD_CCK as u16)
+        );
+
+        // OCS has no BEAMCON0: the same write changes nothing there.
+        let mut ocs = Agnus::with_video_standard(VideoStandard::Pal);
+        ocs.set_lpen(true);
+        ocs.advance_by_cck(PAL_LINES * COLORCLOCKS_PER_LINE + 0x20);
+        let held = ocs.read_vhposr();
+        ocs.write_beamcon0(BEAMCON0_PAL | BEAMCON0_LPENDIS);
+        assert_eq!(ocs.read_vhposr(), held);
     }
 
     #[test]

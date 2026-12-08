@@ -84,6 +84,16 @@ pub(crate) struct ChunkSpec {
 //   META v1: added (in the clear, after DESC) with the thumbnail, emulated
 //     and wall-clock times, machine summary, and media names. Older
 //     states simply lack it.
+//   CIAA, CIAB v2: corrected pulse-output semantics. v1 payloads are
+//     upgraded by `migrate_cia_pulse_v1`.
+//   CIAA, CIAB v3: the serial input shift register (`sdr_shift_in`) is
+//     separate from SDR, which now holds only complete bytes. v2 payloads
+//     are upgraded by `migrate_cia_sdr_v2`.
+//   BROM v1: the identities of the built-in board firmware the machine
+//     maps (`board_rom`), added after DCAC (additive: a state without it
+//     loads unchecked, with a warning).
+//   FLOP v2: a track with no recording turns noise under the head instead
+//     of nothing. v1 payloads are upgraded by `migrate_floppy_unformatted_v1`.
 
 const fn value(tag: &[u8; 4], version: u32, name: &'static str) -> ChunkSpec {
     ChunkSpec {
@@ -127,15 +137,28 @@ pub(crate) const CPU: ChunkSpec = value(b"CPU ", 1, "CPU core");
 pub(crate) const MACH: ChunkSpec = value(b"MACH", 1, "machine runtime");
 pub(crate) const ICAC: ChunkSpec = value(b"ICAC", 1, "instruction cache");
 pub(crate) const DCAC: ChunkSpec = value(b"DCAC", 1, "data cache");
+/// The identities of the built-in board firmware the machine maps
+/// (`board_rom::BoardRoms`). Written ahead of the `Bus` chunks so that, in
+/// that order, a load refuses different firmware before any board is
+/// rebuilt; the reader accepts any order and still refuses it before the
+/// machine is touched. Absent from states written before it existed,
+/// which load without the check.
+pub(crate) const BROM: ChunkSpec = ChunkSpec {
+    tag: *b"BROM",
+    version: 1,
+    name: "built-in board firmware",
+    payload: Payload::Value,
+    required: false,
+};
 pub(crate) const MEM: ChunkSpec = bus(b"MEM ", 1, "memory", &["mem", "ram_init"], true);
-pub(crate) const CIAA: ChunkSpec = bus(b"CIAA", 2, "CIA-A", &["cia_a"], true);
-pub(crate) const CIAB: ChunkSpec = bus(b"CIAB", 2, "CIA-B", &["cia_b"], true);
+pub(crate) const CIAA: ChunkSpec = bus(b"CIAA", 3, "CIA-A", &["cia_a"], true);
+pub(crate) const CIAB: ChunkSpec = bus(b"CIAB", 3, "CIA-B", &["cia_b"], true);
 pub(crate) const PAUL: ChunkSpec = bus(b"PAUL", 1, "Paula", &["paula"], true);
 pub(crate) const AGNS: ChunkSpec = bus(b"AGNS", 1, "Agnus", &["agnus"], true);
 pub(crate) const COPR: ChunkSpec = bus(b"COPR", 1, "Copper", &["copper"], true);
 pub(crate) const DENI: ChunkSpec = bus(b"DENI", 1, "Denise", &["denise", "denise_revision"], true);
 pub(crate) const BLIT: ChunkSpec = bus(b"BLIT", 1, "blitter", &["blitter"], true);
-pub(crate) const FLOP: ChunkSpec = bus(b"FLOP", 1, "floppy controller", &["floppy"], true);
+pub(crate) const FLOP: ChunkSpec = bus(b"FLOP", 2, "floppy controller", &["floppy"], true);
 pub(crate) const RTC: ChunkSpec = bus(b"RTC ", 1, "real-time clock", &["rtc", "rtc_present"], true);
 pub(crate) const GAYL: ChunkSpec = bus(b"GAYL", 1, "Gayle", &["gayle"], false);
 /// The card in Gayle's PCMCIA slot. Absent from states written before the
@@ -152,7 +175,8 @@ pub(crate) const UAEL: ChunkSpec = bus(b"UAEL", 1, "uaelib trap", &["uaelib"], f
 pub(crate) const CART: ChunkSpec = bus(b"CART", 1, "freezer cartridge", &["cartridge"], false);
 pub(crate) const AKIK: ChunkSpec = bus(b"AKIK", 1, "Akiko", &["akiko"], false);
 pub(crate) const CDTV: ChunkSpec = bus(b"CDTV", 1, "CDTV controller", &["cdtv"], false);
-pub(crate) const ZORR: ChunkSpec = bus(b"ZORR", 1, "expansion boards", &["devices"], true);
+pub(crate) const ZORR: ChunkSpec =
+    bus(b"ZORR", 2, "expansion boards", &["devices", "buster"], true);
 pub(crate) const KEYB: ChunkSpec = bus(b"KEYB", 1, "keyboard", &["keyboard"], true);
 pub(crate) const INPT: ChunkSpec = bus(b"INPT", 1, "controller ports", &["input"], true);
 /// Everything else on the `Bus`: DMA arbitration, interrupt latches, beam
@@ -170,8 +194,8 @@ pub(crate) const BUS: ChunkSpec = ChunkSpec {
 /// chunks, then the body, whose `Bus` chunks follow the order of their
 /// fields in `Bus`, which is what lets them stream.
 pub(crate) const CHUNKS: &[ChunkSpec] = &[
-    DESC, META, CPU, MACH, ICAC, DCAC, MEM, CIAA, CIAB, PAUL, AGNS, COPR, DENI, BLIT, FLOP, RTC,
-    GAYL, PCMC, MOBO, UAEL, CART, AKIK, CDTV, ZORR, KEYB, INPT, BUS,
+    DESC, META, CPU, MACH, ICAC, DCAC, BROM, MEM, CIAA, CIAB, PAUL, AGNS, COPR, DENI, BLIT, FLOP,
+    RTC, GAYL, PCMC, MOBO, UAEL, CART, AKIK, CDTV, ZORR, KEYB, INPT, BUS,
 ];
 
 /// The chunks written in the clear ahead of the zlib stream, in file
@@ -679,6 +703,14 @@ pub(crate) struct Migration {
 /// previous version keep loading.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
+        tag: ZORR.tag,
+        from: 1,
+        // A v1 board finished all ready transfers within its register
+        // access. Serde defaults its script to idle and its arbiter to
+        // absent, preserving that machine's DMA behavior on resume.
+        apply: |_| Ok(()),
+    },
+    Migration {
         tag: CIAA.tag,
         from: 1,
         apply: migrate_cia_pulse_v1,
@@ -688,7 +720,97 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         from: 1,
         apply: migrate_cia_pulse_v1,
     },
+    Migration {
+        tag: CIAA.tag,
+        from: 2,
+        apply: migrate_cia_sdr_v2,
+    },
+    Migration {
+        tag: CIAB.tag,
+        from: 2,
+        apply: migrate_cia_sdr_v2,
+    },
+    Migration {
+        tag: FLOP.tag,
+        from: 1,
+        apply: migrate_floppy_unformatted_v1,
+    },
 ];
+
+/// Drop a v1 drive's cached track when it holds no revolution. Version 1
+/// cached a track with no recording (past the end of a short image, an
+/// unformatted slot of an extended ADF) as nothing at all; version 2 turns
+/// noise there, and only builds it when the track is fetched. The cache is
+/// derived from the inserted image, so dropping it makes the next tick
+/// fetch the track again, as noise. A drive with no image keeps its state.
+fn migrate_floppy_unformatted_v1(value: &mut rmpv::Value) -> Result<()> {
+    fn field<'a>(entries: &'a [(rmpv::Value, rmpv::Value)], name: &str) -> Option<&'a rmpv::Value> {
+        entries
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(name))
+            .map(|(_, v)| v)
+    }
+    let rmpv::Value::Map(entries) = value else {
+        bail!("FLOP v1 payload is not a map")
+    };
+    let Some((_, rmpv::Value::Map(controller))) = entries
+        .iter_mut()
+        .find(|(k, _)| k.as_str() == Some("floppy"))
+    else {
+        bail!("FLOP v1 floppy controller missing")
+    };
+    let Some((_, rmpv::Value::Array(drives))) = controller
+        .iter_mut()
+        .find(|(k, _)| k.as_str() == Some("drives"))
+    else {
+        bail!("FLOP v1 drives missing")
+    };
+    for drive in drives {
+        let rmpv::Value::Map(fields) = drive else {
+            bail!("FLOP v1 drive is not a map")
+        };
+        let has_image = field(fields, "image").is_some_and(|image| !image.is_nil());
+        let no_revolution = field(fields, "cached")
+            .and_then(rmpv::Value::as_map)
+            .and_then(|cached| field(cached, "revs"))
+            .and_then(rmpv::Value::as_array)
+            .is_some_and(Vec::is_empty);
+        if has_image && no_revolution {
+            fields.retain(|(k, _)| k.as_str() != Some("cached_track"));
+            fields.push(("cached_track".into(), rmpv::Value::Nil));
+        }
+    }
+    Ok(())
+}
+
+/// Split a v2 SDR into SDR and the input shift register. Version 2
+/// shifted serial input straight into SDR, so mid-byte it holds the bits
+/// received so far, under the low bits of the previous byte; the high bits
+/// of that byte are already gone and cannot be rebuilt. The bits move to
+/// the shift register, so the byte completes as it would have, and SDR
+/// keeps the saved value, which software could already read at the save
+/// point, until the eighth edge loads the whole byte. Between bytes the
+/// shift register's contents are shifted out before the next byte
+/// completes, so copying SDR there is harmless.
+fn migrate_cia_sdr_v2(value: &mut rmpv::Value) -> Result<()> {
+    let rmpv::Value::Map(entries) = value else {
+        bail!("CIA v2 payload is not a map")
+    };
+    if let Some((_, cia)) = entries
+        .iter_mut()
+        .find(|(k, _)| matches!(k.as_str(), Some("cia_a" | "cia_b")))
+    {
+        return migrate_cia_sdr_v2(cia);
+    }
+    let sdr = entries
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("sdr"))
+        .and_then(|(_, v)| v.as_u64())
+        .context("CIA v2 sdr missing")?;
+    entries.retain(|(k, _)| k.as_str() != Some("sdr_shift_in"));
+    entries.push(("sdr_shift_in".into(), sdr.into()));
+    Ok(())
+}
 
 /// Preserve the saved physical PB level on load. Version 1 stored the
 /// active-low pulse in output_high; version 2 has a separate active-high mux.
@@ -775,7 +897,72 @@ pub(crate) fn upgrade(
 #[cfg(test)]
 mod cia_migration_tests {
     use super::*;
-    use crate::chipset::cia::{Cia, Which, REG_CRA, REG_CRB};
+    use crate::chipset::cia::{Cia, Which, REG_CRA, REG_CRB, REG_SDR};
+
+    /// Encode `cia` as a Bus chunk payload, letting `edit` turn the device
+    /// map into an older version's shape first.
+    fn old_payload(
+        cia: &Cia,
+        which: Which,
+        edit: impl FnOnce(&mut Vec<(rmpv::Value, rmpv::Value)>),
+    ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        encode(cia, &mut bytes)?;
+        let mut value = rmpv::decode::read_value(&mut bytes.as_slice())?;
+        let rmpv::Value::Map(ref mut entries) = value else {
+            unreachable!()
+        };
+        edit(entries);
+        let field = if which == Which::A { "cia_a" } else { "cia_b" };
+        let mut old = Vec::new();
+        rmpv::encode::write_value(&mut old, &rmpv::Value::Map(vec![(field.into(), value)]))?;
+        Ok(old)
+    }
+
+    /// Decode the device out of an upgraded Bus chunk payload.
+    fn restore(payload: &[u8]) -> Result<Cia> {
+        let wrapped = rmpv::decode::read_value(&mut &payload[..])?;
+        let rmpv::Value::Map(entries) = wrapped else {
+            unreachable!()
+        };
+        let mut device = Vec::new();
+        rmpv::encode::write_value(&mut device, &entries[0].1)?;
+        decode(&device)
+    }
+
+    #[test]
+    fn cia_v2_mid_byte_serial_input_completes_the_byte() -> Result<()> {
+        // A v2 state saved two CNT edges into $56, behind a complete $57,
+        // holds ($57 << 2) | %01 = $5D in SDR and has no shift register.
+        for which in [Which::A, Which::B] {
+            let mut cia = Cia::new(which);
+            for i in (0..8).rev() {
+                cia.shift_sdr_input_bit(0x57 >> i & 1 != 0);
+            }
+            for i in [7, 6] {
+                cia.shift_sdr_input_bit(0x56 >> i & 1 != 0);
+            }
+            let old = old_payload(&cia, which, |entries| {
+                entries.retain(|(k, _)| k.as_str() != Some("sdr_shift_in"));
+                entries
+                    .iter_mut()
+                    .find(|(k, _)| k.as_str() == Some("sdr"))
+                    .unwrap()
+                    .1 = 0x5Du8.into();
+            })?;
+            let spec = if which == Which::A { &CIAA } else { &CIAB };
+            let mut restored = restore(&upgrade(spec, 2, old, MIGRATIONS)?)?;
+            // SDR shows the saved value until the byte completes, never a
+            // new partial byte, then the whole byte.
+            for i in (1..6).rev() {
+                restored.shift_sdr_input_bit(0x56 >> i & 1 != 0);
+                assert_eq!(restored.read(REG_SDR), 0x5D);
+            }
+            restored.shift_sdr_input_bit(false);
+            assert_eq!(restored.read(REG_SDR), 0x56);
+        }
+        Ok(())
+    }
 
     #[test]
     fn cia_v1_pulse_migration_preserves_saved_pin_then_expires() -> Result<()> {

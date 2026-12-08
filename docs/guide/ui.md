@@ -11,7 +11,7 @@ status line so the settings can be corrected. Command-line syntax errors
 and headless captures, benchmarks, debugger servers, and listing commands
 report to stderr without opening a dialog; their exit statuses are unchanged.
 
-The display defaults to buffered, synchronised presentation (strict FIFO
+The display defaults to buffered, synchronized presentation (strict FIFO
 vsync) on all desktop platforms. **Video Settings -> VSync** changes this
 immediately; it is also in the configuration screen's **A/V & Emu -> Display**
 category and saved as `[display] vsync`. PAL output is roughly 50 Hz, so
@@ -38,9 +38,9 @@ the performance overlay, whose FPS measures emulated frames.
 On Windows, if the default graphics backend selects a CPU software renderer,
 Copperline tries OpenGL and uses it when its adapter is not reported as a CPU
 renderer. This avoids a slow software DirectX path on systems with accelerated
-OpenGL, including some virtual machines. If OpenGL cannot initialise or also
+OpenGL, including some virtual machines. If OpenGL cannot initialize or also
 selects a CPU renderer, Copperline rebuilds the renderer using the original
-backend. If that also fails to initialise, it reports the startup error.
+backend. If that also fails to initialize, it reports the startup error.
 Setting `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` disables this automatic fallback
 so explicit selections still apply. The startup log records any switch.
 
@@ -57,7 +57,7 @@ The app shortcut modifier is `Cmd` on macOS and `Alt` on Linux/Windows.
 | `Cmd+R` | `Alt+R` | Start / stop a video-with-audio recording (below) |
 | `Cmd+Shift+R` | `Alt+Shift+R` | Start / stop an input recording (below) |
 | `Cmd+Shift+V` | `Alt+Shift+V` | Paste as keystrokes: type the host clipboard's text on the emulated keyboard (also *Input Settings -> Paste as Keystrokes*) |
-| `Cmd+Shift+G` | `Alt+Shift+G` | Save the last few seconds of the display as an animated GIF (`copperline-clip-<YYYYMMDDHHmmSS>.gif` in the [recordings folder](#where-files-go); see [Saving a GIF clip](#saving-a-gif-clip)) |
+| `Cmd+Shift+G` | `Alt+Shift+G` | Save the last few seconds of the display as an animated GIF or APNG (`copperline-clip-<YYYYMMDDHHmmSS>.gif` or `.png` in the [recordings folder](#where-files-go); see [Saving a GIF clip](#saving-a-gif-clip)) |
 | `Cmd+Shift+S` | `Alt+Shift+S` | Save a state (`copperline-state-<YYYYMMDDHHmmSS>.clstate` in the [states folder](#where-files-go)) |
 | `Cmd+Shift+L` | `Alt+Shift+L` | Open the [Load State browser](#load-state-browser) |
 | `Cmd+1`..`Cmd+9`, `Cmd+0` | `Alt+1`..`Alt+9`, `Alt+0` | Quick-save to numbered slot 1-10 |
@@ -65,7 +65,7 @@ The app shortcut modifier is `Cmd` on macOS and `Alt` on Linux/Windows.
 | `Cmd+D` | `Alt+D` | Swap the first drive with a queued playlist to its next disk |
 | `Cmd+G` | `Alt+G` | Capture / release the host mouse (clicking the display also captures) |
 | `Cmd+B` | `Alt+B` | Toggle the [Debug layout](../debugger/window) |
-| `Cmd+Shift+B` | `Alt+Shift+B` | Press the freezer cartridge's button: enter the HRTMon monitor (`[cartridge] model`, see [Configuration](configuration.md#freezer-cartridge)) |
+| `Cmd+Shift+B` | `Alt+Shift+B` | Press the freezer cartridge's button: enter its monitor (`[cartridge] model`, see [Configuration](configuration.md#freezer-cartridge)) |
 | `Cmd+K` | `Alt+K` | Toggle the [Console](../debugger/console) in Debug layout |
 | `Cmd+J` | `Alt+J` | Toggle joystick input mode: gamepad / keyboard (also the status-bar icon) |
 | `Cmd+M` | `Alt+M` | Turn the monitor bezel off, or back on to the chosen front (*Video Settings -> Monitor Bezel* picks it; `[display] bezel` sets the start-up value) |
@@ -98,6 +98,15 @@ keyboard hardware directly works too. `Ctrl+Amiga+Amiga` runs the
 authentic reset protocol (reset warning, then KCLK held low), so the
 reboot lands a fraction of a second after the chord, as on real hardware.
 
+A reset does not let go of anything the hand is holding: mouse buttons,
+joystick directions and fire buttons held down through
+`Ctrl+Amiga+Amiga` stay held as the machine comes back up. Holding both
+mouse buttons through the chord therefore opens Kickstart 2.0+'s *Early
+Startup Control* (the boot menu), as on a real Amiga. With the default
+`mouse_capture = "click"`, the click that captures the mouse is not
+passed to the Amiga, so capture the mouse first and then hold the
+buttons (see [Mouse capture](configuration.md#mouse-capture)).
+
 During a netplay session only a few of these shortcuts apply; see
 [Netplay controls](netplay.md#netplay-controls).
 
@@ -108,8 +117,8 @@ Everything the mouse can reach in the launcher, the menu, the status bar
 and the overlay panels can be reached with the arrow keys or a
 controller.
 
-The arrows move the focus, which lights the control it is on. Return (or
-the pad's fire button) works it; `Esc` (or the pad's second button) steps
+The arrows move the focus, which lights the control it is on. Return or
+Space (or the pad's fire button) works it; `Esc` (or the pad's second button) steps
 back out -- out of an open setting, then the page, then the surface.
 Left and right move along the row, up and down to the row above or below;
 at the edge of a surface the focus stays where it is. Controls that
@@ -126,6 +135,13 @@ cannot be pressed are skipped.
 Lists -- the games, the favourites, the host's disks -- are walked with
 up and down, which move the list's own selection and scroll it. Right
 steps to the tick beside a row and then out of the list; left leaves it.
+The Boot Priority drives scroll the same way: stepping past the last
+drive in view brings the next one in.
+
+While a text box is open for typing it takes the editing keys a host text
+field does: the arrows and Home/End move the caret, Shift selects, and the
+host's copy, cut and paste shortcuts work. Return or Tab keeps what was
+typed, `Esc` throws it away.
 
 Stepping down off the foot of a surface reaches the status bar, and up
 returns. Left out of a settings page returns to the category button that
@@ -154,7 +170,9 @@ The status bar is a 44-pixel strip below the display. `Cmd+Shift+F` /
 `Alt+Shift+F` or *Video Settings -> Status Bar* hides it entirely. From
 left to right it holds:
 
-- **LED block.** PWR and FDD always. A green HDD activity LED appears on
+- **LED block.** PWR and FDD always. The FDD LED lights while any
+  drive's motor is running; each drive's own LED is on its disk button
+  (below). A green HDD activity LED appears on
   machines with a hard-disk controller (Gayle or A4000 IDE, a SCSI
   adapter, a Lide board, or the SF2000 SD controller) or a host-folder
   filesystem mount (`[[filesys]]`), and lights while either is accessed.
@@ -180,7 +198,11 @@ left to right it holds:
   (marked with the drive number) that opens a file dialog -- multi-select
   several images to queue a swap playlist for that drive -- plus a swap
   button that cycles to the next queued disk and an eject button. Swap and
-  eject grey out when there is nothing to swap to or eject. With three or
+  eject grey out when there is nothing to swap to or eject. The label on
+  the disk button is that drive's activity LED: it turns the FDD LED's
+  amber while the drive's motor runs, as a real drive's LED does, so it
+  stays lit for the seconds trackdisk.device leaves a motor on after an
+  access and two drives light together during a disk copy. With three or
   four drives the clusters stack two-up. A bay driving a physical floppy drive
   keeps its numbered disk button, so you can see the drive is there, but
   loading, swapping and ejecting do nothing for it -- the disk is in a real
@@ -189,6 +211,10 @@ left to right it holds:
   CD-ROM unit): a CD button that loads (or swaps) a CD image
   (`.cue`/`.iso`/`.nrg`/`.chd`) with the proper media-change notification, and a
   CD eject button. These do not appear on machines without a CD drive.
+- **CCP tag** (left of the keyboard toggle): the letters `CCP` show while a
+  [control-protocol](../debugger/control.md) or [GDB](../debugger/gdb.md)
+  client is connected, so a machine that pauses or steps by itself is
+  explained.
 - **Keyboard toggle** (just left of the joystick toggle): a small keyboard
   icon, lit while the on-screen Amiga keyboard is up. Click it to show or
   hide it (see [](#on-screen-keyboard)).
@@ -204,7 +230,7 @@ left to right it holds:
 - **Camera button**: saves a screenshot (same as `Cmd+S` on macOS or
   `Alt+S` on Linux/Windows).
 - **Pause / power / reboot buttons.** Pause freezes emulation while staying
-  powered; power cold-boots (reinitialising RAM with the Memory page's
+  powered; power cold-boots (reinitializing RAM with the Memory page's
   Power-on fill policy) or powers off back to the test screen; reboot is a
   warm reset.
 
@@ -305,7 +331,35 @@ and video recordings exclude it. Disabling
 
 ## Drag and drop
 
-Disk images can be dropped anywhere on the emulator window:
+```{figure} ../images/ui-preview-drop-zones.png
+:alt: The drop overlay split into an Insert disk zone above and a lit Insert and reset zone below
+:width: 80%
+
+While a file is dragged over the window the display splits into two
+zones, and the one a drop would land in is lit.
+```
+
+Disk images can be dropped anywhere on the emulator window. While a file
+is dragged over it, the display splits into two zones and lights the one
+under the pointer:
+
+- **Insert disk** (the top half) inserts the disk as described below.
+- **Insert and reset** (the bottom half) puts a floppy image in DF0: (a CD
+  image in the CD drive) and then power-cycles the machine, as pressing
+  the power button off and on would, so it boots from the new disk. A
+  machine that is switched off is switched on. If any of the dropped disks
+  fails to load, the machine is left running.
+
+A floppy image can also be dropped on a drive's buttons in the status bar
+to go straight into that drive, with no chooser. The zones are not offered
+during netplay, while input is being recorded (a recorded script cannot
+express the reset), or on a machine with neither a DF0: that takes images
+nor a CD drive; then a single hint covers the display and every drop
+inserts. When DF0: is a physical drive (`[floppy.df0] bridge`), the reset
+zone takes only a CD image. In the debugger layout only a drop on the
+display's own pane picks a zone; one over the debugger's panels inserts.
+
+What a drop does depends on the kind of file:
 
 - **Floppy images** (ADF/ADZ/DMS/IPF/SCP, plain or gzip packed, plus
   ZIP-packed ADF): with one connected drive the disk is inserted
@@ -322,7 +376,8 @@ Disk images can be dropped anywhere on the emulator window:
   is a hard-disk image and is treated as such below.
 - **WHDLoad packages** (`.lha`, `.lzh`, `.zip`, or a bare `.slave`) reboot
   the machine straight into the game through the
-  [WHDLoad booter](whdload.md), keeping any explicit machine choices.
+  [WHDLoad booter](whdload.md), keeping any explicit machine choices,
+  whichever zone they are dropped on.
   A ZIP containing a `.slave` or `.slav` file takes this path even if it
   also contains disk images.
   Dropped on the configuration screen they fill the **WHDLoad** page's
@@ -335,10 +390,14 @@ Disk images can be dropped anywhere on the emulator window:
 During a [netplay](netplay.md) session only the host can drop disks, and
 only floppy images; they go to the first connected drive.
 
-The chooser opens after the drop rather than offering per-drive drop
-targets because the windowing layer reports file drops without a cursor
-position. Drops are not delivered at all under native Wayland (X11 and
-XWayland work).
+The windowing layer reports file drops without a cursor position, so
+Copperline asks the host where the pointer is while a drag is over the
+window: the window's mouse location on macOS, the cursor position on
+Windows, and `XQueryPointer` on X11. Under native Wayland that layer
+reports no drops at all, so Copperline takes them from the compositor
+itself, whose drag events carry the position. It accepts a dragged list
+of files (`text/uri-list`) as a copy, never as a move, so the file manager
+keeps the files; non-file URLs and files on another host are ignored.
 
 ## Menu, tool windows, and overlay panels
 
@@ -387,8 +446,9 @@ the next launch: Copperline writes it into the
 [saved default](#machine-configuration-screen) configuration as soon as it
 changes, creating that file if there is none yet. This covers the controller
 ports, the joystick input mode, autofire, mouse sensitivity, rewind, run
-ahead, the warp limit, floppy speed, clipboard sharing, and the Video and
-Audio settings (framing, aspect, scaling, shader and strength, tint, bezel,
+ahead, the warp limit, floppy speed, clipboard sharing, the video
+recording format, and the Video and Audio settings (framing, aspect, scaling,
+auto-crop, shader and strength, tint, bezel,
 screen centring, fullscreen, the status bar, the performance overlay, VSync,
 menu size, audio output and filter). Only the settings you change are
 written, so a value that comes from the machine profile -- the CD32 pad in a
@@ -429,8 +489,8 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
   The analyzer inspects captured chip-bus activity and registered resources;
   the [Console](../debugger/console) provides the command line (`Cmd+K` / `Alt+K`
   opens it directly).
-- **Freeze (HRTMon)** (also `Cmd+Shift+B` / `Alt+Shift+B`): presses the
-  freezer cartridge's button, so the machine runs on into the HRTMon
+- **Freeze (HRTMon)** or **Freeze (DeMoN II)** (also `Cmd+Shift+B` / `Alt+Shift+B`): presses the
+  freezer cartridge's button, so the machine runs on into the cartridge
   monitor on its own screen; the monitor's `x` command returns to the
   program. Greyed out unless a cartridge is fitted (`[cartridge] model`,
   or the configuration screen's *Freezer cartridge* row); see
@@ -484,21 +544,27 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
 ### Video Settings
 
 - **Menu Size**: 1x or 2x, described above.
-- **Framing**: **TV** keeps the fixed monitor aperture (the default);
-  **Smart** corrects small horizontal display offsets after the hardware
-  envelope stays stable, with at most eight lo-res pixels of automatic
-  adjustment; **Full overscan** shows the entire captured raster. Blank
-  frames hold the previous Smart position. Manual centring adds a trim.
-  Screenshots and frame dumps follow the selected framing.
 - **Pixel Aspect**: **TV (4:3)**, the CRT pixel aspect (the default; PAL
   lo-res pixels slightly wider than tall, as a real TV shows them), or
   **Square** (a 320x256 screen is an exact 640x512, handy for pixel-exact
   comparison with square-pixel emulators). The window and its backing
   texture resize with the mode. The start-up mode comes from
   `[display] pixel_aspect` (see [Configuration](configuration.md)).
+- **Framing**: **TV** keeps the fixed monitor aperture (the default);
+  **Smart** corrects small horizontal display offsets after the hardware
+  envelope stays stable, with at most eight lo-res pixels of automatic
+  adjustment; **Full overscan** shows the entire captured raster. Blank
+  frames hold the previous Smart position. Manual centring adds a trim.
+  Screenshots and frame dumps follow the selected framing.
 - **Scaling**: how the display canvas is mapped to the window:
   - **Smooth** (default): fits the display canvas to the window while
-    preserving the aspect ratio, using linear interpolation.
+    preserving the aspect ratio, using linear interpolation. Under the TV
+    aspect the field reaches the 4:3 picture in that one step, with no
+    intermediate resample that drops scanlines, so a program's own
+    alternate-line effects stay even in a window at least the picture's 1x
+    size in physical pixels; a smaller window has too few pixel rows to
+    keep every line. While a menu or panel is open the picture is drawn
+    from the resampled 4:3 canvas.
   - **Integer**: scales by whole-number multiples of the native canvas,
     centred with black borders and point-sampled. Under the default TV aspect
     the horizontal and vertical axes take independent integer multiples that
@@ -541,7 +607,10 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
 - **CRT Shader**: the GPU tube-emulation pass over the picture --
   **Disabled**, **Scanlines** (the line structure of a 15 kHz set), **Mask**
   (an RGB phosphor shadow mask), **CRT (1084)** (both, plus a bowed tube face
-  and a corner vignette), and **Custom**, greyed unless the config names a
+  and a corner vignette), **CRT (TV)** (a domestic set fed composite: a
+  softer picture with colour bleeding past its edges, scanlines that swell
+  shut on bright lines, a slot mask and a glow around bright areas, on the
+  same tube face), and **Custom**, greyed unless the config names a
   shader of your own, which is re-read from disk each time it is chosen.
   The menu [remembers the choice](#menu-settings-persist); the start-up
   preset, the strength knob, and how to write a custom shader are
@@ -569,8 +638,8 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
   status bar. Handy alongside fullscreen for a clean, chrome-free picture.
 - **Track Display**: what the status bar's floppy counter reads --
   **Track** (the track number) or **Cyl.Side** (cylinder and side, `40.1`).
-  The start-up choice is `[display] track_display` (see
-  [Configuration](configuration.md)).
+  Greyed out while the status bar is hidden. The start-up choice is
+  `[display] track_display` (see [Configuration](configuration.md)).
 - **Monitor Bezel**: which monitor front the picture sits inside instead
   of filling the window -- **Disabled**, **1084** (a two-tone cabinet with
   the tube sunk into its moulding, and the model badge, the Copperline name
@@ -591,7 +660,7 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
   [performance overlay](#performance-overlay). Remembered like the other
   Video settings; the start-up value is `[display] perf_overlay` (see
   [Configuration](configuration.md)).
-- **VSync**: synchronise presentation to the monitor's vertical blank
+- **VSync**: synchronize presentation to the monitor's vertical blank
   (on by default). Turning it off requests presentation without waiting for
   vblank where the graphics backend supports it; this may reduce latency
   but can tear. It takes effect immediately and leaves the emulation speed
@@ -630,7 +699,8 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
   section of [Configuration](configuration.md#clipboard).
 - **Calibrate Gamepad...**: the guided calibration flow, described below.
 - **Input Mapping...**: edits which host keys drive the controller controls,
-  for both keyboard mappings; see [](#input-mapping).
+  for both keyboard mappings, and which Amiga key each host key types; see
+  [](#input-mapping).
 
 ### Warp Settings
 
@@ -649,12 +719,13 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
   keyboard or a button on the guest's mouse, warp therefore yields to
   real-time pacing, and keeps yielding for three quarters of a second after
   you let go so the second click of a double-click lands in time. It picks
-  up again on its own; warp stays engaged throughout. Scheduled and
-  control-protocol input is timed in emulated time already and does not
-  slow warp down, so text pasted as keystrokes still types at warp speed.
-  For a Workbench that is fast while you use it, a faster CPU or the JIT
-  (`[cpu] jit`, 68020 and up) speeds the guest up while keeping its clock
-  real-time.
+  up again on its own; warp stays engaged throughout. The first time this
+  happens after warp is switched on, a message at the bottom of the display
+  says so. Scheduled and control-protocol input is timed in emulated time
+  already and does not slow warp down, so text pasted as keystrokes still
+  types at warp speed. For a Workbench that is fast while you use it, a
+  faster CPU or the JIT (`[cpu] jit`, 68020 and up) speeds the guest up
+  while keeping its clock real-time.
 - **Warp Limit** (also `Cmd+Shift+W` / `Alt+Shift+W`): how fast warp runs.
   With VSync enabled, emulating one frame per presented frame would cap
   warp at the host monitor's refresh rate (about 1.2x for 50 Hz PAL on a
@@ -665,6 +736,12 @@ the guest. Overlay panels remain modal: their keys and clicks stay in the UI.
   at vsync when enabled. With VSync off, presentation frequency depends on
   host throughput and compositor redraw scheduling. The default is set by
   `[emulation] warp_speed` (see [Configuration](configuration.md)).
+- **Yield to Input** (on by default): whether warp drops to real-time speed
+  while you hold a key or a mouse button, as described under **Warp Speed**
+  above. Turn it off to keep warp at full speed while you click and type,
+  for example to fast-forward a game you are playing. Held keys then repeat
+  and double-clicks usually fail. The setting is kept for the next launch,
+  and `[emulation] warp_input_yield` sets it in a configuration file.
 
 ### Serial Port and Parallel Port
 
@@ -708,18 +785,44 @@ a `~` if it is wider than the list), or a greyed *None*.
 See the `[pcmcia]` section of [Configuration](configuration.md) for
 boot-time cards, SRAM cards, real card readers, and the fast-RAM rule.
 
+### CD Drive
+
+Offered on a machine with a CD drive (a CDTV, a CD32, or a CD-ROM drive on
+SCSI or IDE), when the host has a CD or DVD drive of its own. Each of the
+host's drives is a row, marked when its disc is the one in the machine and
+greyed when it has no disc in it. Picking one ejects the current disc and
+puts the host drive's disc in, with the same tray time and media-change
+notice an image swap has. **Eject Disc** takes the disc out and lets the
+host drive go, so the host can eject the real disc (greyed with no disc
+in). Image files still load from the status bar's CD button. See
+[Host CD and DVD drives](host-cd.md).
+
 ### Recording
 
+- **Record Toaster Program** (shown only when a video-slot card with outputs
+  is fitted): starts recording the card's Program output; reads **Stop Toaster
+  Program Recording** while running.
+- **Show Toaster Monitors** (shown only when a video-slot card with outputs
+  is fitted): reopens closed Preview and Program monitor windows.
 - **Record Video** (also `Cmd+R` / `Alt+R`): starts a video-with-audio
   recording. While one runs the row reads **Stop Video Recording**, and it
   (or the shortcut again) stops it. See below.
+- **Video Format**: what Record Video writes, **MP4 (H.264, via ffmpeg)**
+  or **AVI (lossless)** (the default; `[recording] video_format`). A
+  change applies from the next recording. See
+  [MP4 recordings](#recording-mp4).
 - **Record Input** (also `Cmd+Shift+R` / `Alt+Shift+R`): records every
   input event that reaches the emulated machine. The row then reads **Stop
   Input Recording**; stopping writes a script file that `--script` replays
   deterministically. See below.
 - **Save Clip as GIF** (also `Cmd+Shift+G` / `Alt+Shift+G`): writes the
   last `[recording] clip_seconds` (ten by default) of the display as an
-  animated GIF. See [Saving a GIF clip](#saving-a-gif-clip).
+  animated GIF, or an animated PNG when Clip Format is APNG (the row then
+  reads **Save Clip as APNG**). See [Saving a GIF clip](#saving-a-gif-clip).
+- **Clip Format**: what Save Clip writes, **GIF (256 colours)** (the
+  default) or **APNG (lossless)** (`[recording] clip_format`).
+- **Save Native Screenshot (1:1)** (also `Cmd+Option+S` / `Ctrl+Alt+S`):
+  saves a native screenshot at the original pixel size.
 
 ### Save State
 
@@ -810,7 +913,7 @@ an A1200 is selected on the Memory tab; Zorro III RAM is greyed with the reason
 The layout is:
 
 - **Machine selector** (top). Pick a machine -- A1000, A500 OCS, A500,
-  A500+, A600, A1200, A3000, A4000, CDTV, or CD32. With no profile chosen
+  A2000, A500+, A600, A1200, A3000, A4000, CDTV, or CD32. With no profile chosen
   the A500 is highlighted, since that is the machine the defaults describe.
   Selecting a machine applies that profile's defaults (chipset, CPU, RAM,
   gate array, RTC) to every tab; settings that no longer apply (an IDE
@@ -819,8 +922,9 @@ The layout is:
 - **Category tabs** (left sidebar):
   - *System*: chipset and Agnus/Denise overrides, video standard,
     real-time clock, identify board, RTG card, and freezer cartridge.
-  - *CPU*: model, FPU, clock, caches, and the experimental JIT mode, which
-    is not cycle-exact (see `[cpu] jit` in [Configuration](configuration.md)).
+  - *CPU*: model, FPU, clock, caches, the experimental JIT mode, and JIT speed
+    (`fixed` or `fastest`, greyed until JIT is enabled; see `[cpu] jit` and
+    `[cpu] speed` in [Configuration](configuration.md)).
   - *Memory*: chip, fast and slow RAM; the cold power-on fill (zero,
     deterministic random, or a typed fixed 16-bit word); and motherboard,
     accelerator and Zorro III RAM.
@@ -854,7 +958,9 @@ The layout is:
     unit can likewise be a CD image, attaching a SCSI CD-ROM drive. A block
     of buttons at the top links to eight sub-pages, each with a **< Back**
     button in that block that returns to Storage:
-    - **CD**: image, insert delay, and CD32 NVRAM.
+    - **CD**: image, host CD drive (in place of the image: steps through
+      *Off* and the host's CD/DVD drives, see
+      [Host CD and DVD drives](host-cd.md)), insert delay, and CD32 NVRAM.
     - **Host Folder**: host directories served live as AmigaDOS volumes --
       up to four mounts, each with a boot priority and a
       read-write/read-only **Access** field. The config file itself takes up
@@ -930,7 +1036,7 @@ The layout is:
     for a WASM plugin board's declared options.
   - *WHDLoad*: your game collection, and the settings games boot with (see
     [](whdload.md)).
-  - *A/V & Emu*: five pages switched on the top nav row, opening on Audio:
+  - *A/V & Emu*: six pages switched on the top nav row, opening on Audio:
     - **Audio**: output device, channel mode, stereo separation, filter,
       floppy sounds, their volume, and the floppy sound set (**Synthesized**
       or a WinUAE-format sample set from the `Floppy Sounds` folder).
@@ -967,6 +1073,18 @@ The layout is:
       screenshot taken after moving the row lands where the row now says --
       and are written to the configuration by **Save**, **Save As** or
       **Save default** like everything else.
+    - **Recording**: the `[recording]` section (see
+      [](configuration.md#recording-config)). Under **Save Clip**, the
+      clip **Format** (**GIF (256 cols)** or **APNG (lossless)**), its
+      **Length** (**Disabled**, which turns the clip ring off, up to 120
+      s) and **Frame rate** (**Auto**, half the field rate, up to 60 fps);
+      under **Record Video**, the **Format** (**AVI (lossless)** or **MP4
+      (H.264)**). With MP4 chosen an **ffmpeg** row appears: dimmed, it
+      names the ffmpeg Copperline found on its own, or reads `(not found)`
+      when there is none and an MP4 recording would be kept as an AVI;
+      **Browse** chooses another and **Clear** goes back to the search.
+      These are the choices the Recording menu's **Clip Format** and
+      **Video Format** make, and a model switch leaves them as they are.
 - **Settings rows** (right pane). `[<]`/`[>]` step through a value (an
   on/off setting steps between **Enabled** and **Disabled**), and the
   **Browse** and **Clear** buttons set or remove a file path through a
@@ -1017,13 +1135,14 @@ The layout is:
   the reason ("No drive", "CD-ROM", "Host Disk"). SCSI, Lide, SF2000 SD and
   Copperline HD units appear only when media is attached, so the list shows
   only real boot sources. Drives are listed in order: IDE bays, SCSI
-  units, Lide drives, the SF2000 SD card, and Copperline HD units. A page
-  holds nine drives; if the list is longer, **Next Page >** walks forward
-  through as many pages as the drives need, and every page's **< Back**
-  returns to the first. Newly added drives are assigned cascading default
-  priorities (0 for the first hard drive, followed by -35, -40, -45) to
-  avoid boot conflicts. A drive already carrying a priority in the config
-  keeps it, and one that just names a device with no `bootpri` stays at 0.
+  units, Lide drives, the SF2000 SD card, and Copperline HD units. The
+  page shows nine drives at a time, under column titles that stay put; a
+  longer list scrolls, with the arrows at its right, the mouse wheel over
+  it, or by stepping past the last drive in view. Newly added drives are
+  assigned cascading default priorities (0 for the first hard drive,
+  followed by -35, -40, -45) to avoid boot conflicts. A drive already
+  carrying a priority in the config keeps it, and one that just names a
+  device with no `bootpri` stays at 0.
   See [](configuration.md) for how the priority ranks against Kickstart's
   DF0: boot node at 5.
 - **Action bar** (bottom). **Load...** reads a `.toml` config through a file
@@ -1183,12 +1302,12 @@ after capture.
 ## Saving native screenshots
 
 Press `Cmd+Option+S` on macOS or `Ctrl+Alt+S` on Linux/Windows, or choose
-**Recording → Save Native Screenshot (1:1)**, to save the active playfield at
+**Recording -> Save Native Screenshot (1:1)**, to save the active playfield at
 its original pixel size, without the TV border, aspect correction, filtering,
 phosphor persistence or tint. Black pixels inside the playfield are kept.
 RTG screens save at the board's native resolution. Interlaced chipset screens
-save both fields woven at full height, so a 640×512 laced screen saves at
-640×512 (see [native headless captures](headless.md#capturing-screenshots)).
+save both fields woven at full height, so a 640x512 laced screen saves at
+640x512 (see [native headless captures](headless.md#capturing-screenshots)).
 
 `--native-screenshots` selects native scheduled captures and expectations.
 See [native headless captures](headless.md#capturing-screenshots) for resolution
@@ -1199,7 +1318,8 @@ and crop details. Screenshots save to the [screenshots folder](#where-files-go).
 
 `Cmd+R` on macOS or `Alt+R` on Linux/Windows (or the menu's "Record Video")
 starts capturing the emulated display and sound to
-`copperline-video-<YYYYMMDDHHmmSS>.avi` in the
+`copperline-video-<YYYYMMDDHHmmSS>.avi` (or `.mp4`, see
+[MP4 recordings](#recording-mp4)) in the
 [recordings folder](#where-files-go); pressing it again stops and
 finalizes the file. A red REC badge sits in the display's top-right corner
 while a recording runs. Like the screenshot overlay, the badge, status
@@ -1209,8 +1329,8 @@ The file is an AVI with lossless ZMBV video (the DOSBox capture codec:
 zlib-compressed keyframes plus frame deltas, which keeps typical Amiga
 output to a few MB per minute) and uncompressed 16-bit stereo PCM audio
 at 44.1 kHz. It plays directly in VLC, mpv, and anything else built on
-ffmpeg; for other players, transcode with
-`ffmpeg -i copperline-video-<ts>.avi out.mp4`.
+ffmpeg, but not in QuickTime, a web browser, or most of the places a video
+is shared; an MP4 recording does.
 
 Frames and audio are captured on the emulated timeline, not the host
 clock: the recording stays in sync even when the host stutters, and a
@@ -1218,10 +1338,57 @@ capture made under Warp Speed plays back at normal speed. The audio
 track is tapped before the status bar's volume slider, so recordings
 keep full level regardless of the live output volume. Pausing (or
 powering off) suspends the capture; recording resumes when emulation
-continues.
+continues. The desktop encodes frames in the background. Stopping the
+recording finishes queued pictures and audio before closing the AVI.
+
+(recording-mp4)=
+### MP4 recordings
+
+With **Recording -> Video Format -> MP4 (H.264, via ffmpeg)** (or `[recording] video_format =
+"mp4"`), a recording is an MP4 with H.264 video and AAC sound, which plays
+almost anywhere. Copperline has no encoder of its own for those, so it
+records the AVI exactly as above (as
+`copperline-video-<YYYYMMDDHHmmSS>.recording.avi`) and, when the recording
+stops, hands it to **ffmpeg** in the background: the screen says
+"Saving ..." and then "Saved ..." once the MP4 is written, and the AVI is
+removed. Recording costs no more than an AVI recording does, since all the
+encoding happens after Stop, and ffmpeg runs at a lowered priority so the
+emulation keeps the host while it works.
+
+The MP4 shows the recorded picture at twice its size, every pixel doubled
+with nearest-neighbour sampling, so the picture stays sharp and a hires
+pixel keeps its own colour through H.264's 4:2:0 colour sampling (and the
+TV aspect's 537 rows become an even number, which 4:2:0 needs). It is
+encoded at CRF 18 with 192 kb/s AAC, in BT.709 colour, with its index at
+the front so it can play while it is still downloading.
+
+ffmpeg must be installed, built with libx264: the Homebrew, MacPorts and
+winget (`Gyan.FFmpeg`) builds are, as are most Linux distributions'
+(Fedora's default `ffmpeg-free` is not; RPM Fusion's `ffmpeg` is).
+Copperline uses the one `COPPERLINE_FFMPEG` names, else
+`[recording] ffmpeg`, else an `ffmpeg` beside Copperline, on the `PATH`,
+or in the usual package-manager folders (`/opt/homebrew/bin`,
+`/usr/local/bin` and `/opt/local/bin` on macOS; `/usr/local/bin` and
+`/usr/bin` on Linux), since an app started from the Dock or a desktop menu
+does not see the `PATH` a terminal does. If there is none, the recording
+is made as an AVI and the screen says "no ffmpeg for MP4". If ffmpeg
+fails, the AVI is kept, the screen says so, and the log has ffmpeg's
+reason. Quitting while recording, or while an MP4 is still being saved,
+leaves ffmpeg to finish it after Copperline has exited; the AVI then
+stays beside it.
+
+To make the same MP4 from an AVI recorded earlier:
+
+```bash
+ffmpeg -i copperline-video-<ts>.avi -vf "scale=iw*2:ih*2:flags=neighbor:out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv" -c:v libx264 -crf 18 -c:a aac -b:a 192k -movflags +faststart copperline-video-<ts>.mp4
+```
+
+A plain `ffmpeg -i copperline-video-<ts>.avi out.mp4` is not a substitute:
+for this RGB source ffmpeg picks H.264's 4:4:4 profile, which QuickTime,
+browsers and most video sites cannot play.
 
 (saving-a-gif-clip)=
-## Saving a GIF clip
+## Saving a GIF or APNG clip
 
 The window keeps a rolling ring of the last ten emulated seconds (by
 default) of the picture it presents, so a moment worth sharing can be
@@ -1244,6 +1411,19 @@ follow the emulated timeline, so a clip made under Warp Speed plays at
 normal speed, and a stretch where Warp presented no frames plays as one
 held frame rather than a burst. A clip has no sound; use
 [Record Video](#recording-video) for that.
+
+The Recording menu's **Clip Format** (`[recording] clip_format =
+"apng"`) makes the same item save an animated PNG instead, as
+`copperline-clip-<YYYYMMDDHHmmSS>.png`. Every current browser plays an
+APNG in an `<img>` tag as it does a GIF, and the format has none of the
+GIF's limits: one palette is shared by the whole clip when its frames use
+256 colours or fewer between them, and any more (HAM, AGA 24-bit) are
+written as 24-bit RGB, so nothing is ever quantized. Each frame after the
+first stores only the rectangle that changed, and delays are kept to the
+millisecond, so 50 and 60 frames per second play at their real rate. On
+typical footage the APNG is a third to nine tenths smaller than the GIF.
+GIF stays the default because some sites still convert an uploaded APNG
+to a still picture of its first frame.
 
 `[recording] clip_seconds` sets the ring's length (up to 120 seconds; 0
 switches the ring off, and the menu item and shortcut then only say so)
@@ -1282,7 +1462,7 @@ headless `--record-input` variant are described in
 ## Save states
 
 `Cmd+Shift+S` on macOS or `Alt+Shift+S` on Linux/Windows (or the menu's
-"Save State") writes a snapshot of the whole emulated machine to
+*Save State -> Save State...*) writes a snapshot of the whole emulated machine to
 `copperline-state-<YYYYMMDDHHmmSS>.clstate` in the [states folder](#where-files-go): CPU,
 chip/slow/fast RAM, ROM, the full chipset and CIA state, floppy images
 (including unsaved in-memory changes), expansion boards, and CD/NVRAM
@@ -1334,15 +1514,32 @@ standard, RAM size, or even a different Kickstart of the same machine
 (the ROM is fingerprinted) -- the load reconfigures to match the state
 and tells you so (the load message names the restored machine, e.g.
 "reconfigured to A1200 / 68EC020 / AGA / PAL"); your current config is
-not silently mixed in. Two caveats:
+not silently mixed in. Three caveats:
 
+- Firmware built into Copperline's own boards (the `[copperhf]` boot ROM
+  and the bundled `[hostsocket]` and `[zz9k]` boards) comes from the
+  running build, not the state. A state records which firmware it was
+  saved with, and a build whose firmware differs refuses to load it, since
+  the guest would hang; boot afresh instead (see
+  [troubleshooting](troubleshooting.md#a-save-state-will-not-load)).
 - Hard-drive images (HDF files) are referenced by path, not embedded.
   The state reopens the same file on load, so guest writes made to the
   hard drive *after* the snapshot are still visible after restoring --
   treat a state as a CPU/chipset snapshot, not a disk backup. In-memory
   volumes (directory-as-HDD) and floppy images are embedded whole.
 - CD images are likewise reopened by path; keep the cue sheet and its
-  files (or the CHD) where they were.
+  files (or the CHD) where they were. A disc in a host CD drive is reopened
+  from the same drive, and the load fails if a different disc is in it.
+
+Because a state restores the machine it was saved on, it also restores that
+machine's connections to the host: the image paths above, any `[[filesys]]`
+host directories and whether the guest may write to them, plugin modules and
+their capabilities, and a network board's backend. These come from the state,
+not from the configuration you started with. A state file from someone else
+therefore deserves the same care as a configuration file from them: loading
+it runs their machine with access to whatever host paths it names. Copperline
+logs a warning for each host resource a loaded state names that the running
+session had not already opened.
 
 (load-state-browser)=
 ### Load State browser
@@ -1371,10 +1568,10 @@ still be found and deleted from here.
 
 Clicking a row loads it and closes the browser. With the keyboard, up
 and down move the selection (Page Up/Down and Home/End move faster),
-Return loads the selected state, and Delete asks before removing its
-file -- the question comes up with **Cancel** under the focus, so a
-second Return keeps the file and Delete again (or left, then Return)
-removes it. Down off the foot of the list reaches the button row, where
+Return (or Space) loads the selected state, and Delete (or Backspace) asks
+before removing its file -- the question comes up with **Cancel** under the
+focus, so a second Return keeps the file and Delete again (or left, then
+Return) removes it. Down off the foot of the list reaches the button row, where
 left and right pick **Load**, **Delete**, or **Browse...**; Esc closes
 the browser (or withdraws the question first). A controller walks the
 same list with its d-pad, fire, and second button, as
@@ -1430,8 +1627,8 @@ directory is:
 
 with a folder inside it for each kind of file: `screenshots/`, `states/`
 (named saves and the quick-save slots), `recordings/` (video captures, GIF
-clips and recorded input scripts), `nvram/` (battery-backed clock RAM and CD32 game
-saves), `traces/` (debugger traces and waveform captures), and `configs/`
+clips and recorded input scripts), `nvram/` (battery-backed clock RAM, CD32 game
+saves and the CDTV's bookmark RAM), `traces/` (debugger traces and waveform captures), and `configs/`
 (configurations saved from the configuration screen). Each folder is created
 on first use, and each can be moved with the `[paths]` section of the
 configuration or the configuration screen's **A/V & Emu -> Paths** page --
@@ -1519,7 +1716,10 @@ motion is applied exactly as given.
 changes when the grab is taken: `auto` grabs whenever the window has the
 focus and on entering fullscreen, so no host cursor is ever loose over
 the display, and `manual` grabs only on the shortcut, leaving display
-clicks to go straight to the Amiga. See
+clicks to go straight to the Amiga. The default, `click`, waits for a
+click on the display, except in fullscreen when nothing sits below the display
+(status bar hidden and no keyboard or synth panel strip open), where the
+display is all there is to click and it grabs as `auto` does. See
 [Mouse capture](configuration.md#mouse-capture).
 
 Enable *Middle to release* on the launcher's *Input* tab, or set
@@ -1551,9 +1751,8 @@ control-protocol forms.
 Ports 3 and 4 are the sockets of the parallel-port **multitap**, also
 called the four-player joystick adapter. Set **I/O Ports -> Parallel Port ->
 Device** to **Multitap (4 joysticks)** in the launcher, or use
-`--parallel multitap` (the `joystick-adapter` name also works). Games
-such as Super Skidmarks, Kick Off 2 and Dyna Blaster read these sockets
-as two extra joysticks.
+`--parallel multitap` (the `joystick-adapter` name also works). Three- and
+four-player software reads these sockets as two extra joysticks.
 
 For four local USB/Bluetooth controllers, select **Joystick** for both
 native ports and use **gamepad** input mode:
@@ -1594,7 +1793,7 @@ two explicit input modes, and the active one is always shown by the gamepad
 / keyboard icon in the status bar (next to the volume control), so a "my
 keys aren't working" surprise can be spotted and fixed at a glance:
 
-- **gamepad** (the default): use only a recognised or
+- **gamepad** (the default): use only a recognized or
   [calibrated](#gamepad-calibration) gamepad; every keyboard key passes
   through to the Amiga. With no pad connected there is no joystick input.
   This is the no-surprise mode for interactive AmigaOS setup.
@@ -1628,8 +1827,13 @@ forward. On a mouse port the same keys drive the pointer: cursor keys
 move it, the fire keys are the left button, `X` or Left Alt the right,
 and `D` the middle. The second (numpad) mapping is
 `8`/`2`/`4`/`6` for directions, `0` for fire, `.` for the second button,
-and numpad Enter for play. While a mapping owns its keys, they are not
-sent to the Amiga keyboard.
+and numpad Enter for play. While a mapping drives a port, the keys for
+the controls that port's device has are not sent to the Amiga keyboard.
+A key for a control the device lacks still types: on a plain joystick
+`D`, `S`, Return, `Z`, `A` and numpad Enter (the CD32 pad's extra
+buttons) reach the Amiga keyboard, so Return answers a typed prompt
+such as a manual-protection word, and on a mouse port only `D` is held
+back, as the middle button.
 
 Those are the defaults; every binding is editable from the menu's **Input
 Mapping...** item (see [](#input-mapping)). A held fire button can also be
@@ -1708,7 +1912,9 @@ whatever is up, as described under
 above. While the menu or a panel is open the pad stops driving the
 emulated port, just as the keyboard does. On the default database layout
 Select/Back and the guide button carry it; a calibration can put it
-anywhere (or skip it). Held, it doubles as the Quit hotkey, as above.
+anywhere (or skip it). Held, it doubles as the Quit hotkey, as above --
+except the default layout's guide button, which only opens the menu:
+holding it is often the controller's or the platform's own gesture.
 
 Once every step is captured, pushing a control tests its binding and
 holding one hands the panel's Save and Cancel buttons to the pad, so a
@@ -1727,8 +1933,9 @@ once fixes it.
 ## Input mapping
 
 The keyboard also stands in for a controller, on two independent mappings so
-one keyboard can drive a two-player setup (see [](#controller-ports)). The
-menu's **Input Mapping...** item edits both.
+one keyboard can drive a two-player setup (see [](#controller-ports)), and
+any host key can be moved to another Amiga key. The menu's **Input
+Mapping...** item edits all three.
 
 ```{figure} ../images/ui-preview-input-mapping.png
 :alt: The input mapping window
@@ -1741,7 +1948,8 @@ Pick the mapping with the **Controller 1** / **Controller 2** tabs, then
 **Set** on a row and press the key to bind (Escape cancels that row without
 closing the panel). **Clear** unbinds a control entirely, **Defaults**
 restores the built-in layouts, and **Save** writes the map and applies it to
-the running machine. Closing the panel without saving discards the edits.
+the running machine, letting go of any key held at that moment. Closing the
+panel without saving discards the edits.
 
 A control may hold several keys, and they OR together: fire ships bound to
 Right Ctrl, Right Alt, Left Ctrl and `C`, so compact keyboards without the
@@ -1749,6 +1957,33 @@ right-hand modifiers still work, and releasing one alias while another is
 held keeps the button down. Binding a key removes it from wherever it was
 before -- including from the other mapping -- so the two controllers can
 never end up fighting over one key.
+
+The **Amiga Keys** tab lists the Amiga keyboard, a page at a time (the
+arrows beside the page number turn them), with the host keys that type each
+key. A host key types the Amiga key in its own place on the keyboard, so
+remapping it in the host's keymap (`xmodmap`, an XKB option) changes
+nothing here; this tab is where to do it. **Set** on a row and press a host
+key, and that key types the row's Amiga key from then on: **Set** on *Ctrl*
+then Caps Lock makes Caps Lock a second Ctrl, and **Set** on *Caps Lock*
+then Left Ctrl completes the swap. **Reset** puts a row back the way it
+ships, returning every host key moved onto or off it to its own place, and
+**Defaults** on this tab undoes every move. The first page holds the
+qualifiers and the keys a PC or Mac keyboard places differently, Help
+among them; later pages hold the main keys and the keypad.
+
+```{figure} ../images/ui-preview-input-mapping-keys.png
+:alt: The Amiga Keys tab of the input mapping window
+:width: 75%
+
+The Amiga Keys tab with Caps Lock moved onto Ctrl, and the Ctrl row armed
+for another key.
+```
+
+**Defaults** restores only the tab it is pressed on: a controller tab
+restores both controller layouts, the Amiga Keys tab the keyboard. On macOS
+the Caps Lock key cannot be captured, because the system reports it only as
+a lock state; see [Remapping Amiga keys](configuration.md#remapping-amiga-keys)
+for that, and for writing the `[keyboard]` table by hand.
 
 Saved maps live next to the gamepad calibrations, in
 `~/Documents/Copperline/keymap.toml` (same per-platform locations as above).

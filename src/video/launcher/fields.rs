@@ -15,14 +15,11 @@ pub enum LauncherTab {
     Storage,
     /// FluxBridge settings for one bay, reached from its Configure button.
     FluxBridge,
+    /// The boot order: every hard-disk drive and its priority. A fully
+    /// fitted machine reaches twenty drives across four board families,
+    /// more than the page shows at once, and the list scrolls under its
+    /// column titles ([`MachineSetup::boot_scroll`]).
     BootPriority,
-    /// The rest of the boot order when one page cannot hold it: page `N`
-    /// (`N` >= 2) of the list, reached by the "Next Page >" button and
-    /// returning to the first page via its own Back. A fully fitted machine
-    /// reaches twenty drives across four board families, more than one page
-    /// holds, so however many pages the row count needs are offered --
-    /// [`MachineSetup::boot_priority_page_count`] says how many there are.
-    BootPriorityMore(u8),
     HostFs,
     /// Direct WHDLoad boot (src/whdload.rs): the game to launch and what
     /// staging draws on, reached from the Storage tab.
@@ -75,6 +72,9 @@ pub enum LauncherTab {
     /// open. Its rows are the configuration's `[paths]` section, saved
     /// with the rest of it and absent until one of them is set.
     AvPaths,
+    /// What the window's Save Clip and Record Video write: the
+    /// configuration's `[recording]` section.
+    AvRecording,
     /// The Create Image workshop, reached from Storage: two pages that make
     /// fresh images and touch nothing about the machine.
     CreateFloppy,
@@ -144,7 +144,7 @@ impl LauncherTab {
             LauncherTab::Floppy => "Floppy",
             LauncherTab::FluxBridge => "FluxBridge",
             LauncherTab::Storage => "Storage",
-            LauncherTab::BootPriority | LauncherTab::BootPriorityMore(_) => "Boot Priority",
+            LauncherTab::BootPriority => "Boot Priority",
             LauncherTab::HostFs => "Host Folder",
             LauncherTab::Whdload => "WHDLoad",
             // The strip's own name for it. Inside the WHDLoad pages the
@@ -169,6 +169,7 @@ impl LauncherTab {
             LauncherTab::AvDisplay => "Display",
             LauncherTab::AvEmulation => "Emulation",
             LauncherTab::AvPaths => "Paths",
+            LauncherTab::AvRecording => "Recording",
             LauncherTab::CreateFloppy => "Floppy Disk",
             LauncherTab::CreateHard => "Hard Disk",
             LauncherTab::CreateGeometry => "Disk Geometry",
@@ -190,7 +191,6 @@ impl LauncherTab {
             | LauncherTab::HostFs
             | LauncherTab::HostDisk
             | LauncherTab::BootPriority
-            | LauncherTab::BootPriorityMore(_)
             | LauncherTab::Lide
             | LauncherTab::Copperhf
             | LauncherTab::Sf2000Sd
@@ -201,7 +201,8 @@ impl LauncherTab {
             LauncherTab::AvVideo
             | LauncherTab::AvDisplay
             | LauncherTab::AvEmulation
-            | LauncherTab::AvPaths => LauncherTab::AvAudio,
+            | LauncherTab::AvPaths
+            | LauncherTab::AvRecording => LauncherTab::AvAudio,
             LauncherTab::IoParallel | LauncherTab::IoNetworking | LauncherTab::IoAudio => {
                 LauncherTab::IoPorts
             }
@@ -234,7 +235,6 @@ impl LauncherTab {
             // Every later page's Back goes straight to the first rather than
             // stepping back one page at a time -- the same "one fixed
             // parent" shape every other sub-page's Back button has.
-            LauncherTab::BootPriorityMore(_) => Some(LauncherTab::BootPriority),
             LauncherTab::FluxBridge => Some(LauncherTab::Floppy),
             _ => None,
         }
@@ -250,7 +250,8 @@ impl LauncherTab {
             | LauncherTab::AvVideo
             | LauncherTab::AvDisplay
             | LauncherTab::AvEmulation
-            | LauncherTab::AvPaths => AV_NAV,
+            | LauncherTab::AvPaths
+            | LauncherTab::AvRecording => AV_NAV,
             LauncherTab::IoPorts
             | LauncherTab::IoParallel
             | LauncherTab::IoNetworking
@@ -320,8 +321,9 @@ pub(super) const AV_NAV: &[(&str, LauncherTab)] = &[
     ("Video", LauncherTab::AvVideo),
     ("Display", LauncherTab::AvDisplay),
     ("Emulation", LauncherTab::AvEmulation),
-    // Four to a row, so this one wraps onto a second.
+    // Four to a row, so these two wrap onto a second.
     ("Paths", LauncherTab::AvPaths),
+    ("Recording", LauncherTab::AvRecording),
 ];
 
 /// A single editable setting. Parameter-free variants keep the per-tab row
@@ -346,6 +348,15 @@ pub enum LauncherField {
     PathsFloppies,
     PathsHarddrives,
     PathsCds,
+    // --- the Recording page -----------------------------------------
+    //
+    // The configuration's `[recording]` section: what Save Clip and
+    // Record Video write, and the ffmpeg an MP4 is made with.
+    RecordingClipFormat,
+    RecordingClipSeconds,
+    RecordingClipFps,
+    RecordingVideoFormat,
+    RecordingFfmpeg,
     // Create Image workshop -- these edit no machine setting, only what the
     // next image will be made of.
     NewFloppyDensity,
@@ -538,6 +549,9 @@ pub enum LauncherField {
     Filesys3ReadOnly,
     // CD
     CdImage,
+    /// A host CD/DVD drive in place of the image: Off, or one of the drives
+    /// `crate::cdrom::host::list_drives` finds when the row is stepped.
+    CdHostDrive,
     CdInsertDelay,
     Cd32Nvram,
     // WHDLoad direct boot (the Storage tab's WHDLoad sub-page)
@@ -604,10 +618,10 @@ pub enum LauncherField {
     /// The MacroSystem Toccata sound board: fitted or not (`[toccata]
     /// enabled`). No other options exist (see docs/internals/toccata.md).
     Toccata,
-    /// The freezer cartridge (`[cartridge] model`): none, or the bundled
-    /// HRTMon monitor. An image of the user's own (`rom`) is carried
-    /// across the round trip but has no row.
+    /// Freezer cartridge fitted to the machine.
     Cartridge,
+    /// Image fitted to the selected cartridge.
+    CartridgeRom,
     /// The MHI virtual MPEG audio decoder board: fitted or not (`[mhi]
     /// enabled`). No other options exist (see docs/internals/mhi.md). Present
     /// only in an `mhi` build, the only build that can fit the board.
@@ -646,6 +660,7 @@ pub enum LauncherField {
     PacingBudget,
     RealtimePriority,
     Warp,
+    WarpInputYield,
     WarpBoot,
     WarpBootIdle,
     // Input
@@ -753,11 +768,11 @@ pub(super) const fn section_header(label: &'static str) -> Row {
     }
 }
 
-/// How many drives one Boot Priority page holds. Nine is a machine without a
-/// Lide board -- two IDE bays and a full seven-unit SCSI chain -- and it is
-/// also as many rows as the panel has room for under the column titles with
-/// the "Info:" note still below them. A Lide board's drives take the list
-/// past it, and onto a second page.
+/// How many drives the Boot Priority page shows at once. Nine is a machine
+/// without a Lide board -- two IDE bays and a full seven-unit SCSI chain --
+/// and it is also as many rows as the panel has room for under the column
+/// titles with the "Info:" note still below them. A Lide board's drives take
+/// the list past it, and the list scrolls.
 pub const BOOTPRI_PAGE_ROWS: usize = 9;
 
 /// The greyed column-title row on the Boot Priority page (see
@@ -903,7 +918,7 @@ pub(super) fn cartridge_label(model: Option<crate::cartridge::CartridgeModel>) -
 }
 
 #[cfg(feature = "c3d")]
-pub(super) const SYSTEM_ROWS: [Row; 9] = [
+pub(super) const SYSTEM_ROWS: [Row; 10] = [
     row(F::Chipset, "Chipset", Cycle),
     row(F::Agnus, "Agnus", Cycle),
     row(F::Denise, "Denise", Cycle),
@@ -913,9 +928,10 @@ pub(super) const SYSTEM_ROWS: [Row; 9] = [
     row(F::Rtg, "RTG card", Cycle),
     row(F::C3d, "C3D 3D accelerator", Cycle),
     row(F::Cartridge, "Freezer cartridge", Cycle),
+    row(F::CartridgeRom, "Cartridge ROM", PathRow),
 ];
 #[cfg(not(feature = "c3d"))]
-pub(super) const SYSTEM_ROWS: [Row; 8] = [
+pub(super) const SYSTEM_ROWS: [Row; 9] = [
     row(F::Chipset, "Chipset", Cycle),
     row(F::Agnus, "Agnus", Cycle),
     row(F::Denise, "Denise", Cycle),
@@ -924,6 +940,7 @@ pub(super) const SYSTEM_ROWS: [Row; 8] = [
     row(F::Identify, "Identify board", Cycle),
     row(F::Rtg, "RTG card", Cycle),
     row(F::Cartridge, "Freezer cartridge", Cycle),
+    row(F::CartridgeRom, "Cartridge ROM", PathRow),
 ];
 pub(super) const CPU_ROWS: [Row; 7] = [
     row(F::Cpu, "CPU", Cycle),
@@ -1029,8 +1046,8 @@ pub(super) const HOSTFS_ROWS: [Row; 12] = [
 ];
 // One boot-priority row per hard-disk drive. The IDE bays stand their
 // ground greyed when empty; a SCSI unit or Lide slot is listed only once it
-// carries a disk (`row_hidden`). More rows than one page holds run onto a
-// second page -- see `MachineSetup::boot_page_of`.
+// carries a disk (`row_hidden`). More rows than the page shows at once
+// scroll -- see `MachineSetup::boot_scroll`.
 pub(super) const BOOTPRI_ROWS: [Row; 21] = [
     row(F::IdeMasterBoot, "IDE master", Bootpri),
     row(F::IdeSlaveBoot, "IDE slave", Bootpri),
@@ -1062,8 +1079,9 @@ pub(super) const BOOTPRI_ROWS: [Row; 21] = [
     row(F::CopperhfUnit5Boot, "copperhf unit 5", Bootpri),
     row(F::CopperhfUnit6Boot, "copperhf unit 6", Bootpri),
 ];
-pub(super) const CD_ROWS: [Row; 3] = [
+pub(super) const CD_ROWS: [Row; 4] = [
     row(F::CdImage, "CD image", PathRow),
+    row(F::CdHostDrive, "Host CD drive", Cycle),
     row(F::CdInsertDelay, "Insert delay", Cycle),
     row(F::Cd32Nvram, "CD32 NVRAM", PathRow),
 ];
@@ -1237,7 +1255,7 @@ pub(super) const SOUND_ROWS: [Row; 2] = [
 ];
 #[cfg(not(feature = "mhi"))]
 pub(super) const SOUND_ROWS: [Row; 1] = [row(F::Toccata, "  Toccata", Cycle)];
-// The A/V & Emu tab is split into five categories switched via the top nav row.
+// The A/V & Emu tab is split into six categories switched via the top nav row.
 // The Video category also carries the CRT-shader controls (a picture setting).
 // The emulated picture, in signal order -- what the monitor is fed and how
 // it is drawn -- with the shader pair last, since strength greys off the
@@ -1282,24 +1300,26 @@ pub(super) const AUDIO_ROWS: [Row; 7] = [
 // whether timed drives spin up at power-on: machine behaviour like the warp
 // rows, kept here because the Storage page's twelve rows are spoken for.
 #[cfg(not(feature = "game-library"))]
-pub(super) const EMULATION_ROWS: [Row; 9] = [
-    row(F::PowerOn, "Power on startup", Cycle),
-    row(F::AutoLaunch, "Run on startup", Cycle),
-    row(F::RealtimePriority, "Realtime priority", Cycle),
-    row(F::PacingBudget, "Pacing budget", Cycle),
-    row(F::Warp, "Warp speed", Cycle),
-    row(F::WarpBoot, "Warp boot", Cycle),
-    row(F::WarpBootIdle, "Warp boot idle", Cycle),
-    row(F::DriveTiming, "Hard drive timing", Cycle),
-    row(F::DriveSpinUp, "Drive spin-up", Cycle),
-];
-#[cfg(feature = "game-library")]
 pub(super) const EMULATION_ROWS: [Row; 10] = [
     row(F::PowerOn, "Power on startup", Cycle),
     row(F::AutoLaunch, "Run on startup", Cycle),
     row(F::RealtimePriority, "Realtime priority", Cycle),
     row(F::PacingBudget, "Pacing budget", Cycle),
     row(F::Warp, "Warp speed", Cycle),
+    row(F::WarpInputYield, "Warp yields to input", Cycle),
+    row(F::WarpBoot, "Warp boot", Cycle),
+    row(F::WarpBootIdle, "Warp boot idle", Cycle),
+    row(F::DriveTiming, "Hard drive timing", Cycle),
+    row(F::DriveSpinUp, "Drive spin-up", Cycle),
+];
+#[cfg(feature = "game-library")]
+pub(super) const EMULATION_ROWS: [Row; 11] = [
+    row(F::PowerOn, "Power on startup", Cycle),
+    row(F::AutoLaunch, "Run on startup", Cycle),
+    row(F::RealtimePriority, "Realtime priority", Cycle),
+    row(F::PacingBudget, "Pacing budget", Cycle),
+    row(F::Warp, "Warp speed", Cycle),
+    row(F::WarpInputYield, "Warp yields to input", Cycle),
     row(F::WarpBoot, "Warp boot", Cycle),
     row(F::WarpBootIdle, "Warp boot idle", Cycle),
     row(F::DriveTiming, "Hard drive timing", Cycle),
@@ -1327,6 +1347,19 @@ pub(super) const PATHS_ROWS: [Row; 12] = [
     row(F::PathsFloppies, "  Floppies", PathRow),
     row(F::PathsHarddrives, "  Hard drives", PathRow),
     row(F::PathsCds, "  CD images", PathRow),
+];
+
+/// The Recording page: the `[recording]` section, under the names the
+/// window's Recording menu gives the two things it makes. The ffmpeg row
+/// is there only while MP4 is chosen, since nothing else runs it.
+pub(super) const RECORDING_ROWS: [Row; 7] = [
+    section_header("Save Clip:"),
+    row(F::RecordingClipFormat, "  Format", Cycle),
+    row(F::RecordingClipSeconds, "  Length", Cycle),
+    row(F::RecordingClipFps, "  Frame rate", Cycle),
+    section_header("Record Video:"),
+    row(F::RecordingVideoFormat, "  Format", Cycle),
+    row(F::RecordingFfmpeg, "  ffmpeg", PathRow),
 ];
 
 /// The floppy page. Every option the format carries is on it; nothing on
@@ -1448,11 +1481,11 @@ pub fn rows(
         // in the same place as each sub-page's Back button, so they are not part
         // of the row grid.
         LauncherTab::Storage => Cow::Borrowed(&STORAGE_ROWS),
-        // Every boot page carries the same table and the same column
-        // titles; which drives each one draws is decided per drive by
-        // `MachineSetup::boot_page_of`, since only the machine knows which
-        // slots are filled.
-        LauncherTab::BootPriority | LauncherTab::BootPriorityMore(_) => {
+        // The whole table and its column titles; which drives are drawn is
+        // decided per drive by `MachineSetup::row_on_page`, since only the
+        // machine knows which slots are filled and how far the list is
+        // scrolled.
+        LauncherTab::BootPriority => {
             // The greyed column titles, then one row per hard-disk drive.
             let mut rows = vec![bootpri_header()];
             rows.extend_from_slice(&BOOTPRI_ROWS);
@@ -1487,6 +1520,7 @@ pub fn rows(
         LauncherTab::AvDisplay => Cow::Borrowed(&DISPLAY_ROWS),
         LauncherTab::AvEmulation => Cow::Borrowed(&EMULATION_ROWS),
         LauncherTab::AvPaths => Cow::Borrowed(&PATHS_ROWS),
+        LauncherTab::AvRecording => Cow::Borrowed(&RECORDING_ROWS),
     }
 }
 
@@ -1575,10 +1609,11 @@ pub(super) fn parallel_rows(parallel_device: ParallelDevice) -> &'static [Row] {
 }
 
 /// Machine models offered in the selector strip, roughly chronological.
-pub const MODELS: [MachineModel; 10] = [
+pub const MODELS: [MachineModel; 11] = [
     MachineModel::A1000,
     MachineModel::A500Ocs,
     MachineModel::A500,
+    MachineModel::A2000,
     MachineModel::A500Plus,
     MachineModel::A600,
     MachineModel::A1200,

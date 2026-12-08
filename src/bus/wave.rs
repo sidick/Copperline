@@ -8,7 +8,7 @@
 //! while no capture is armed.
 
 use super::{BeamWriteSource, Bus, ChipBusOwner, CpuBusAccessKind, CHIP_BUS_OWNER_NAMES};
-use crate::chipset::paula::{pending_ipl, INT_MASTER, PAULA_CLOCK_HZ};
+use crate::chipset::paula::PAULA_CLOCK_HZ;
 use crate::waveform::{QuantumSample, Trigger, WaveCapture, WaveOptions, WaveStatus};
 
 impl Bus {
@@ -115,12 +115,7 @@ impl Bus {
         if !self.wave.as_deref().is_some_and(WaveCapture::is_capturing) {
             return;
         }
-        let pending = self.paula.intena & self.cpu_visible_intreq();
-        let ipl = if self.paula.intena & INT_MASTER == 0 {
-            0
-        } else {
-            pending_ipl(pending)
-        };
+        let ipl = self.chipset_ipl();
         let audio_channel = if matches!(owner, ChipBusOwner::Audio) {
             Self::audio_dma_channel_at(self.agnus.hpos).map(|channel| channel as u8)
         } else {
@@ -131,6 +126,14 @@ impl Bus {
             vpos: self.agnus.vpos,
             hpos: self.agnus.hpos,
             frame: self.emulated_frames,
+            buster_requests: self.buster.z2
+                | self.buster.z3
+                | (u8::from(self.buster.local_request) << 5),
+            buster_grant: self
+                .buster
+                .owner
+                .and_then(|s| 1u8.checked_shl(s as u32))
+                .unwrap_or(0),
             owner_index: owner.accounting_index() as u8,
             owner_name: CHIP_BUS_OWNER_NAMES[owner.accounting_index()],
             dmacon: self.agnus.dmacon,
@@ -203,7 +206,7 @@ impl Bus {
         let cck = self.emulated_cck;
         let source = match source {
             BeamWriteSource::Copper => "copper",
-            BeamWriteSource::Cpu | BeamWriteSource::CpuCopperIrq => "cpu",
+            BeamWriteSource::Cpu => "cpu",
         };
         if let Some(wave) = self.wave.as_deref_mut() {
             wave.sample_reg_write(cck, off, value, source);

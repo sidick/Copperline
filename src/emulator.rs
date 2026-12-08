@@ -17,21 +17,20 @@ use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
 
 mod fastest;
+mod wait_skip;
 
 const INSTRUCTIONS_PER_SLICE: usize = 32_000;
 const INSTRUCTIONS_PER_REALTIME_SLICE: usize = 8_192;
+/// The longest a run-ahead frame step runs without reaching a field
+/// boundary: two of the longest standard fields (a PAL long field of long
+/// lines), about 40 ms. Ordinary fields end well inside it; one that has
+/// not is held back by the guest or programmed slower than any display.
+const RUNAHEAD_FRAME_LIMIT_CCK: u64 = 2 * 313 * 228;
 /// About 72 microseconds of chipset time per spare phase. Occasional OS
 /// register accesses may resume local work, but a polling loop cannot spend
 /// the whole host deadline advancing devices. Checked between instructions,
 /// so the final bus transaction (including DMA contention) may cross the cap.
 const SPARE_CHIPSET_BUDGET_CCK: u64 = 256;
-/// Longest blind STOP-state fast-forward, in colour clocks, while a serial
-/// sink with a live host input side is attached (see the cap site in
-/// `idle_fast_forward_chunk`). 256 cck is about 72 microseconds: well under
-/// one character time even at 115200 baud (about 10 x 31 cck), so a byte
-/// arriving from the host mid-nap raises RBF and wakes the CPU before a
-/// second byte can complete and overrun Paula's one-word receive buffer.
-const SERIAL_LIVE_IDLE_CAP_CCK: u32 = 256;
 /// Safety bound on a single reverse-debug replay so a pathological target
 /// (e.g. a permanently halted CPU) cannot spin forever. Far larger than the
 /// instruction distance between two snapshots at any sane capture interval.
@@ -123,12 +122,18 @@ pub struct Emulator {
     retired_instructions: u64,
     /// Reverse-debug snapshot ring, present only when reverse mode is armed.
     tt_ring: Option<crate::timetravel::SnapshotRing>,
+    /// The size of the last machine snapshot, so the next one's buffer is
+    /// allocated once instead of grown (and copied) as it fills.
+    snapshot_size_hint: std::sync::atomic::AtomicUsize,
     /// Position-keyed log of applied input actions, recorded during the
     /// forward run and re-applied during reverse replay. Present whenever the
     /// ring is.
     tt_input: Option<crate::inputsched::ReplayInputLog>,
     /// One-shot "last writer" reverse watchpoint (`COPPERLINE_DBG_RWATCH`).
     tt_rwatch: Option<ReverseWatch>,
+    /// The precise core's wait-loop skip (`wait_skip.rs`). Host-side only:
+    /// it starts over at every real-time call.
+    wait_skip: wait_skip::WaitSkip,
     /// Shape of the running machine, stamped into save states and compared
     /// against a loaded state's stamp so a mismatch can reconfigure the host
     /// to match the state. Set from the boot `Config`; updated on a load that
@@ -515,8 +520,10 @@ impl Emulator {
             realtime_quantum_cpu_idle: false,
             retired_instructions: 0,
             tt_ring: None,
+            snapshot_size_hint: std::sync::atomic::AtomicUsize::new(0),
             tt_input: None,
             tt_rwatch: None,
+            wait_skip: wait_skip::WaitSkip::new(),
             descriptor: crate::config::MachineDescriptor::default(),
             #[cfg(feature = "control")]
             profile: None,
@@ -1467,8 +1474,9 @@ impl Emulator {
     }
 
     /// Write a save state of the whole emulated machine to `path`. Call
-    /// between frames (the event loop and the headless frame loop both run
-    /// at frame granularity, so any caller outside step_frame qualifies).
+    /// between CPU slices, at an instruction boundary; that need not be a
+    /// frame boundary (see the `savestate` module doc), so any caller
+    /// outside `step_frame` qualifies.
     ///
     /// Quiesces the copperhf.device board first (a no-op unless one is
     /// configured and something is in flight): the worker-thread I/O
@@ -1717,6 +1725,22 @@ impl Emulator {
         self.tt_ring.is_some()
     }
 
+    /// Restart an armed snapshot ring empty, with its own budget and
+    /// interval, anchored at the current position; returns whether one was
+    /// armed. A state load needs this: the retired-instruction position is
+    /// not part of a save state, so the snapshots from before the load lie
+    /// behind the loaded machine's position, and a reverse step would
+    /// restore one and replay the timeline the load replaced.
+    pub fn restart_time_travel(&mut self) -> Result<bool> {
+        let Some(ring) = self.tt_ring.as_ref() else {
+            return Ok(false);
+        };
+        let (budget_mb, interval_frames) = (ring.budget_mb(), ring.interval_frames());
+        self.enable_time_travel(budget_mb, interval_frames);
+        self.debug_ensure_time_travel_anchor()?;
+        Ok(true)
+    }
+
     pub fn time_travel_ring(&self) -> Option<&crate::timetravel::SnapshotRing> {
         self.tt_ring.as_ref()
     }
@@ -1763,8 +1787,20 @@ impl Emulator {
     /// zlib/magic framing -- snapshots are same-process and need no format
     /// versioning, see `timetravel`).
     fn snapshot_blob(&self) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        self.machine.write_state(&mut buf)?;
+        self.sized_snapshot(|machine, buf| machine.write_state(buf))
+    }
+
+    /// Write a same-process snapshot into a buffer sized from the last one.
+    fn sized_snapshot(
+        &self,
+        write: impl FnOnce(&cpu::M68kMachine, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        let hint = self.snapshot_size_hint.load(Ordering::Relaxed);
+        // A little over the last one: the machine's size barely changes.
+        let mut buf = Vec::with_capacity(hint + hint / 16);
+        write(&self.machine, &mut buf)?;
+        self.snapshot_size_hint.store(buf.len(), Ordering::Relaxed);
         Ok(buf)
     }
 
@@ -1816,11 +1852,53 @@ impl Emulator {
         }
     }
 
-    /// Serialize the machine at a run-ahead anchor boundary. Same-process
-    /// bincode like the reverse-debug ring (no framing), taken at a frame
-    /// boundary where `M68kMachine::write_state` is consistent.
+    /// Serialize the machine at a run-ahead anchor. Same-process bincode
+    /// like the reverse-debug ring (no framing). The anchor falls inside a
+    /// field: a field step ends in the slice that crossed the boundary, and
+    /// one the guest holds open ends anywhere. This is the rollback form
+    /// netplay uses, which keeps the renderer's capture of that field so it
+    /// is still presentable after [`Self::runahead_restore`].
     pub fn runahead_snapshot(&self) -> Result<Vec<u8>> {
-        self.snapshot_blob()
+        self.sized_snapshot(|machine, buf| machine.write_rollback_state(buf))
+    }
+
+    /// Advance one run-ahead frame, the committed anchor or a speculative
+    /// one: to the next hardware field boundary. [`Self::step_frame`]
+    /// retires a desktop CPU-budget quantum, shorter than a PAL or NTSC
+    /// field, so a burst built from quanta would neither commit one field
+    /// per refresh nor look the configured number of fields ahead, and
+    /// could end without completing a field to present. Stepping and
+    /// bookkeeping are the quantum's; pacing stays with the burst
+    /// (`pace_runahead_burst`).
+    ///
+    /// Returns whether the field ended. The guest can hold the beam back
+    /// with VHPOSW/VPOSW writes, so a field is not guaranteed to end; the
+    /// step gives up after [`RUNAHEAD_FRAME_LIMIT_CCK`] colour clocks rather
+    /// than spin on the window thread.
+    pub fn step_runahead_frame(&mut self) -> Result<bool> {
+        let busy_started = Instant::now();
+        self.stats.started_at.get_or_insert(busy_started);
+        let frame = self.bus().emulated_frames();
+        let start_cck = self.bus().emulated_cck();
+        let mut cpu_idle = false;
+        // A whole field leaves no partial quantum for the next `step_frame`.
+        self.reset_realtime_quantum();
+        self.begin_wait_quantum();
+        let skipping = self.wait_skip_active();
+        while self.bus().emulated_frames() == frame
+            && !self.machine.ui_debug_stop_pending()
+            && self.bus().emulated_cck() - start_cck < RUNAHEAD_FRAME_LIMIT_CCK
+        {
+            if skipping {
+                self.run_one_step_skipping(&mut cpu_idle, INSTRUCTIONS_PER_REALTIME_SLICE)?;
+            } else {
+                self.run_one_step(&mut cpu_idle, INSTRUCTIONS_PER_REALTIME_SLICE)?;
+            }
+        }
+        self.end_wait_loop();
+        self.stats.busy += busy_started.elapsed();
+        self.finish_window_step()?;
+        Ok(self.bus().emulated_frames() != frame)
     }
 
     /// Capture a same-process rollback checkpoint, including CPU pipeline state.
@@ -1843,11 +1921,15 @@ impl Emulator {
     }
 
     /// Restore an anchor snapshot produced by [`Self::runahead_snapshot`].
-    /// Unlike [`Self::restore_blob`] this deliberately does NOT reset the
-    /// live audio stream or re-anchor real-time pacing: the audible
-    /// timeline continues uninterrupted across the rewind, and the pacing
-    /// coordinate keeps marching forward while emulated time oscillates
-    /// within the burst. Host-side Paula settings survive as usual.
+    /// Like a netplay rollback, the field in progress at the anchor keeps
+    /// its render capture and stays presentable; a save-state load would
+    /// clear that capture and block the field. Unlike
+    /// [`Self::restore_blob`] this deliberately does NOT
+    /// reset the live audio stream or re-anchor real-time pacing: the
+    /// audible timeline continues uninterrupted across the rewind, and the
+    /// pacing coordinate keeps marching forward while emulated time
+    /// oscillates within the burst. Host-side Paula settings survive as
+    /// usual.
     pub fn runahead_restore(&mut self, blob: &[u8]) -> Result<()> {
         let uaelib_file_authority = self
             .bus()
@@ -1855,7 +1937,7 @@ impl Emulator {
             .as_ref()
             .and_then(crate::uaelib::UaeLib::file_authority);
         let mut cursor = std::io::Cursor::new(blob);
-        self.machine.apply_state(&mut cursor)?;
+        self.machine.apply_rollback_state(&mut cursor)?;
         if let Some(uaelib) = self.bus_mut().uaelib.as_mut() {
             uaelib.set_file_authority(uaelib_file_authority);
         }
@@ -2026,6 +2108,12 @@ impl Emulator {
     /// at the new (earlier) position, returned in `Found`.
     pub fn tt_reverse_step(&mut self, n: u64) -> Result<crate::timetravel::ReverseOutcome<u64>> {
         use crate::timetravel::ReverseOutcome;
+        // Nothing retired yet, so nothing to step back over: restoring the
+        // snapshot at this very position would report a step that did not
+        // move the machine.
+        if n != 0 && self.retired_instructions == 0 {
+            return Ok(ReverseOutcome::BeyondHistory);
+        }
         let target = self.retired_instructions.saturating_sub(n);
         Ok(match self.tt_restore_to(target)? {
             ReverseOutcome::Found(()) => ReverseOutcome::Found(self.retired_instructions),
@@ -2852,6 +2940,14 @@ impl Emulator {
             self.stats.started_at = Some(crate::timebase::Instant::now());
         }
         let reached = self.step_real_until(pc_outside)?;
+        self.finish_window_step()?;
+        Ok(reached)
+    }
+
+    /// Bookkeeping after every window step, a CPU-budget quantum or a
+    /// run-ahead field: statistics, reverse-debug capture, and the
+    /// committed-frame profile and coverage feeds.
+    fn finish_window_step(&mut self) -> Result<()> {
         if !self.runahead_speculative {
             self.stats.frames += 1;
         }
@@ -2883,7 +2979,7 @@ impl Emulator {
                 self.machine.sr()
             );
         }
-        Ok(reached)
+        Ok(())
     }
 
     fn step_real_until(&mut self, pc_outside: Option<(u32, u32)>) -> Result<bool> {
@@ -2910,9 +3006,17 @@ impl Emulator {
         // wake-up interrupt handler, which often performs mid-frame
         // display writes, is cycle-accurate too.
         let mut reached = false;
+        // Whatever ran the machine since the last call may have changed it:
+        // a wait loop is proven afresh (see `wait_skip.rs`).
+        self.begin_wait_quantum();
+        // Settled for the whole call: with the skip off (or not supported)
+        // `run_one_step_skipping` is `run_one_step`, so skip its tests.
+        let skipping = self.wait_skip_active();
         while remaining > 0 {
             let accounting = if pc_outside.is_some() {
                 self.run_one_precise_step(&mut cpu_idle, remaining)?
+            } else if skipping {
+                self.run_one_step_skipping(&mut cpu_idle, remaining)?
             } else {
                 self.run_one_step(&mut cpu_idle, remaining)?
             };
@@ -2931,6 +3035,7 @@ impl Emulator {
                 break;
             }
         }
+        self.end_wait_loop();
         self.realtime_quantum_remaining = remaining;
         self.realtime_quantum_cpu_idle = remaining != 0 && cpu_idle;
         let baseline_busy = busy_started.elapsed();
@@ -3042,6 +3147,18 @@ impl Emulator {
         idle_cap: usize,
         force_precise: bool,
     ) -> Result<RealSliceAccounting> {
+        Ok(self
+            .run_one_step_with_slice(cpu_idle, idle_cap, force_precise)?
+            .0)
+    }
+
+    /// `run_one_step_mode`, also handing back what the CPU slice did.
+    fn run_one_step_with_slice(
+        &mut self,
+        cpu_idle: &mut bool,
+        idle_cap: usize,
+        force_precise: bool,
+    ) -> Result<(RealSliceAccounting, ExecutedSlice)> {
         let (chunk, idle_event_cck) = if *cpu_idle {
             self.idle_fast_forward_chunk(idle_cap)
         } else if self.cpu_jit && !force_precise {
@@ -3081,7 +3198,14 @@ impl Emulator {
             accounting.slice_cck = accounting
                 .slice_cck
                 .min(idle_cck.saturating_add(run.bus_advanced_cck));
+            let before = self.bus().emulated_cck();
             self.bus_mut().advance_cpu_idle_devices(idle_cck);
+            let elapsed = self.bus().emulated_cck() - before;
+            let dma_wait = elapsed
+                .saturating_sub(u64::from(idle_cck))
+                .min(u64::from(u32::MAX)) as u32;
+            accounting.slice_cck = accounting.slice_cck.saturating_add(dma_wait);
+            accounting.device_cck = accounting.device_cck.saturating_add(dma_wait);
         }
         // `refresh_irq_line` applies any deferred timed-device color clocks
         // before sampling the interrupt line (see its body), so a device
@@ -3098,7 +3222,7 @@ impl Emulator {
         // timing in whole-slice blind naps.
         *cpu_idle =
             run.cpu_stopped && (chunk == 1 || (self.cpu_jit && run.actual_instructions == 0));
-        Ok(accounting)
+        Ok((accounting, run))
     }
 
     /// Largest instruction budget to skip while the CPU is halted in STOP.
@@ -3111,71 +3235,19 @@ impl Emulator {
             .min(INSTRUCTIONS_PER_SLICE)
             .min(INSTRUCTIONS_PER_REALTIME_SLICE);
         let bus = self.bus();
-        let mut event_cck = None;
-        let mut cap_cck = |cck: u32, chunk: &mut usize| {
-            event_cck = Some(event_cck.map_or(cck, |earliest: u32| earliest.min(cck)));
-            *chunk = (*chunk).min(self.instructions_for_cck(cck).max(1));
-        };
-        if let Some(cck) = bus.next_cia_event_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        // An interrupt already latched in INTREQ but still inside its
-        // IPL-pin recognition pipe is invisible to the CPU right now, and a
-        // halted CPU has nothing else to wake it: without this bound the nap
-        // sleeps straight past the moment the pipe delivers, and the handler
-        // is entered a whole nap late instead of a few colour clocks late.
-        if let Some(cck) = bus.next_irq_visible_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.floppy.next_completion_cck(bus.agnus.dmacon) {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.floppy.next_sync_irq_cck(bus.agnus.dmacon) {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.floppy.next_index_pulse_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_copper_wakeup_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_blitter_completion_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_blitter_irq_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_serial_event_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_storage_event_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        // A serial sink wired to a live host byte source (TCP, pty, the
-        // browser channel) can start a reception at any wall-clock moment,
-        // invisibly to the event horizon computed here. Bound the blind nap
-        // while one is attached, so a byte landing mid-nap is recognized
-        // within a fraction of a character time -- a real machine halted in
-        // STOP wakes on RBF within microseconds, and sleeping past a whole
-        // character would overrun the one-word receive buffer.
-        if bus.paula.serial.can_produce_input() {
-            cap_cck(SERIAL_LIVE_IDLE_CAP_CCK, &mut chunk);
-        }
-        if let Some(cck) = bus.next_keyboard_event_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_pot_event_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_audio_irq_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        cap_cck(bus.next_frame_event_cck(), &mut chunk);
-        if let Some(cck) = bus.next_display_start_event_cck() {
-            cap_cck(cck, &mut chunk);
-        }
-        if let Some(cck) = bus.next_cia_b_tod_alarm_cck() {
-            cap_cck(cck, &mut chunk);
+        // The devices' horizon (`Bus::cpu_event_horizon`, shared with the
+        // JIT), then the frame structure: the frame wrap, and the line where
+        // the frame's display-start snapshot is taken.
+        let event_cck = [
+            bus.cpu_event_horizon().cck,
+            Some(bus.next_frame_event_cck()),
+            bus.next_display_start_event_cck(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(cck) = event_cck {
+            chunk = chunk.min(self.instructions_for_cck(cck).max(1));
         }
         (chunk.max(1), event_cck)
     }
@@ -3199,6 +3271,12 @@ impl Emulator {
                 self.stats.slices,
                 self.stats.slices as f64 / elapsed,
                 inst / elapsed / 1e6,
+            );
+        }
+        if self.wait_skip_instructions() != 0 {
+            log::info!(
+                "wait-loop skip: {} instructions retired without executing them",
+                self.wait_skip_instructions()
             );
         }
         self.bus().dump_video_pipeline_stats("emu stats");
@@ -3766,6 +3844,30 @@ fn attach_lide_host_disks(
     }
 }
 
+/// Put every `[[tape]]` drive on its SCSI ID. A cartridge that cannot be
+/// opened (a directory that cannot be read) is an error: the configuration
+/// asked for a drive with that tape in it.
+fn attach_scsi_tapes(
+    cfg: &Config,
+    mut attach: impl FnMut(usize, crate::scsi::ScsiTarget),
+) -> Result<usize> {
+    let mut attached = 0;
+    for (unit, tape) in cfg.scsi.tapes.iter().enumerate() {
+        let Some(tape) = tape else { continue };
+        let drive =
+            crate::scsi::ScsiTape::open(&tape.path, tape.kind, tape.write_protect, tape.capacity)
+                .with_context(|| format!("opening tape {}", tape.path.display()))?;
+        info!(
+            "scsi: unit {unit} tape drive, {} ({})",
+            tape.path.display(),
+            drive.describe()
+        );
+        attach(unit, drive.into());
+        attached += 1;
+    }
+    Ok(attached)
+}
+
 /// Attach every real host disk the config puts on a SCSI unit.
 ///
 /// A configuration outlives the disk it names, so one that is not here is
@@ -4017,6 +4119,7 @@ fn build_machine_inner(
     rom_optional: bool,
     netplay: bool,
 ) -> Result<Emulator> {
+    cfg.validate_buster_boards()?;
     let open_disk = |path: &std::path::Path,
                      name: &str,
                      bus: &'static str,
@@ -4135,6 +4238,7 @@ fn build_machine_inner(
                 attach_scsi_host_disks(cfg, |unit, target| {
                     board.attach_drive(unit, timed_scsi(target, cfg, unit))
                 });
+                attach_scsi_tapes(cfg, |unit, target| board.attach_drive(unit, target))?;
                 zorro.add_board(crate::zorro::BoardSpec::a2091(slot))?;
                 info!(
                     "scsi: A2091 controller on the Zorro chain (slot {slot}), ROM {}",
@@ -4168,6 +4272,7 @@ fn build_machine_inner(
                 attach_scsi_host_disks(cfg, |unit, target| {
                     board.attach_drive(unit, timed_scsi(target, cfg, unit))
                 });
+                attach_scsi_tapes(cfg, |unit, target| board.attach_drive(unit, target))?;
                 zorro.add_board(crate::zorro::BoardSpec::a4091(slot))?;
                 info!(
                     "scsi: A4091 controller on the Zorro chain (slot {slot}), ROM {}",
@@ -4435,6 +4540,27 @@ fn build_machine_inner(
     if cfg.c3d.enabled {
         log::warn!("[c3d] enabled = true needs a build with --features c3d; no board is fitted");
     }
+    // NewTek Video Flyer (`[video_slot] flyer`): a Zorro II card whose
+    // window is its shared SRAM; flyer.library finds it by manufacturer
+    // 2191, product 0, and its commands are served in Rust (crate::flyer).
+    // Its drives live in the Toaster's host folder, and it shares a
+    // ribbon (crate::flyer::link) with the Toaster built below: its
+    // channels on inputs 3 and 4, its sound.
+    let flyer_link = cfg
+        .video_slot_flyer
+        .then(crate::flyer::link::FlyerLink::new);
+    if cfg.video_slot_flyer {
+        let slot = devices.len();
+        zorro.add_board(crate::flyer::board_spec(slot))?;
+        let media = cfg
+            .video_slot_media
+            .clone()
+            .unwrap_or_else(crate::paths::toaster_files_dir);
+        info!("flyer: Video Flyer on the Zorro chain (slot {slot})");
+        devices.push(crate::zorro_device::BoardDevice::Flyer(Box::new(
+            crate::flyer::Flyer::new(Some(media)).with_link(flyer_link.clone()),
+        )));
+    }
     // RTG board (`[rtg] card`): the Z3660.card P96 driver drives RTG screens
     // through its register file and framebuffer; see crate::z3660.
     if cfg.rtg == crate::config::RtgCard::Z3660 {
@@ -4609,10 +4735,12 @@ fn build_machine_inner(
     paula.set_mono_output(cfg.audio.channel_mode.is_mono());
     paula.set_stereo_separation(f32::from(cfg.audio.stereo_separation) / 100.0);
     paula.set_led_filter_mode(cfg.audio.filter);
+    crate::audio::set_live_lead_ms(cfg.audio.live_lead_ms);
     if cfg.audio.channel_mode.is_mono() && cfg.audio.stereo_separation != 100 {
         log::warn!("[audio] stereo_separation is ignored while channel_mode is mono");
     }
     let mut bus = Bus::new(mem, paula, floppy);
+    bus.buster.revision = cfg.buster;
     bus.set_ram_init(cfg.ram_init);
     // The printer attaches here (its byte sink is `Send`). A sampler owns a
     // cpal capture stream that is `!Send` on some hosts, so the frontend builds
@@ -4625,6 +4753,19 @@ fn build_machine_inner(
     }
     bus.set_video_standard(cfg.video_standard);
     bus.set_genlock(cfg.genlock);
+    if cfg.video_slot == crate::config::VideoSlotCard::Toaster {
+        let media = cfg
+            .video_slot_media
+            .clone()
+            .unwrap_or_else(crate::paths::toaster_files_dir);
+        let mut card = crate::toaster::Toaster::with_media(Some(media));
+        card.set_preview_overlay(cfg.video_slot_preview_overlay);
+        if let Some(link) = flyer_link {
+            card.set_flyer_link(link);
+        }
+        bus.attach_video_slot(Box::new(card));
+        info!("video slot: Video Toaster 4000 fitted");
+    }
     bus.set_chipset_revisions(cfg.agnus_revision, cfg.denise_revision);
     bus.set_rtc_present(cfg.rtc_present);
     bus.set_rtc_chip(cfg.rtc_chip);
@@ -4774,6 +4915,7 @@ fn build_machine_inner(
                     sdmac.attach_drive(unit, timed_scsi(target, cfg, unit))
                 });
             }
+            drives += attach_scsi_tapes(cfg, |unit, target| sdmac.attach_drive(unit, target))?;
         }
         bus.attach_sdmac(sdmac);
         match drives {
@@ -4794,7 +4936,18 @@ fn build_machine_inner(
     // Ramsey: xSysInfo gives up on the memory controller if it cannot first
     // identify a Fat Gary. Fitting one without the other identifies as neither.
     if cfg.gate_array.is_fat_gary() {
-        bus.attach_gary(crate::gary::Gary::new());
+        // The ROM timing jumpers go with the board, which the Ramsey part
+        // tells apart: -04 on the A3000, -07 on the A4000.
+        let gary = match cfg.mem_controller.ramsey_revision() {
+            Some(crate::ramsey::RamseyRevision::Rev4) => {
+                crate::gary::Gary::new().with_rom_jumpers(crate::gary::ROM_JUMPERS_A3000)
+            }
+            Some(crate::ramsey::RamseyRevision::Rev7) => {
+                crate::gary::Gary::new().with_rom_jumpers(crate::gary::ROM_JUMPERS_A4000)
+            }
+            None => crate::gary::Gary::new(),
+        };
+        bus.attach_gary(gary);
     }
     // The WinUAE-compatible uaelib trap at $F0FF60 (crate::uaelib). Fitted
     // even when a $F00000 extended ROM hides it: the decode order handles
@@ -4840,9 +4993,8 @@ fn build_machine_inner(
             );
         }
     }
-    if !devices.is_empty() {
-        bus.attach_devices(devices);
-    }
+    bus.attach_devices(devices);
+    bus.wire_buster()?;
     bus.input.set_port_device(0, cfg.port_devices[0]);
     bus.input.set_port_device(1, cfg.port_devices[1]);
     info!(
@@ -4892,6 +5044,10 @@ fn build_machine_inner(
     }
     if cfg.cdtv_cd {
         let mut cdtv = crate::cdtv::CdtvController::new();
+        if let Some(path) = &cfg.cdtv_bookmark_path {
+            info!("cdtv: bookmark RAM persisted to {}", path.display());
+            cdtv.set_bookmark_path(path.clone());
+        }
         if let Some(image) = cd_image.take() {
             if cfg.cd_insert_delay_secs > 0.0 {
                 cdtv.insert_disc_after(image, cfg.cd_insert_delay_secs);
@@ -4922,9 +5078,10 @@ fn build_machine_inner(
         let image = std::fs::read(path)
             .with_context(|| format!("reading cartridge image {}", path.display()))?;
         let cartridge = match model {
-            crate::cartridge::CartridgeModel::Hrtmon => crate::cartridge::Cartridge::hrtmon(&image)
-                .with_context(|| format!("cartridge image {}", path.display()))?,
-        };
+            crate::cartridge::CartridgeModel::Hrtmon => crate::cartridge::Cartridge::hrtmon(&image),
+            crate::cartridge::CartridgeModel::Demon2 => crate::cartridge::Cartridge::demon2(&image),
+        }
+        .with_context(|| format!("cartridge image {}", path.display()))?;
         let version = cartridge
             .version()
             .map_or_else(String::new, |(v, r)| format!(" {v}.{r:02}"));
@@ -4985,6 +5142,36 @@ mod tests {
 
     use crate::config::PacingBudget;
     use std::time::{Duration, Instant};
+
+    /// The A2000 profile as built hardware: the B2000 Rev 6.x board is the
+    /// 8372A Agnus with the OCS Denise, 1 MiB of chip RAM and nothing at
+    /// $C00000, the OKI clock in the $DC0000 socket, and the A500's Gary --
+    /// so no Gayle, Fat Gary or Ramsey claims the chip-register space.
+    #[test]
+    fn a2000_rev6_board_builds_with_1mb_chip_an_oki_clock_and_a500_gary() {
+        use crate::chipset::agnus::AgnusRevision;
+        use crate::config::{machine_profile_defaults, MachineModel};
+
+        let cfg = machine_profile_defaults(MachineModel::A2000);
+        let mut emu = super::build_machine(&cfg, Box::new(crate::audio::NullSink), false, true)
+            .expect("the A2000 builds on the bundled boot ROM");
+        assert_eq!(emu.machine_descriptor().machine, Some(MachineModel::A2000));
+        // The 8362 Denise has no DENISEID register to answer with $FC.
+        assert_ne!(emu.bus_mut().custom_read(0x07C, 2) & 0xFF, 0xFC);
+        let bus = emu.bus();
+        assert_eq!(bus.mem.chip_ram.len(), 1024 * 1024);
+        assert!(bus.mem.slow_ram.is_empty());
+        assert!(bus.mem.mb_ram.is_empty());
+        assert_eq!(bus.agnus.revision(), AgnusRevision::Ecs8372Rev4);
+        assert!(bus.rtc_present());
+        assert_eq!(bus.rtc.chip(), crate::rtc::RtcChip::Msm6242);
+        assert!(bus.gayle.is_none());
+        assert!(bus.gary.is_none());
+        assert!(bus.ramsey.is_none());
+        // The internal drive, and only it, is on the floppy bus.
+        assert!(bus.floppy.drive_connected(0));
+        assert!(!bus.floppy.drive_connected(1));
+    }
 
     #[test]
     fn pacing_cost_scales_with_cpu_clock() {
@@ -5995,19 +6182,38 @@ mod tests {
     /// F80030  BRA.S  *          ; trap handler
     /// ```
     fn emulator_with_trap_program() -> super::Emulator {
+        emulator_with_rom_program(
+            crate::config::CpuModel::M68000,
+            &[
+                (0x10, 0x4E71), // NOP
+                (0x12, 0x4E40), // TRAP #0
+                (0x14, 0x60FE), // BRA.S *
+            ],
+            32, // TRAP #0
+        )
+    }
+
+    /// A machine that resets into `words` placed in ROM from $F80010
+    /// (`(offset, word)` pairs), with reset SSP $4000 and `vector`
+    /// pointing at a `BRA.S *` handler at $F80030.
+    fn emulator_with_rom_program(
+        model: crate::config::CpuModel,
+        words: &[(usize, u16)],
+        vector: usize,
+    ) -> super::Emulator {
         let mut rom = vec![0u8; crate::memory::ROM_SIZE];
         let put = |mem: &mut [u8], off: usize, word: u16| {
             mem[off..off + 2].copy_from_slice(&word.to_be_bytes());
         };
-        put(&mut rom, 0x10, 0x4E71); // NOP
-        put(&mut rom, 0x12, 0x4E40); // TRAP #0
-        put(&mut rom, 0x14, 0x60FE); // BRA.S *
+        for &(off, word) in words {
+            put(&mut rom, off, word);
+        }
         put(&mut rom, 0x30, 0x60FE); // handler: BRA.S *
 
         let mut chip_ram = vec![0u8; 512 * 1024];
         chip_ram[0..4].copy_from_slice(&0x0000_4000u32.to_be_bytes()); // reset SSP
         chip_ram[4..8].copy_from_slice(&0x00F8_0010u32.to_be_bytes()); // reset PC
-        chip_ram[32 * 4..32 * 4 + 4].copy_from_slice(&0x00F8_0030u32.to_be_bytes()); // TRAP #0
+        chip_ram[vector * 4..vector * 4 + 4].copy_from_slice(&0x00F8_0030u32.to_be_bytes());
 
         let bus = crate::bus::Bus::new(
             crate::memory::Memory {
@@ -6031,7 +6237,7 @@ mod tests {
         );
         super::Emulator::new(
             bus,
-            crate::config::CpuModel::M68000,
+            model,
             false,
             Default::default(),
             crate::config::PacingBudget::Cycles,
@@ -6201,6 +6407,28 @@ mod tests {
         assert!(emu.machine.stopped());
     }
 
+    #[cfg(feature = "cd32-fmv")]
+    #[test]
+    fn stopped_cpu_naps_no_further_than_the_fail_safe_cap_past_an_unknown_board() {
+        let mut emu = emulator_stopped_waiting_for_vblank(0x2700);
+        let cap = super::INSTRUCTIONS_PER_REALTIME_SLICE;
+        let (_, quiet) = emu.idle_fast_forward_chunk(cap);
+        assert!(
+            quiet.is_some_and(|cck| cck > 64),
+            "without the board the nap runs to a far event: {quiet:?}"
+        );
+        // A board that declares no deadline is not taken as idle.
+        let fmv = crate::cd32_fmv::Cd32Fmv::new(vec![0; 256 * 1024]).unwrap();
+        emu.machine
+            .bus_mut()
+            .attach_devices(vec![crate::zorro_device::BoardDevice::Cd32Fmv(Box::new(
+                fmv,
+            ))]);
+        let (chunk, deadline) = emu.idle_fast_forward_chunk(cap);
+        assert_eq!(deadline, Some(64));
+        assert_eq!(chunk, emu.instructions_for_cck(64).max(1));
+    }
+
     #[test]
     fn stopped_cpu_fast_forward_is_bounded_by_pending_blitter_irq() {
         let mut emu = emulator_stopped_waiting_for_vblank(0x2700);
@@ -6230,6 +6458,69 @@ mod tests {
             "a stopped CPU must nap only as far as the pending INTREQ.BLIT assertion"
         );
         assert_eq!(deadline, Some(1));
+    }
+
+    #[test]
+    fn stopped_cpu_fast_forward_ends_at_an_audio_dma_block_end_interrupt() {
+        use crate::chipset::paula::INT_AUD0;
+
+        // Channel 0 plays a 16-word block from DMA: its interrupt comes
+        // once per block, 2 * 16 * 124 colour clocks apart, and nothing
+        // else is due in between. The CPU is stopped a few words into a
+        // block, with the start-up interrupt already acknowledged.
+        let prepare = || {
+            let mut emu = emulator_stopped_waiting_for_vblank(0x2700);
+            {
+                let bus = emu.machine.bus_mut();
+                bus.custom_write(0x0A0, 2, 0x0000); // AUD0LCH
+                bus.custom_write(0x0A2, 2, 0x2000); // AUD0LCL
+                bus.custom_write(0x0A4, 2, 16); // AUD0LEN
+                bus.custom_write(0x0A6, 2, 124); // AUD0PER
+                bus.custom_write(0x0A8, 2, 0); // AUD0VOL
+                bus.custom_write(0x096, 2, 0x8201); // DMACON: SET DMAEN AUD0EN
+                bus.advance_cpu_idle_devices(4 * 227 + 3 * 248);
+                assert_ne!(bus.paula.intreq & INT_AUD0, 0, "start-up interrupt");
+                bus.custom_write(0x09C, 2, u64::from(INT_AUD0));
+                assert_eq!(bus.paula.intreq & INT_AUD0, 0);
+            }
+            emu
+        };
+
+        // Where Paula raises the block-end interrupt, one colour clock at
+        // a time.
+        let mut reference = prepare();
+        let raised_at = {
+            let bus = reference.machine.bus_mut();
+            let mut left = 2 * 16 * 124 + 2 * 227;
+            while bus.paula.intreq & INT_AUD0 == 0 {
+                assert!(left > 0, "no block-end interrupt");
+                bus.advance_cpu_idle_devices(1);
+                left -= 1;
+            }
+            bus.emulated_cck()
+        };
+
+        // The fast-forward must stop there too, wherever in the block each
+        // nap starts: an interrupt raised inside a nap is only seen when
+        // the nap is over.
+        let mut emu = prepare();
+        let cap = super::INSTRUCTIONS_PER_REALTIME_SLICE;
+        let mut idle = true;
+        let mut naps = 0;
+        while emu.bus().paula.intreq & INT_AUD0 == 0 {
+            emu.run_one_step_mode(&mut idle, cap, true).unwrap();
+            assert!(emu.machine.stopped());
+            naps += 1;
+            assert!(
+                naps < 100_000,
+                "the stopped CPU never reached the interrupt"
+            );
+        }
+        assert_eq!(
+            emu.bus().emulated_cck(),
+            raised_at,
+            "the nap that crossed the block end should have ended at the interrupt"
+        );
     }
 
     #[test]
@@ -6614,11 +6905,253 @@ mod tests {
         }
         assert!(stopped, "TRAP #0 catchpoint did not fire");
         match emu.machine.take_ui_debug_stop() {
-            Some(DebugStop::Exception { vector, .. }) => assert_eq!(vector, 32),
+            Some(
+                stop @ DebugStop::Exception {
+                    vector,
+                    pc,
+                    fault_pc,
+                },
+            ) => {
+                assert_eq!((vector, pc), (32, 0x00F8_0030));
+                // The stop names the TRAP itself, though the CPU stacked
+                // the PC of the instruction after it.
+                assert_eq!(fault_pc, Some(0x00F8_0012));
+                assert_eq!(
+                    stop.describe(),
+                    "Caught TRAP #0 (vector 32) at $F80012, handler $F80030"
+                );
+            }
             other => panic!("expected an exception stop, got {other:?}"),
         }
         // The machine sits in the trap handler.
         assert_eq!(emu.machine.pc() & 0x00FF_FFFF, 0x00F8_0030);
+        assert_eq!(
+            emu.machine.ui_last_exception_stop(),
+            Some(crate::debugger::CaughtException {
+                vector: 32,
+                handler: 0x00F8_0030,
+                fault_pc: Some(0x00F8_0012),
+            })
+        );
+    }
+
+    /// Step `emu` until a debug stop is pending; panics past `budget`.
+    fn step_to_debug_stop(emu: &mut super::Emulator, budget: usize) -> crate::debugger::DebugStop {
+        for _ in 0..budget {
+            emu.debug_step_instructions(1).unwrap();
+            if emu.machine.ui_debug_stop_pending() {
+                return emu.machine.take_ui_debug_stop().unwrap();
+            }
+        }
+        panic!("no debug stop within {budget} instructions");
+    }
+
+    /// Decode the exception frame at A7 of `emu`, stopped at a handler's
+    /// entry, the way the DAP adapter does.
+    #[cfg(feature = "dap")]
+    fn decode_frame_at_a7(
+        emu: &super::Emulator,
+        vector: u16,
+    ) -> crate::debuginfo::unwind::ExceptionFrame {
+        use crate::debuginfo::unwind::{decode_exception_frame, FrameStyle};
+        let style = FrameStyle::for_cpu(&format!("{:?}", emu.machine.cpu_type()));
+        let read = |addr: u32, len: usize| emu.machine.debug_read_memory(addr, len);
+        decode_exception_frame(
+            style,
+            vector,
+            emu.machine.a(7),
+            &mut |a| Some(u16::from_be_bytes(read(a, 2).try_into().ok()?)),
+            &mut |a| Some(u32::from_be_bytes(read(a, 4).try_into().ok()?)),
+        )
+        .unwrap_or_else(|| panic!("{style:?} frame for vector {vector} did not decode"))
+    }
+
+    #[test]
+    fn exception_catch_reports_the_faulting_instruction_not_the_stacked_prefetch_pc() {
+        use crate::debugger::DebugStop;
+        // F80010 MOVEA.L #$1001,A0 / F80016 MOVE.W (A0),D0: a word read at
+        // an odd address, which only the 68000 and 68010 fault.
+        let mut emu = emulator_with_rom_program(
+            crate::config::CpuModel::M68000,
+            &[
+                (0x10, 0x207C),
+                (0x12, 0x0000),
+                (0x14, 0x1001),
+                (0x16, 0x3010),
+                (0x18, 0x60FE),
+            ],
+            3,
+        );
+        assert!(emu.machine.ui_toggle_catch(3));
+        let stop = step_to_debug_stop(&mut emu, 64);
+        assert!(
+            matches!(
+                stop,
+                DebugStop::Exception {
+                    vector: 3,
+                    pc: 0x00F8_0030,
+                    fault_pc: Some(0x00F8_0016),
+                }
+            ),
+            "{stop:?}"
+        );
+        #[cfg(feature = "dap")]
+        {
+            let frame = decode_frame_at_a7(&emu, 3);
+            assert_eq!(frame.access, Some(0x1001));
+            assert_eq!(frame.sr, 0x2700);
+            // The group 0 frame stacks the prefetch address, past the opcode.
+            assert!(
+                (0x00F8_0018..=0x00F8_0020).contains(&frame.stacked_pc),
+                "stacked PC ${:06X}",
+                frame.stacked_pc
+            );
+            assert_eq!(emu.machine.a(7).wrapping_add(frame.size), 0x4000);
+        }
+    }
+
+    #[test]
+    fn exception_catch_and_its_frame_on_every_cpu_model() {
+        use crate::config::CpuModel;
+        use crate::debugger::DebugStop;
+        for model in [
+            CpuModel::M68000,
+            CpuModel::M68010,
+            CpuModel::M68020,
+            CpuModel::M68030,
+            CpuModel::M68040,
+            CpuModel::M68060,
+        ] {
+            // F80010 ILLEGAL: the short frame (format $0 from the 68010).
+            let mut emu = emulator_with_rom_program(model, &[(0x10, 0x4AFC), (0x12, 0x60FE)], 4);
+            assert!(emu.machine.ui_toggle_catch(4));
+            let stop = step_to_debug_stop(&mut emu, 64);
+            assert!(
+                matches!(
+                    stop,
+                    DebugStop::Exception {
+                        vector: 4,
+                        pc: 0x00F8_0030,
+                        fault_pc: Some(0x00F8_0010),
+                    }
+                ),
+                "{model:?}: {stop:?}"
+            );
+            #[cfg(feature = "dap")]
+            {
+                let frame = decode_frame_at_a7(&emu, 4);
+                assert_eq!(frame.sr, 0x2700, "{model:?}");
+                assert_eq!(frame.stacked_pc, 0x00F8_0010, "{model:?}");
+                assert_eq!(frame.access, None, "{model:?}");
+                assert_eq!(
+                    emu.machine.a(7).wrapping_add(frame.size),
+                    0x4000,
+                    "{model:?}"
+                );
+            }
+
+            // F80010 MOVEA.L #$1001,A0 / F80016 JMP (A0): a jump to an odd
+            // address, which faults on every model with its long
+            // bus/address error frame.
+            let mut emu = emulator_with_rom_program(
+                model,
+                &[
+                    (0x10, 0x207C),
+                    (0x12, 0x0000),
+                    (0x14, 0x1001),
+                    (0x16, 0x4ED0),
+                    (0x18, 0x60FE),
+                ],
+                3,
+            );
+            assert!(emu.machine.ui_toggle_catch(3));
+            let stop = step_to_debug_stop(&mut emu, 64);
+            // The 68000 and 68010 take the fault inside the JMP, before the
+            // fetch at the target starts, so the stop names the JMP
+            // (measured on an A500: vAmigaTS addrerr28). From the 68020 on
+            // the faulting access is the first opcode fetch at the target,
+            // and the stop names the target.
+            let expected_fault_pc = match model {
+                CpuModel::M68000 | CpuModel::M68010 => 0x00F8_0016,
+                _ => 0x1001,
+            };
+            assert!(
+                matches!(
+                    stop,
+                    DebugStop::Exception {
+                        vector: 3,
+                        pc: 0x00F8_0030,
+                        fault_pc: Some(fault_pc),
+                    } if fault_pc == expected_fault_pc
+                ),
+                "{model:?}: {stop:?}"
+            );
+            #[cfg(feature = "dap")]
+            {
+                let frame = decode_frame_at_a7(&emu, 3);
+                assert_eq!(frame.sr, 0x2700, "{model:?}");
+                // The 68040 and 68060 record the fetch address word-aligned.
+                assert_eq!(frame.access.map(|a| a & !1), Some(0x1000), "{model:?}");
+                assert_eq!(
+                    emu.machine.a(7).wrapping_add(frame.size),
+                    0x4000,
+                    "{model:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupt_in_master_mode_leaves_its_frame_on_the_master_stack() {
+        use crate::debugger::DebugStop;
+        // F80010 BRA.S *, with the vertical blank enabled.
+        let mut emu =
+            emulator_with_rom_program(crate::config::CpuModel::M68020, &[(0x10, 0x60FE)], 27);
+        assert!(!emu.bus_mut().custom_write(0x09A, 2, 0xC020));
+        // Interrupt stack at $70000, then master mode on a stack at $74000.
+        assert!(emu.machine.debug_set_register(16, 0x2000));
+        assert!(emu.machine.debug_set_register(15, 0x0007_0000));
+        assert!(emu.machine.debug_set_register(16, 0x3000));
+        assert!(emu.machine.debug_set_register(15, 0x0007_4000));
+        assert_eq!(emu.machine.msp(), Some(0x0007_4000));
+        assert!(emu.machine.ui_toggle_catch(27));
+        let stop = step_to_debug_stop(&mut emu, 200_000);
+        assert!(
+            matches!(
+                stop,
+                DebugStop::Exception {
+                    vector: 27,
+                    pc: 0x00F8_0030,
+                    fault_pc: None,
+                }
+            ),
+            "{stop:?}"
+        );
+        // The handler runs on the interrupt stack, above a format $1
+        // throwaway frame; the real frame is on the master stack.
+        assert_eq!(emu.machine.a(7), 0x0006_FFF8);
+        assert_eq!(emu.machine.msp(), Some(0x0007_3FF8));
+        #[cfg(feature = "dap")]
+        {
+            use crate::debuginfo::unwind::{locate_exception_frame, FrameStyle};
+            let read = |addr: u32, len: usize| emu.machine.debug_read_memory(addr, len);
+            let frame = locate_exception_frame(
+                FrameStyle::Formatted,
+                27,
+                emu.machine.a(7),
+                emu.machine.msp(),
+                &mut |a| Some(u16::from_be_bytes(read(a, 2).try_into().ok()?)),
+                &mut |a| Some(u32::from_be_bytes(read(a, 4).try_into().ok()?)),
+            )
+            .unwrap();
+            assert_eq!((frame.at, frame.format), (0x0007_3FF8, Some(0)));
+            assert_eq!(frame.at.wrapping_add(frame.size), 0x0007_4000);
+            assert_eq!(frame.sr & 0x3000, 0x3000, "stacked SR {:04X}", frame.sr);
+            assert_eq!(frame.stacked_pc, 0x00F8_0010);
+        }
+        // A 68000 has no master stack.
+        let emu = emulator_with_trap_program();
+        assert_eq!(emu.machine.msp(), None);
     }
 
     #[test]
@@ -6652,10 +7185,16 @@ mod tests {
             emu.machine.sr(),
         );
         match emu.machine.take_ui_debug_stop() {
-            Some(DebugStop::Exception { vector, pc }) => {
+            Some(DebugStop::Exception {
+                vector,
+                pc,
+                fault_pc,
+            }) => {
                 assert_eq!(vector, 27);
                 // Stopped at the handler's entry, before it executes.
                 assert_eq!(pc, 0x00F8_0014);
+                // An interrupt arrives between instructions: none raised it.
+                assert_eq!(fault_pc, None);
             }
             other => panic!("expected an exception stop, got {other:?}"),
         }
@@ -6775,6 +7314,58 @@ mod tests {
             emu.retired_instructions >= retired_at_anchor,
             "the position coordinate stays monotonic across an anchor restore"
         );
+    }
+
+    /// The run-ahead anchor sits inside a field (here a mid-field quantum
+    /// stands in for a step the guest held open, or the slice past a
+    /// boundary). A restore that rebuilt the capture the way a save-state
+    /// load does blocked that field, so a burst could end with no completed
+    /// field to present (#1065). The rollback form keeps it.
+    #[test]
+    fn runahead_restore_keeps_the_anchor_field_presentable() {
+        let mut emu = emulator_with_audio(Box::new(crate::audio::NullSink));
+        assert!(emu.step_runahead_frame().unwrap());
+        emu.step_frame().unwrap();
+        assert!(emu.bus().frame_render_available());
+        assert_ne!(
+            emu.bus().agnus.vpos,
+            0,
+            "the anchor must fall inside a field"
+        );
+        let anchor_field = emu.bus().emulated_frames();
+        let blob = emu.runahead_snapshot().unwrap();
+
+        assert!(emu.step_runahead_frame().unwrap());
+        emu.runahead_restore(&blob).unwrap();
+        assert!(
+            emu.bus().frame_render_available(),
+            "the last completed field survives the restore"
+        );
+
+        assert!(emu.step_runahead_frame().unwrap());
+        assert_eq!(emu.bus().emulated_frames(), anchor_field + 1);
+        assert!(
+            emu.bus().frame_render_available(),
+            "the field in progress at the anchor completes presentable"
+        );
+    }
+
+    /// A speculative run-ahead frame is a whole field, not a CPU-budget
+    /// quantum: it ends in the slice that crossed the next field boundary.
+    #[test]
+    fn runahead_frame_step_ends_just_past_the_next_field_boundary() {
+        let mut emu = emulator_with_audio(Box::new(crate::audio::NullSink));
+        emu.step_frame().unwrap();
+        for _ in 0..3 {
+            let field = emu.bus().emulated_frames();
+            assert!(emu.step_runahead_frame().unwrap());
+            assert_eq!(emu.bus().emulated_frames(), field + 1);
+            assert_eq!(
+                emu.bus().agnus.vpos,
+                0,
+                "the step stops on the first line of the new field"
+            );
+        }
     }
 
     /// Paula's host output preferences: volume percent, mono, stereo

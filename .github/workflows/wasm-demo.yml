@@ -2,15 +2,16 @@ name: Browser demo
 
 # Builds the wasm browser frontend (crates/copperline-web) and publishes it
 # to the copperline.dev website repository (CopperlineHQ/copperline.github.io)
-# under /try when a v* tag is pushed on a vN release branch, so the in-browser
-# emulator always matches the latest release. A workflow_dispatch trigger allows
+# under /try when a v* tag is pushed on main, so the in-browser emulator
+# always matches the latest release. A workflow_dispatch trigger allows
 # re-publishing from whatever ref it is run on without cutting a release.
 #
 # The page shell (try/index.html) is hand-written in the website repository
 # and left alone. This workflow replaces the parts that must change together
 # with the emulator: the wasm-bindgen bundle (try/pkg), the JS glue that
 # drives the WebEmu API (try/try.js, the netplay modules and QR license,
-# try/render-stride.js, try/serial-telnet.js, try/audio-worklet.js, sourced from
+# try/render-stride.js, try/audio-gate.js, try/input-map.js, try/present-2d.js,
+# try/serial-telnet.js, try/audio-worklet.js, sourced from
 # crates/copperline-web/www), and the AROS ROMs (try/aros).
 #
 # Pushing to the website repository needs the SITE_DEPLOY_KEY secret: the
@@ -23,11 +24,11 @@ on:
 
 concurrency:
   group: wasm-demo-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   release-branch:
-    # Publish only tags on a vN release branch; see release-branch.yml.
+    # Publish only tags on main; see release-branch.yml.
     uses: ./.github/workflows/release-branch.yml
 
   publish:
@@ -35,6 +36,7 @@ jobs:
     needs: release-branch
     if: needs.release-branch.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Install the wasm target
@@ -57,9 +59,12 @@ jobs:
         run: |
           set -euo pipefail
           V=version_131
-          curl --location --silent --show-error --fail \
-            https://github.com/WebAssembly/binaryen/releases/download/$V/binaryen-$V-x86_64-linux.tar.gz \
-            | tar xz
+          SHA256=b5bf1f0eaf17c63ee588ff7a5954dc8f6ce2c26989051c66f24dfe9ece3e46db
+          curl --location --silent --show-error --fail --output binaryen.tar.gz \
+            https://github.com/WebAssembly/binaryen/releases/download/$V/binaryen-$V-x86_64-linux.tar.gz
+          echo "$SHA256  binaryen.tar.gz" | sha256sum --check --strict -
+          tar xzf binaryen.tar.gz
+          rm binaryen.tar.gz
           echo "$PWD/binaryen-$V/bin" >> "$GITHUB_PATH"
       - name: Build the web crate
         working-directory: crates/copperline-web
@@ -151,6 +156,9 @@ jobs:
              crates/copperline-web/pkg/copperline_web_bg.wasm site/try/pkg/
           cp crates/copperline-web/www/try.js \
              crates/copperline-web/www/render-stride.js \
+             crates/copperline-web/www/audio-gate.js \
+             crates/copperline-web/www/input-map.js \
+             crates/copperline-web/www/present-2d.js \
              crates/copperline-web/www/netplay.js \
              crates/copperline-web/www/netplay-rtc.js \
              crates/copperline-web/www/netplay-watch.js \

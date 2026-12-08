@@ -101,6 +101,18 @@ impl App {
         let csynth_custom_font = false;
 
         let save_slots = self.save_slot_stamps();
+        // Listed on each build, which is each open and each pick: listing
+        // opens no drive, and a disc put in since the last open shows up.
+        let cd_drive = self.emu.bus().cd_drive_present();
+        let host_cd_drives = if cd_drive {
+            crate::cdrom::host::list_drives().unwrap_or_else(|e| {
+                warn!("cd: could not list the host's CD/DVD drives: {e:#}");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        let cd_host_drive = self.emu.bus().cd_host_drive().map(str::to_string);
         let state = MenuState {
             player: crate::video::player_profile(),
             player_save_states: crate::video::player_save_states(),
@@ -114,9 +126,14 @@ impl App {
             vsync: self.vsync,
             warp: !self.emu.paced(),
             warp_speed: self.warp_speed,
+            warp_input_yield: self.warp_yields_to_input,
             rewind: self.rewind_armed,
             recording: self.recorder.is_some(),
+            video_format: self.video_format,
+            clip_format: self.clip_format,
             input_recording: self.input_recorder.is_some(),
+            card_outputs: !self.card_monitors.is_empty(),
+            card_recording: self.card_monitors.program_recording(),
             autofire_hz: self.autofire_hz,
             run_ahead_frames: self.run_ahead_frames,
             joystick_input_mode: self.joystick_input_mode,
@@ -139,6 +156,10 @@ impl App {
                 card.path()
                     .map_or_else(|| card.describe(), display_file_name)
             }),
+            cd_drive,
+            cd_disc: self.emu.bus().cd_disc_inserted(),
+            cd_host_drive: cd_host_drive.as_deref(),
+            host_cd_drives: &host_cd_drives,
             pixel_aspect: crate::video::pixel_aspect(),
             overscan: self.overscan,
             scaling: crate::video::display_scaling(),
@@ -235,10 +256,7 @@ impl App {
         if !closes {
             // The menu stays up, so rebuild it: a toggle that has just been
             // flipped should read as flipped.
-            let fullscreen = self
-                .render
-                .as_ref()
-                .is_some_and(|r| r.window.fullscreen().is_some());
+            let fullscreen = self.window_fullscreen();
             self.ui.menu_rows = self.build_menu(fullscreen);
         }
         self.request_redraw();
@@ -276,6 +294,10 @@ impl App {
             A::EjectPcmciaCard => {
                 self.eject_pcmcia_card();
             }
+            A::InsertHostCd(drive) => {
+                self.insert_cd_image_from_path(std::path::Path::new(&drive));
+            }
+            A::EjectCd => self.eject_cd(),
 
             A::SetAudioOutput(choice) => {
                 let want = match choice {
@@ -549,10 +571,45 @@ impl App {
                 }
                 self.request_redraw();
             }
+            A::ToggleWarpInputYield => {
+                self.warp_yields_to_input = !self.warp_yields_to_input;
+                let state = if self.warp_yields_to_input {
+                    "on"
+                } else {
+                    "off"
+                };
+                info!("warp yield to input: {state}");
+                // Off takes hold at once rather than after the grace a
+                // click may have just started.
+                self.update_warp_input_yield();
+                self.show_osd(format!("Warp yield to input: {state}"));
+                self.request_redraw();
+            }
 
             A::ToggleRecord => self.toggle_recording(),
+            A::SetVideoFormat(format) => {
+                self.video_format = format;
+                info!("video recording format: {}", format.label());
+                let label = format.menu_label();
+                if format == crate::config::VideoFormat::Mp4 && self.ffmpeg().is_none() {
+                    self.show_osd(format!("Video format: {label} -- no ffmpeg found"));
+                } else if self.recorder.is_some() {
+                    self.show_osd(format!("Video format: {label} (from the next recording)"));
+                } else {
+                    self.show_osd(format!("Video format: {label}"));
+                }
+                self.request_redraw();
+            }
             A::ToggleRecordInput => self.toggle_input_recording(),
-            A::SaveClip => self.save_clip_gif(),
+            A::ToggleCardRecord => self.toggle_card_recording(),
+            A::ShowCardMonitors => self.show_card_monitors(),
+            A::SetClipFormat(format) => {
+                self.clip_format = format;
+                info!("clip format: {}", format.label());
+                self.show_osd(format!("Clip format: {}", format.menu_label()));
+                self.request_redraw();
+            }
+            A::SaveClip => self.save_clip(),
             A::SaveNativeScreenshot => self.take_native_screenshot(),
 
             A::SaveState => self.save_state_interactive(),
@@ -1168,10 +1225,7 @@ impl App {
         self.ui.menu_nav.reset();
         if self.ui.menu_open {
             self.set_mouse_captured(false);
-            let fullscreen = self
-                .render
-                .as_ref()
-                .is_some_and(|r| r.window.fullscreen().is_some());
+            let fullscreen = self.window_fullscreen();
             self.ui.menu_rows = self.build_menu(fullscreen);
             // The menu opens with its last row chosen -- the foot of
             // the list is where it hangs from -- so a hand on the

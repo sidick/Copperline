@@ -35,6 +35,19 @@ impl WarpSource {
     }
 }
 
+/// What a completed run-ahead burst could show from its future field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunAheadFuture {
+    /// A field the display had not shown was rendered from the future Bus.
+    Presented,
+    /// Nothing newer to show: the display already holds the field the burst
+    /// ended on (the guest held a field open), or no field has completed
+    /// since a reset.
+    Unchanged,
+    /// A new completed field was there but rendering produced nothing.
+    Unrenderable,
+}
+
 /// The programmatic warp holds in force, one slot per source that can
 /// hold one (`Manual` never does). Each holder releases only its own; the
 /// machine re-paces when the last one goes, and the manual toggle or power
@@ -104,6 +117,78 @@ impl WarpHolds {
     }
 }
 
+/// Who needs the reverse-debug snapshot ring or the PC history. Both cost
+/// host time on every emulated frame while they record (a snapshot
+/// serializes the whole machine, and the PC history keeps the JIT off), so
+/// each is armed while anyone holds it and released when its last holder
+/// leaves (`App::hold_time_travel`, `App::hold_pc_history`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureSource {
+    /// A ring armed from the `COPPERLINE_DBG_RR*` environment before the
+    /// window opened, held for the machine Copperline started with.
+    Environment,
+    /// The user's rewind recording (Emulation Settings -> Rewind).
+    Rewind,
+    /// The debugger window or the console, while either is open.
+    Inspector,
+    /// An attached `--gdb-gui` session.
+    Gdb,
+    /// A `--control-gui` client that has asked for reverse history.
+    Control,
+}
+
+/// The holders of one capture (the ring, or the PC history), one slot per
+/// source, like [`WarpHolds`]: each holder joins and leaves on its own,
+/// and the capture is released when the set empties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CaptureHolds(u8);
+
+impl CaptureHolds {
+    /// Precedence for the settings a re-armed ring takes (`first`).
+    const ORDER: [CaptureSource; 5] = [
+        CaptureSource::Rewind,
+        CaptureSource::Inspector,
+        CaptureSource::Gdb,
+        CaptureSource::Control,
+        CaptureSource::Environment,
+    ];
+
+    fn bit(source: CaptureSource) -> u8 {
+        match source {
+            CaptureSource::Environment => 1,
+            CaptureSource::Rewind => 2,
+            CaptureSource::Inspector => 4,
+            CaptureSource::Gdb => 8,
+            CaptureSource::Control => 16,
+        }
+    }
+
+    pub(super) fn insert(&mut self, source: CaptureSource) {
+        self.0 |= Self::bit(source);
+    }
+
+    pub(super) fn remove(&mut self, source: CaptureSource) {
+        self.0 &= !Self::bit(source);
+    }
+
+    pub(super) fn contains(self, source: CaptureSource) -> bool {
+        self.0 & Self::bit(source) != 0
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn iter(self) -> impl Iterator<Item = CaptureSource> {
+        Self::ORDER.into_iter().filter(move |s| self.contains(*s))
+    }
+
+    /// The holder whose settings a re-armed ring takes.
+    fn first(self) -> Option<CaptureSource> {
+        self.iter().next()
+    }
+}
+
 /// What `App::set_warp` did: whether pacing actually changed, and why not
 /// when a request could not be honoured (or a release left the machine
 /// warping for another holder).
@@ -120,28 +205,212 @@ pub(super) const WARP_NOTE_BRIDGED: &str =
 pub(super) const WARP_NOTE_CAPTURE: &str = "capture run is unpaced end to end; warp is fixed";
 
 impl App {
+    /// The budget (MiB) and capture interval (frames) `source` arms the
+    /// snapshot ring with when nothing else is recording.
+    fn capture_ring_settings(&self, source: CaptureSource) -> (usize, u64) {
+        let fallback = (
+            crate::debugger::RR_DEFAULT_BUDGET_MB,
+            crate::debugger::RR_DEFAULT_INTERVAL_FRAMES,
+        );
+        match source {
+            CaptureSource::Rewind => (self.rewind_budget_mb, self.rewind_interval_frames),
+            // A conservative interval keeps the per-snapshot serialize off
+            // the critical path of the debugger's own Run and Step Frame.
+            CaptureSource::Inspector => (
+                crate::debugger::RR_DEFAULT_BUDGET_MB,
+                DEBUGGER_REVERSE_INTERVAL_FRAMES,
+            ),
+            #[cfg(feature = "gdb")]
+            CaptureSource::Gdb => self.gdb_ring_settings().unwrap_or(fallback),
+            #[cfg(feature = "control")]
+            CaptureSource::Control => self.control_ring_settings().unwrap_or(fallback),
+            _ => fallback,
+        }
+    }
+
+    /// `source` joins the snapshot ring's holders. The first holder arms
+    /// the ring at its own settings, and a ring already recording keeps
+    /// its settings and history -- except that the rewind recording
+    /// restarts it at the rewind budget and interval, the interval its
+    /// hotkey steps back by. With `anchor`, an empty ring takes its first
+    /// snapshot now, so reverse history reaches back to this moment;
+    /// callers are between frames or at a stop.
+    pub(super) fn hold_time_travel(&mut self, source: CaptureSource, anchor: bool) {
+        self.ring_holds.insert(source);
+        if source == CaptureSource::Rewind || !self.emu.time_travel_enabled() {
+            let (budget_mb, interval_frames) = self.capture_ring_settings(source);
+            self.emu.enable_time_travel(budget_mb, interval_frames);
+        }
+        if anchor {
+            if let Err(e) = self.emu.debug_ensure_time_travel_anchor() {
+                warn!("reverse ring: could not take the first snapshot: {e:#}");
+            }
+        }
+    }
+
+    /// `source` no longer needs the snapshot ring; the last holder to
+    /// leave releases it and its snapshots.
+    pub(super) fn release_time_travel(&mut self, source: CaptureSource) {
+        if !self.ring_holds.contains(source) {
+            return;
+        }
+        self.ring_holds.remove(source);
+        if self.ring_holds.is_empty() {
+            self.emu.disable_time_travel();
+        }
+    }
+
+    /// `source` joins the PC history's holders, the first arming it.
+    pub(super) fn hold_pc_history(&mut self, source: CaptureSource) {
+        self.pc_history_holds.insert(source);
+        if !self.emu.machine.ui_pc_history_enabled() {
+            self.emu.machine.ui_set_pc_history_enabled(true);
+        }
+    }
+
+    /// `source` no longer needs the PC history; the last holder to leave
+    /// stops it.
+    pub(super) fn release_pc_history(&mut self, source: CaptureSource) {
+        if !self.pc_history_holds.contains(source) {
+            return;
+        }
+        self.pc_history_holds.remove(source);
+        if self.pc_history_holds.is_empty() {
+            self.emu.machine.ui_set_pc_history_enabled(false);
+        }
+    }
+
+    /// The debugger window and the console hold the ring for their reverse
+    /// controls and the PC history for Recent PCs while either is open:
+    /// bring their holds in line after one opens or closes. Opening takes
+    /// no first snapshot; captures accrue once the machine advances.
+    pub(super) fn sync_inspector_capture_holds(&mut self) {
+        if self.debugger_panel.is_some() || self.console_panel.is_some() {
+            self.hold_time_travel(CaptureSource::Inspector, false);
+            self.hold_pc_history(CaptureSource::Inspector);
+        } else {
+            self.release_time_travel(CaptureSource::Inspector);
+            self.release_pc_history(CaptureSource::Inspector);
+        }
+    }
+
+    /// The machine was replaced by a fresh one, which records neither the
+    /// ring nor the PC history: arm them again for the holders still in
+    /// place, the ring at the rewind settings when rewind is among them
+    /// and otherwise at the first holder's.
+    pub(super) fn rearm_capture_holds(&mut self) {
+        // The environment armed the ring of the machine Copperline started
+        // with, not of the machines built after it.
+        self.ring_holds.remove(CaptureSource::Environment);
+        let lead = if self.ring_holds.contains(CaptureSource::Rewind) {
+            Some(CaptureSource::Rewind)
+        } else {
+            self.ring_holds.first()
+        };
+        match lead {
+            Some(source) => {
+                let (budget_mb, interval_frames) = self.capture_ring_settings(source);
+                self.emu.enable_time_travel(budget_mb, interval_frames);
+                // Every holder but the inspectors reaches back to the
+                // moment it armed; keep that on the new machine.
+                if self
+                    .ring_holds
+                    .iter()
+                    .any(|holder| holder != CaptureSource::Inspector)
+                {
+                    if let Err(e) = self.emu.debug_ensure_time_travel_anchor() {
+                        warn!("reverse ring: could not take the first snapshot: {e:#}");
+                    }
+                }
+            }
+            None => self.emu.disable_time_travel(),
+        }
+        self.emu
+            .machine
+            .ui_set_pc_history_enabled(!self.pc_history_holds.is_empty());
+    }
+
     /// Toggle borderless fullscreen on the main window. Borderless (not
     /// exclusive) keeps the compositor path and the existing Resized-driven
     /// surface rebuild; the presentation already letterboxes any window
     /// shape, so no display-mode change is wanted.
     pub(super) fn toggle_fullscreen(&mut self) {
-        let Some(window) = self.render.as_ref().map(|r| r.window.clone()) else {
+        if self.render.is_none() {
             return;
-        };
-        if window.fullscreen().is_some() {
-            window.set_fullscreen(None);
+        }
+        if self.window_fullscreen() {
+            self.set_window_fullscreen(None);
             info!("fullscreen off");
             self.show_osd("Fullscreen off");
         } else {
-            window.set_fullscreen(Some(Fullscreen::Borderless(self.selected_host_monitor())));
+            self.set_window_fullscreen(Some(Fullscreen::Borderless(self.selected_host_monitor())));
             info!("fullscreen on");
             self.show_osd(format!(
                 "Fullscreen on ({HOST_SHORTCUT_MODIFIER_LABEL}+F restores)"
             ));
             // Fullscreen leaves no desktop to reach for, so auto mode takes
-            // the grab here as well as on focus: entering fullscreen does
-            // not itself change the focus, so no Focused event follows.
+            // the grab here as well as on focus (and click mode does when
+            // the status bar is hidden): entering fullscreen does not
+            // itself change the focus, so no Focused event follows.
             self.apply_auto_mouse_capture();
+        }
+    }
+
+    /// Ask the main window to enter (`Some`) or leave (`None`) fullscreen,
+    /// and hold the request until the window reports it.
+    pub(super) fn set_window_fullscreen(&mut self, fullscreen: Option<Fullscreen>) {
+        let Some(r) = &self.render else {
+            return;
+        };
+        // The report from before the request: on a host that answers at
+        // once, the change to the new state is what confirms it.
+        let reported = r.window.fullscreen().is_some();
+        let on = fullscreen.is_some();
+        r.window.set_fullscreen(fullscreen);
+        self.fullscreen_request = Some(FullscreenRequest::new(on, reported, Instant::now()));
+    }
+
+    /// Whether the main window reports itself fullscreen right now. Use it
+    /// for what depends on the window really being fullscreen (taking the
+    /// pointer); [`Self::window_fullscreen`] is the user's choice.
+    pub(super) fn reported_fullscreen(&self) -> bool {
+        self.render
+            .as_ref()
+            .is_some_and(|r| r.window.fullscreen().is_some())
+    }
+
+    /// Whether the main window is fullscreen as the user chose it: what was
+    /// last asked of it while it has not caught up, otherwise what it
+    /// reports (see [`effective_fullscreen`]). False with no window.
+    pub(super) fn window_fullscreen(&self) -> bool {
+        self.render.is_some()
+            && effective_fullscreen(
+                self.reported_fullscreen(),
+                self.fullscreen_request,
+                Instant::now(),
+            )
+    }
+
+    /// Drop a fullscreen request once the window has moved to it, or once
+    /// it has waited too long for that, so a later change the window
+    /// manager makes on its own (a compositor shortcut, the macOS title-bar
+    /// button) reads through again. A confirmed entry is when click mode
+    /// may take the pointer in a fullscreen window showing only the
+    /// display: toggling only asked for fullscreen, and a compositor may
+    /// refuse it.
+    pub(super) fn settle_fullscreen_request(&mut self) {
+        let Some(mut request) = self.fullscreen_request else {
+            return;
+        };
+        match request.observe(self.reported_fullscreen(), Instant::now()) {
+            FullscreenReport::Pending => self.fullscreen_request = Some(request),
+            FullscreenReport::Expired => self.fullscreen_request = None,
+            FullscreenReport::Confirmed => {
+                self.fullscreen_request = None;
+                if request.fullscreen {
+                    self.apply_auto_mouse_capture();
+                }
+            }
         }
     }
 
@@ -302,12 +571,17 @@ impl App {
         if !gate.started() {
             return false;
         }
-        // Storage activity as the front panel shows it: the floppy LED and
-        // the (non-draining, timestamp-latched) HDD LED. CD-DA playback is
-        // deliberately not activity -- CD data traffic rides the HDD LED,
-        // and a menu's background audio must not hold the warp forever.
-        let panel = self.emu.bus().front_panel_status();
-        let storage_active = panel.fdd_led_on || panel.hdd_led == Some(true);
+        // Storage activity: a selected, spinning floppy drive and the
+        // (non-draining, timestamp-latched) HDD LED. Not the floppy LEDs,
+        // which burn for as long as a motor stays latched on behind a
+        // deselected drive: a loader that leaves its motor running must
+        // not hold the warp until the timeout. CD-DA playback is
+        // deliberately not activity either -- CD data traffic rides the
+        // HDD LED, and a menu's background audio must not hold the warp
+        // forever.
+        let bus = self.emu.bus();
+        let storage_active =
+            bus.floppy.selected_drive_spinning() || bus.front_panel_status().hdd_led == Some(true);
         let now = self.emu.bus().emulated_seconds();
         match gate.note(now, storage_active) {
             crate::warpboot::WarpBootOutcome::Waiting => false,
@@ -743,6 +1017,168 @@ impl App {
         }
     }
 
+    /// Run one local (non-netplay) scheduler pass: a committed quantum plus
+    /// warp's output frame skip, or under run-ahead a committed field plus
+    /// its speculative fields.
+    /// Returns `Some(rendered)` when a completed run-ahead burst handled
+    /// presentation itself, `rendered` saying whether a new image went up;
+    /// the caller must then skip its generic render, which would present
+    /// the rewound anchor's older field. `None` leaves rendering to it.
+    pub(super) fn step_local_burst(&mut self, headless_capture: bool) -> Option<bool> {
+        // Host mouse motion held back by the per-frame limit goes
+        // in now that the frame may have moved on.
+        self.deliver_host_mouse_motion();
+        self.update_warp_input_yield();
+        let (total_frames, runahead, time_budget) = self.burst_frames(headless_capture);
+        let burst_start = Instant::now();
+        let mut frames_done = 0usize;
+        let mut anchor_end_seconds: Option<f64> = None;
+        let mut anchor_snapshot: Option<Vec<u8>> = None;
+        let mut burst_complete = true;
+        self.emu.set_runahead_phase(runahead > 0);
+        loop {
+            let speculative = runahead > 0 && frames_done > 0;
+            self.emu.set_runahead_speculative(speculative);
+            // Run-ahead steps whole fields, the committed anchor included:
+            // the ordinary paced quantum is shorter than a field, so a burst
+            // of quanta would neither commit one field per refresh nor look
+            // the configured number of fields ahead. Warp and ordinary
+            // passes keep the quantum.
+            let step = if runahead > 0 {
+                self.emu.step_runahead_frame()
+            } else {
+                #[cfg(feature = "control")]
+                {
+                    self.control_step_frame().map(|()| true)
+                }
+                #[cfg(not(feature = "control"))]
+                {
+                    self.emu.step_frame().map(|()| true)
+                }
+            };
+            let field_ended = match step {
+                Ok(ended) => ended,
+                Err(e) => {
+                    error!("emulator step halted: {e:?}");
+                    self.cpu_halted = true;
+                    self.sync_live_audio_suspension();
+                    burst_complete = false;
+                    break;
+                }
+            };
+            #[cfg(feature = "control")]
+            if !speculative {
+                self.control_emit_events();
+            }
+            frames_done += 1;
+            if runahead > 0 && frames_done == 1 {
+                anchor_end_seconds = Some(self.emu.bus().emulated_seconds());
+                match self.emu.runahead_snapshot() {
+                    Ok(blob) => anchor_snapshot = Some(blob),
+                    Err(e) => {
+                        warn!("run-ahead disabled: anchor snapshot failed: {e:?}");
+                        self.drop_run_ahead();
+                        burst_complete = false;
+                        break;
+                    }
+                }
+            }
+            // Surface a CPU stop before any host gate can end this
+            // burst. Otherwise a simultaneous warp transition defers the
+            // pending stop until the next pass, which retires one extra
+            // instruction before the debugger receives it.
+            let stopped = self.surface_debug_stop();
+            // Poll even when stopped so automatic warp ends at the same
+            // load boundary and stays coherent with the paused target.
+            if self.poll_warp_launch() || stopped {
+                burst_complete = false;
+                break;
+            }
+            // The warp-boot gate ends its warp the frame its
+            // timestamp or storage-idle condition holds.
+            if self.poll_warp_boot() {
+                burst_complete = false;
+                break;
+            }
+            // The guest's warpmode() through the uaelib trap starts or
+            // ends its warp at the frame it was made. Committed frames
+            // only: a flip on a speculative frame would abandon the
+            // run-ahead anchor mid-burst.
+            if !speculative && self.service_uaelib() {
+                burst_complete = false;
+                break;
+            }
+            // A remote run_until frame/cck target completes the
+            // pending resume and pauses at its boundary.
+            #[cfg(feature = "control")]
+            if self.control_run_target_reached() {
+                burst_complete = false;
+                break;
+            }
+            // A field the guest holds open (VHPOSW/VPOSW writes) does not
+            // end: present what the burst has rather than run more capped
+            // steps on the window thread.
+            if frames_done >= total_frames || !field_ended {
+                break;
+            }
+            if let Some(budget) = time_budget {
+                if burst_start.elapsed() >= budget {
+                    burst_complete = false;
+                    break;
+                }
+            }
+        }
+        self.emu.set_runahead_phase(false);
+        self.emu.set_runahead_speculative(false);
+        if runahead == 0 {
+            return None;
+        }
+        let speculated = frames_done > 1;
+        let mut presentation = None;
+        if burst_complete && speculated {
+            // Rendering must finish while the future Bus is still live.
+            // The worker otherwise races the restore and the generic
+            // renderer can present the anchor instead.
+            match self.present_runahead_future() {
+                RunAheadFuture::Presented => presentation = Some(true),
+                RunAheadFuture::Unchanged => presentation = Some(false),
+                RunAheadFuture::Unrenderable => {
+                    error!("run-ahead disabled: speculative frame was not renderable");
+                    self.drop_run_ahead();
+                    burst_complete = false;
+                }
+            }
+        }
+        self.restore_runahead_anchor(anchor_snapshot.as_deref(), burst_complete, speculated);
+        // Include snapshot, render, and restore cost in the same
+        // display-period budget by pacing last against the anchor.
+        if let Some(anchor_end) = anchor_end_seconds {
+            self.emu.pace_runahead_burst(anchor_end);
+        }
+        presentation
+    }
+
+    /// Present the field a completed speculative burst ended on, while its
+    /// Bus is still live. Each burst commits one field, so it normally ends
+    /// on a field the display has not shown. One that ends on the field
+    /// already shown (the guest held a field open past the step limit) or
+    /// with no completed field since a reset is not a failure: the display
+    /// keeps its image, as an ordinary quantum that completes no field
+    /// does.
+    pub(super) fn present_runahead_future(&mut self) -> RunAheadFuture {
+        let target = self.emu.bus().emulated_frames();
+        if !self.emu.bus().frame_render_available()
+            || self.last_rendered_emulated_frame == Some(target)
+        {
+            return RunAheadFuture::Unchanged;
+        }
+        if self.finish_render_for_current_frame() {
+            RunAheadFuture::Presented
+        } else {
+            RunAheadFuture::Unrenderable
+        }
+    }
+
     fn control_client_attached(&self) -> bool {
         #[cfg(feature = "control")]
         {
@@ -1108,106 +1544,236 @@ impl App {
         }
     }
 
+    /// Start Record Video into a new, time-stamped file in the recordings
+    /// folder, in the configured format. An MP4 needs ffmpeg; without one
+    /// the recording is an AVI, and says so.
     pub(super) fn start_recording(&mut self) {
-        self.start_recording_to(crate::recorder::auto_filename());
+        let mut path = crate::recorder::auto_filename();
+        let mut no_ffmpeg = false;
+        if self.video_format == crate::config::VideoFormat::Mp4 {
+            if self.ffmpeg().is_some() {
+                path.set_extension("mp4");
+            } else {
+                warn!(
+                    "no ffmpeg found to make an MP4 recording (install it, or set \
+                     [recording] ffmpeg); recording an AVI instead"
+                );
+                no_ffmpeg = true;
+            }
+        }
+        if self.start_recording_to(path.clone()) && no_ffmpeg {
+            self.show_osd(format!(
+                "Recording {} (no ffmpeg for MP4)",
+                display_file_name(&path)
+            ));
+        }
     }
 
-    pub(super) fn start_recording_to(&mut self, path: PathBuf) {
+    /// Start recording to `path`: as it is for an AVI, or for an MP4 (by
+    /// its name, see [`crate::recorder::mp4::is_mp4`]) into an AVI beside
+    /// it that becomes the MP4 when the recording stops. Whether it
+    /// started.
+    pub(super) fn start_recording_to(&mut self, path: PathBuf) -> bool {
+        let (capture, mp4) = if crate::recorder::mp4::is_mp4(&path) {
+            (crate::recorder::mp4::avi_beside(&path), Some(path.clone()))
+        } else {
+            (path.clone(), None)
+        };
         // The capture canvas: a recording is the aspect's own picture,
         // whatever the window is drawing (integer scaling of the tv aspect
         // draws from a square canvas the recording never sees).
         let rows = crate::video::capture_height();
-        match crate::recorder::VideoRecorder::create(&path, FB_WIDTH, rows) {
+        let started = match recording::Recording::create(&capture, rows) {
             Ok(rec) => {
                 // The Paula tap collects the mixed stereo output from this
-                // point on; capture_recorder_output drains it every frame.
+                // point on. Each submitted render takes its own interval.
                 self.emu.bus_mut().paula.set_audio_capture_enabled(true);
-                info!("recording video+audio to {}", path.display());
+                if mp4.is_some() {
+                    info!(
+                        "recording video+audio to {} (captured into {})",
+                        path.display(),
+                        capture.display()
+                    );
+                } else {
+                    info!("recording video+audio to {}", path.display());
+                }
                 self.show_osd(format!("Recording {}", display_file_name(&path)));
                 self.recorder = Some(rec);
+                self.recording_mp4 = mp4;
+                true
             }
             Err(e) => {
                 warn!("recording start failed: {e:#}");
                 self.show_osd("Recording start failed (see log)");
+                false
             }
-        }
+        };
         self.request_redraw();
+        started
+    }
+
+    pub(super) fn stop_failed_recording(&mut self) {
+        if self.recorder.as_ref().is_some_and(|rec| rec.failed) {
+            self.stop_recording();
+        }
     }
 
     pub(super) fn stop_recording(&mut self) {
-        let Some(mut rec) = self.recorder.take() else {
-            return;
-        };
-        let samples = self.emu.bus_mut().paula.take_captured_audio();
-        self.emu.bus_mut().paula.set_audio_capture_enabled(false);
-        rec.push_audio(&samples);
-        let seconds = rec.recorded_seconds();
-        let path = rec.path().to_path_buf();
-        match rec.finish() {
-            Ok(()) => {
-                info!(
-                    "recording saved: {} ({seconds:.1}s of emulated time)",
-                    path.display()
-                );
-                self.show_osd(format!(
-                    "Saved {} ({seconds:.1}s)",
-                    display_file_name(&path)
-                ));
-            }
-            Err(e) => {
-                warn!("recording save failed ({}): {e:#}", path.display());
-                self.show_osd("Recording save failed (see log)");
-            }
+        if let Some(message) = self.finish_recording() {
+            self.show_osd(message);
         }
         self.request_redraw();
     }
 
-    /// Feed the active recording: drain the audio captured during the
-    /// quantum just stepped and, when a new emulated frame was rendered,
-    /// append it with the presentation-scaled picture.
-    pub(super) fn capture_recorder_output(&mut self, rendered: bool) {
-        if self.recorder.is_none() {
-            return;
-        }
+    /// Stop the active recording and finish its file: an AVI is complete
+    /// here; an MP4 recording's AVI is handed to ffmpeg, whose outcome
+    /// [`Self::poll_mp4_saves`] reports. The OSD line saying what
+    /// happened, or None when nothing was recording.
+    pub(super) fn finish_recording(&mut self) -> Option<String> {
+        self.drain_recording_renders();
+        let rec = self.recorder.take()?;
+        let mp4 = self.recording_mp4.take();
         let samples = self.emu.bus_mut().paula.take_captured_audio();
-        let mut failure = None;
-        if let Some(rec) = self.recorder.as_mut() {
-            rec.push_audio(&samples);
-            if rendered {
-                // The recorder's frame size is fixed at FB_WIDTH; average a
-                // 35 ns canvas's pixel pairs down to it first.
-                if self.present_width != FB_WIDTH {
-                    screenshot::downsample_x_into(
-                        &self.present_fb,
-                        self.present_width,
-                        self.present_rows,
-                        FB_WIDTH,
-                        &mut self.record_scratch_fb,
-                    );
-                    screenshot::scale_y_into(
-                        &self.record_scratch_fb,
-                        FB_WIDTH,
-                        self.present_rows,
-                        crate::video::capture_height(),
-                        &mut self.record_fb,
-                    );
-                } else {
-                    screenshot::scale_y_into(
-                        &self.present_fb,
-                        FB_WIDTH,
-                        self.present_rows,
-                        crate::video::capture_height(),
-                        &mut self.record_fb,
-                    );
-                }
-                if let Err(e) = rec.push_frame(&self.record_fb) {
-                    failure = Some(e);
-                }
+        self.emu.bus_mut().paula.set_audio_capture_enabled(false);
+        let avi = rec.path().to_path_buf();
+        let seconds = match rec.finish(&samples) {
+            Ok(seconds) => seconds,
+            Err(e) => {
+                warn!("recording save failed ({}): {e:#}", avi.display());
+                return Some("Recording save failed (see log)".into());
+            }
+        };
+        let Some(mp4) = mp4 else {
+            info!(
+                "recording saved: {} ({seconds:.1}s of emulated time)",
+                avi.display()
+            );
+            return Some(format!("Saved {} ({seconds:.1}s)", display_file_name(&avi)));
+        };
+        let Some(ffmpeg) = self.ffmpeg() else {
+            warn!(
+                "no ffmpeg to make {}; the recording stays {} ({seconds:.1}s of emulated time)",
+                mp4.display(),
+                avi.display()
+            );
+            return Some(format!(
+                "Saved {} (no ffmpeg for MP4)",
+                display_file_name(&avi)
+            ));
+        };
+        let options = crate::recorder::mp4::Mp4Options::doubled();
+        match crate::recorder::mp4::Conversion::start(&ffmpeg, &avi, &mp4, &options) {
+            Ok(conversion) => {
+                info!(
+                    "recording captured ({seconds:.1}s of emulated time); {} is making {}",
+                    ffmpeg.display(),
+                    mp4.display()
+                );
+                self.mp4_saves.push((conversion, seconds));
+                Some(format!("Saving {}...", display_file_name(&mp4)))
+            }
+            Err(e) => {
+                warn!(
+                    "making {}: {e:#}; the recording stays {}",
+                    mp4.display(),
+                    avi.display()
+                );
+                Some(format!(
+                    "MP4 failed, kept {} (see log)",
+                    display_file_name(&avi)
+                ))
             }
         }
-        if let Some(e) = failure {
-            warn!("recording frame write failed, stopping capture: {e:#}");
-            self.stop_recording();
+    }
+
+    /// The ffmpeg MP4 recordings are made with, if there is one.
+    pub(super) fn ffmpeg(&self) -> Option<PathBuf> {
+        crate::ffmpeg::find(self.ffmpeg_path.as_deref(), &[])
+    }
+
+    /// Report the MP4 recordings ffmpeg has finished making since the
+    /// last call.
+    pub(super) fn poll_mp4_saves(&mut self) {
+        let mut i = 0;
+        while i < self.mp4_saves.len() {
+            let Some(outcome) = self.mp4_saves[i].0.poll() else {
+                i += 1;
+                continue;
+            };
+            let (conversion, seconds) = self.mp4_saves.remove(i);
+            match outcome {
+                Ok(()) => {
+                    info!(
+                        "recording saved: {} ({seconds:.1}s of emulated time)",
+                        conversion.mp4().display()
+                    );
+                    self.show_osd(format!(
+                        "Saved {} ({seconds:.1}s)",
+                        display_file_name(conversion.mp4())
+                    ));
+                }
+                Err(e) => {
+                    warn!(
+                        "making {}: {e:#}; the recording stays {}",
+                        conversion.mp4().display(),
+                        conversion.avi().display()
+                    );
+                    self.show_osd(format!(
+                        "MP4 failed, kept {} (see log)",
+                        display_file_name(conversion.avi())
+                    ));
+                }
+            }
+            self.request_redraw();
+        }
+    }
+
+    pub(super) fn drain_recording_renders(&mut self) {
+        while !self.recording_audio.is_empty() && self.render_worker.is_some() {
+            self.collect_threaded_render_results(true);
+        }
+        self.discard_missing_recording_frames();
+    }
+
+    pub(super) fn discard_missing_recording_frames(&mut self) {
+        if !self.recording_audio.is_empty() {
+            warn!("render worker disconnected with recording frames pending");
+            self.recording_audio.clear();
+            if let Some(rec) = self.recorder.as_mut() {
+                rec.failed = true;
+            }
+        }
+    }
+
+    pub(super) fn record_presented_picture(&mut self, samples: Vec<(f32, f32)>) {
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.submit(self.present_fb_generation, samples, || {
+                match self.rtg_present_dims {
+                    Some(dims) => recording::Picture::Rtg {
+                        pixels: Arc::clone(&self.rtg_fb.native),
+                        dims,
+                    },
+                    None => recording::Picture::Chipset {
+                        pixels: self.present_fb[..self.present_width * self.present_rows].to_vec(),
+                        width: self.present_width,
+                        rows: self.present_rows,
+                    },
+                }
+            });
+        }
+    }
+
+    /// A framing change can submit the same field again while paused.
+    /// Keep that repaint out of the video and retain its audio for the next field.
+    pub(super) fn take_recording_frame_audio(&mut self) -> Option<Vec<(f32, f32)>> {
+        let rec = self.recorder.as_mut()?;
+        rec.begin_frame(self.emu.bus().emulated_frames())
+            .then(|| self.emu.bus_mut().paula.take_captured_audio())
+    }
+
+    pub(super) fn record_synchronous_frame(&mut self) {
+        if let Some(samples) = self.take_recording_frame_audio() {
+            self.record_presented_picture(samples);
         }
     }
 
@@ -1216,13 +1782,12 @@ impl App {
     /// -- into `clip_fb`, returning its width and height.
     fn presented_capture_frame(&mut self) -> (usize, usize) {
         let src_rows = self.present_rows;
-        if self.rtg_present_dims.is_some() {
+        if let Some(dims) = self.rtg_present_dims {
             // An RTG board's frame already has one presentation row per
             // board row, as the screenshot path saves it.
             let width = self.present_width;
             self.clip_fb.clear();
-            self.clip_fb
-                .extend_from_slice(&self.present_fb[..src_rows * width]);
+            self.clip_fb.extend_from_slice(self.rtg_fb.capture(dims));
             return (width, src_rows);
         }
         let mut out = std::mem::take(&mut self.clip_fb);
@@ -1290,10 +1855,11 @@ impl App {
         self.present_fb_generation = self.present_fb_generation.wrapping_add(1);
     }
 
-    /// Save Clip as GIF (shortcut / menu item): write the ring's frames to
-    /// an auto-named file in the recordings folder on a background thread
-    /// and flash the outcome on the OSD when it lands.
-    pub(super) fn save_clip_gif(&mut self) {
+    /// Save Clip (shortcut / menu item): write the ring's frames to an
+    /// auto-named file in the recordings folder, in the configured clip
+    /// format, on a background thread and flash the outcome on the OSD
+    /// when it lands.
+    pub(super) fn save_clip(&mut self) {
         if self.clip_settings.seconds == 0 {
             self.show_osd("Clip ring is off ([recording] clip_seconds = 0)");
             return;
@@ -1309,7 +1875,7 @@ impl App {
         let (frames, end) = ring.clip();
         let fps = ring.fps();
         let span = ring.span_seconds();
-        let path = crate::gifclip::auto_filename();
+        let path = crate::gifclip::auto_filename(self.clip_format);
         info!(
             "saving clip: {} frames ({span:.1}s at {fps} fps) to {}",
             frames.len(),
@@ -1318,7 +1884,7 @@ impl App {
         self.show_osd(format!("Saving {}...", display_file_name(&path)));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
-            .name("gif-clip".into())
+            .name("clip-writer".into())
             .spawn(move || {
                 let result = crate::gifclip::write_clip(&path, &frames, fps, Some(end))
                     .map(|written| (path, written, span));
@@ -1333,8 +1899,9 @@ impl App {
 
     /// Write the ring's frames to `path` now, on this thread: the
     /// interactive save without its background thread and auto-named file.
+    /// The format follows `path`'s extension.
     #[cfg(test)]
-    pub(super) fn save_clip_gif_to(&self, path: &std::path::Path) -> Result<u32> {
+    pub(super) fn save_clip_to(&self, path: &std::path::Path) -> Result<u32> {
         let ring = self
             .clip_ring
             .as_ref()
@@ -1417,7 +1984,8 @@ impl App {
                         })?;
                         let file = std::fs::File::create(path)
                             .with_context(|| format!("creating clip {}", path.display()))?;
-                        capture.writer = Some(crate::gifclip::GifWriter::new(
+                        capture.writer = Some(crate::gifclip::ClipWriter::new(
+                            crate::gifclip::ClipFormat::for_path(path),
                             std::io::BufWriter::new(file),
                             width,
                             height,
@@ -1601,14 +2169,12 @@ impl App {
             return self.capture_native_image();
         }
         let src_rows = self.present_rows;
-        if self.rtg_present_dims.is_some() {
+        if let Some(dims) = self.rtg_present_dims {
             // An RTG board's frame already has one presentation row per
             // board row: capture it at that height, matching the control
             // protocol's capture, instead of scaling to the chipset glass.
             return super::present::PresentImage {
-                pixels: std::borrow::Cow::Borrowed(
-                    &self.present_fb[..src_rows * self.present_width],
-                ),
+                pixels: std::borrow::Cow::Borrowed(self.rtg_fb.capture(dims)),
                 width: self.present_width as u32,
                 height: src_rows as u32,
             };
@@ -1633,7 +2199,11 @@ impl App {
         capture_field_map_for(CaptureFramingInputs::of(self))
     }
 
-    pub(super) fn save_screenshot(&self, path: &std::path::Path) {
+    pub(super) fn save_screenshot(&mut self, path: &std::path::Path) {
+        // A card that composes its outputs on a thread of its own finishes
+        // the fields of this instant first, so the monitor pictures saved
+        // beside the capture are the same on every run.
+        self.emu.bus_mut().settle_video_slot_outputs();
         self.save_screenshot_with_mode(path, self.native_screenshots);
     }
 
@@ -1643,6 +2213,7 @@ impl App {
             Ok(()) => info!("screenshot saved: {}", path.display()),
             Err(e) => warn!("screenshot save failed ({}): {e:#}", path.display()),
         }
+        self.save_card_monitor_shots(path);
     }
 
     fn capture_native_image(&self) -> super::present::PresentImage<'static> {
@@ -1697,10 +2268,20 @@ impl App {
     pub(super) fn show_osd(&mut self, text: impl Into<String>) {
         self.osd = Some(Osd {
             text: text.into(),
+            short: None,
             expires_at: Instant::now() + OSD_DURATION,
             warning: false,
         });
         self.request_redraw();
+    }
+
+    /// [`Self::show_osd`] with a shorter form of the message for a display
+    /// region too narrow for the whole of `text`.
+    pub(super) fn show_osd_with_short(&mut self, text: impl Into<String>, short: &str) {
+        self.show_osd(text);
+        if let Some(osd) = self.osd.as_mut() {
+            osd.short = Some(short.to_string());
+        }
     }
 
     /// Say something that did not go as asked, in amber. Otherwise as
@@ -1709,10 +2290,18 @@ impl App {
     pub(super) fn warn_osd(&mut self, text: impl Into<String>) {
         self.osd = Some(Osd {
             text: text.into(),
+            short: None,
             expires_at: Instant::now() + OSD_DURATION,
             warning: true,
         });
         self.request_redraw();
+    }
+
+    /// Whether an overlay message is on screen now.
+    pub(super) fn osd_showing(&self) -> bool {
+        self.osd
+            .as_ref()
+            .is_some_and(|osd| Instant::now() < osd.expires_at)
     }
 
     /// The overlay text to draw this frame, or None when nothing is
@@ -1752,9 +2341,13 @@ impl App {
             log_frame_dump_metadata(state.dumped, &self.emu);
         }
         let src_rows = self.present_rows;
+        let pixels = self
+            .rtg_present_dims
+            .map(|dims| self.rtg_fb.capture(dims))
+            .unwrap_or(&self.present_fb);
         let result = save_present_frame(
             &path,
-            &self.present_fb,
+            pixels,
             src_rows,
             self.present_width,
             self.overscan,
@@ -1818,6 +2411,17 @@ impl App {
             self.engage_warp_boot();
         }
         self.request_redraw();
+    }
+
+    /// Power-cycle the machine, as pressing the power button off and on
+    /// again would: a cold boot (RAM cleared) from whatever media is in the
+    /// drives, which the cold reset leaves where it is. A machine already
+    /// off is just switched on.
+    pub(super) fn power_cycle(&mut self) {
+        if self.powered_on {
+            self.power_off();
+        }
+        self.toggle_power();
     }
 
     /// Open the real floppy drives this machine's configuration asks for.
@@ -1997,6 +2601,7 @@ impl App {
         }
         self.held_rawkeys = [false; 128];
         self.live_held_rawkeys = [false; 128];
+        self.host_key_holds.clear();
         self.reset_render_pipeline();
         self.last_fdd_track = None;
         paint_test_screen(&mut self.fb);
@@ -2023,6 +2628,7 @@ impl App {
             if clear_host_keys {
                 self.held_rawkeys = [false; 128];
                 self.live_held_rawkeys = [false; 128];
+                self.host_key_holds.clear();
             }
         }
     }

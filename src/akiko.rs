@@ -32,7 +32,8 @@
 //! CD-DA sectors into the host mixer ring (44.1 kHz, the mixer's native
 //! rate) and sends the drive's start/end notification packets.
 
-use crate::cdrom::{to_bcd, CdImage, CdTrack, LEADIN_SECTORS, RAW_SECTOR_BYTES};
+use crate::cdrom::subcode::q_channel_position;
+use crate::cdrom::{to_bcd, CdImage, LEADIN_SECTORS, RAW_SECTOR_BYTES, SUBCODE_FRAME_BYTES};
 use crate::cdtrace::{CdCommandKind, CdOutcome, CdStream, CdTrace};
 use crate::chipset::paula::CdAudioRing;
 
@@ -79,9 +80,6 @@ const TOC_REPEAT: u32 = 3;
 
 /// Colour clocks per 1/75th second (one single-speed CD frame).
 const CCK_PER_CD_FRAME: u32 = crate::chipset::paula::PAULA_CLOCK_HZ / 75;
-/// One subcode frame per sector: 98 bytes of P-W symbols less the two
-/// sync patterns, as the drive hands them to Akiko.
-const SUBCODE_FRAME_BYTES: usize = 96;
 
 /// The drive firmware returns its cached TOC over the command channel,
 /// independently of the 75-sector/s optical data path. A single-track TOC
@@ -407,7 +405,7 @@ impl Nvram {
         if self.dirty {
             if let Some(path) = &self.path {
                 if let Err(e) = crate::paths::ensure_parent(path)
-                    .and_then(|()| std::fs::write(path, &self.memory))
+                    .and_then(|()| crate::paths::write_replacing(path, &self.memory))
                 {
                     // Stay dirty so the next STOP retries: a transient
                     // host error must not lose the EEPROM contents (save
@@ -708,14 +706,18 @@ impl Akiko {
         log::info!("akiko: disc ejected");
     }
 
-    /// System reset: clear controller state but keep the mounted disc
-    /// and the NVRAM contents.
+    /// System reset: clear controller state but keep the mounted disc,
+    /// a disc still settling in the tray, and the NVRAM contents.
     pub fn reset(&mut self) {
         // A guest reset does not stop the mechanism: the disc keeps
         // spinning and the lead-in stays cached, which is why a warm
         // CD32 reboot reaches the boot screen far faster than a cold
-        // power-on (toc_spin_up_cck stays cleared below).
+        // power-on (toc_spin_up_cck stays cleared below). Nor does it
+        // stop the tray: a disc loaded just before the reset still lands
+        // when the tray settles, as the CDTV drive's does.
         let disc = self.disc.take();
+        let pending = self.pending_disc.take();
+        let delay = self.insert_delay_cck;
         let toc = std::mem::take(&mut self.toc);
         let path = self.nvram.path.take();
         let memory = std::mem::take(&mut self.nvram.memory);
@@ -723,6 +725,8 @@ impl Akiko {
         trace.reset();
         *self = Self::default();
         self.disc = disc;
+        self.pending_disc = pending;
+        self.insert_delay_cck = delay;
         self.toc = toc;
         self.nvram.path = path;
         self.nvram.memory = memory;
@@ -1123,6 +1127,66 @@ impl Akiko {
         self.trace.set_now(batch_end);
         self.handler();
         self.run_internal(mem);
+    }
+
+    /// Whether the drive is playing CD-DA into the mixer.
+    pub fn audio_playing(&self) -> bool {
+        self.playing && !self.paused
+    }
+
+    /// When the CD controller next changes, on its own, its INT2 line or
+    /// guest memory (see [`crate::zorro_device::DeviceDeadline`]).
+    ///
+    /// `tick` settles the response, command and status paths completely
+    /// (`handler` and `run_internal` run to a fixed point), so after a tick
+    /// the controller moves again only when one of its countdowns expires:
+    /// the command turnaround, a DMA channel's start-up delay, the sector,
+    /// TOC-packet and CD-DA cadences, or a delayed disc insert. The cadence
+    /// counters handle one expiry per tick, so they are deadlines even when
+    /// their expiry changes nothing visible. The exceptions due at the very
+    /// next tick are a DMA channel ready to move a byte (TX moves one per
+    /// tick), and a status push-back or play notification that `handler`
+    /// has not delivered yet.
+    pub fn next_deadline(&self) -> crate::zorro_device::DeviceDeadline {
+        let countdown = |cck: i64| u32::try_from(cck.max(1)).unwrap_or(u32::MAX);
+        let mut next = [
+            countdown(i64::from(self.read_counter_cck)),
+            countdown(i64::from(self.frame_counter_cck)),
+            countdown(i64::from(self.audio_counter_cck)),
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(1);
+        let mut due = |cck: u32| next = next.min(cck.max(1));
+        if self.command_active > 0 {
+            due(self.command_active);
+        }
+        if self.pending_disc.is_some() {
+            // Mounts once the delay has gone below zero.
+            due(countdown(self.insert_delay_cck.saturating_add(1)));
+        }
+        let rx_ready = self.receive_length != 0
+            && self.flags & CDFLAG_RXD != 0
+            && self.cdcomrxinx != self.cdcomrxcmp;
+        if rx_ready {
+            due(self.rx_dma_delay_cck);
+        }
+        let tx_ready = self.flags & CDFLAG_TXD != 0
+            && self.flags & CDFLAG_ENABLE == 0
+            && self.cdcomtxinx != self.cdcomtxcmp
+            && self.tx_fifo_has_room();
+        if tx_ready {
+            due(self.tx_dma_delay_cck);
+        }
+        let push_back = self.receive_length == 0
+            && (self.cd_initialized == 0
+                || self.media_notify
+                || (self.cd_initialized >= 2 && self.audio_notify != 0)
+                || (self.toc_counter >= 0 && self.command_active == 0 && self.frame_sync));
+        if push_back {
+            due(1);
+        }
+        crate::zorro_device::DeviceDeadline::In(next)
     }
 
     /// Produce the next CD-DA sector of the running play command, with
@@ -1868,14 +1932,14 @@ impl Akiko {
     /// alternating between its two 128-byte halves, appends the $FFFF
     /// $0000 end marker, advances the offset register by 100, and raises
     /// the subcode interrupt -- WinUAE's akiko.cpp delivery sequence.
-    /// Only the Q channel carries anything: image formats store no
-    /// subchannel data, so it is regenerated from the TOC.
+    /// The frame is the image's (`CdImage::subcode_frame`): the position
+    /// in Q always, and R-W (CD+G) when the image stored them.
     fn deliver_subcode(&mut self, mem: &mut (impl DmaSpace + ?Sized), sector: u32) {
         if self.flags & CDFLAG_SUBCODE == 0 {
             return;
         }
-        let frame = match self.disc.as_ref() {
-            Some(disc) => subcode_frame(disc.tracks(), sector),
+        let frame = match self.disc.as_mut() {
+            Some(disc) => disc.subcode_frame(sector),
             None => [0u8; SUBCODE_FRAME_BYTES],
         };
         self.subcodeoffset = if self.subcodeoffset >= 128 { 0 } else { 128 };
@@ -2106,82 +2170,10 @@ fn sector_in_data_track(toc: &[TocEntry], sector: u32) -> bool {
     false
 }
 
-/// The Q-channel CRC: CRC-16-CCITT (x^16 + x^12 + x^5 + 1, zero seed)
-/// over the ten payload bytes, transmitted inverted (Red Book).
-fn q_channel_crc(payload: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &byte in payload {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
-    }
-    !crc
-}
-
-fn write_bcd_msf(out: &mut [u8], frames: u32) {
-    out[0] = to_bcd((frames / (60 * 75)) as u8);
-    out[1] = to_bcd(((frames / 75) % 60) as u8);
-    out[2] = to_bcd((frames % 75) as u8);
-}
-
-/// The twelve Q-channel bytes of the subcode frame at disc sector
-/// `sector`: an ADR 1 position packet (control nibble, track, index,
-/// track-relative MSF, zero, absolute MSF, CRC), all BCD. A sector in
-/// the gap before a track's INDEX 01 belongs to that track as index 0
-/// with the relative time counting down, as the pickup sees it.
-fn q_channel_position(tracks: &[CdTrack], sector: u32) -> [u8; 12] {
-    let mut q = [0u8; 12];
-    let (control, number, index, relative) =
-        match tracks.iter().rposition(|t| sector >= t.start_sector) {
-            Some(i) => {
-                let track = &tracks[i];
-                let next = tracks.get(i + 1);
-                match next {
-                    Some(next) if sector >= track.start_sector + track.sector_count => {
-                        (next.kind, next.number, 0, next.start_sector - sector)
-                    }
-                    _ => (track.kind, track.number, 1, sector - track.start_sector),
-                }
-            }
-            // Lead-in side of the first track: its pregap, counting down.
-            None => match tracks.first() {
-                Some(first) => (first.kind, first.number, 0, first.start_sector - sector),
-                None => return q,
-            },
-        };
-    q[0] = if control.is_data() { 0x41 } else { 0x01 };
-    q[1] = to_bcd(number);
-    q[2] = to_bcd(index);
-    write_bcd_msf(&mut q[3..6], relative);
-    write_bcd_msf(&mut q[7..10], sector + LEADIN_SECTORS);
-    let crc = q_channel_crc(&q[..10]);
-    q[10] = (crc >> 8) as u8;
-    q[11] = crc as u8;
-    q
-}
-
-/// One subcode frame as the drive delivers it: bit-interleaved, byte i
-/// carrying bit i of every channel with P in bit 7 and Q in bit 6. P
-/// and R-W stay blank; Q is the position packet.
-fn subcode_frame(tracks: &[CdTrack], sector: u32) -> [u8; SUBCODE_FRAME_BYTES] {
-    let q = q_channel_position(tracks, sector);
-    let mut frame = [0u8; SUBCODE_FRAME_BYTES];
-    for (i, byte) in frame.iter_mut().enumerate() {
-        if q[i / 8] & (0x80 >> (i % 8)) != 0 {
-            *byte |= 0x40;
-        }
-    }
-    frame
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cdrom::subcode::q_channel_crc;
     use crate::cdrom::DATA_SECTOR_BYTES;
     use std::io::Write;
     use std::path::PathBuf;
@@ -2262,6 +2254,23 @@ mod tests {
         akiko.toc_spin_up_cck = 0;
         akiko.rearm_cold_spin_up();
         assert_eq!(akiko.toc_spin_up_cck, 0);
+    }
+
+    #[test]
+    fn a_disc_settling_in_the_tray_lands_after_a_reset() {
+        // A reset (warm or the power cycle's) does not stop the tray: the
+        // disc loaded just before it still mounts once the tray settles.
+        let mut chip = vec![0u8; 64 * 1024];
+        let mut ring = CdAudioRing::default();
+        let mut akiko = Akiko::new();
+        akiko.insert_disc_after(test_disc(), 0.01);
+        akiko.reset();
+        akiko.rearm_cold_spin_up();
+        assert!(akiko.has_disc(), "the disc is still in the tray");
+        assert!(akiko.disc.is_none(), "and has not landed yet");
+        let tray = (0.01 * f64::from(crate::chipset::paula::PAULA_CLOCK_HZ)) as u32;
+        akiko.tick(tray + 1, &mut chip, &mut ring);
+        assert!(akiko.disc.is_some(), "the tray settled after the reset");
     }
 
     #[test]
@@ -2483,6 +2492,34 @@ mod tests {
         i2c::stop(&mut akiko, &mut chip);
     }
 
+    /// The EEPROM file holds every CD32 save game and is rewritten whole
+    /// at each STOP. The old file has to stay complete until the new one
+    /// is: a write cut short would leave a short file that loads as
+    /// blank. A second name for the old file shows which happened.
+    #[test]
+    fn nvram_flush_replaces_the_file_instead_of_truncating_it() {
+        let mut chip = no_chip();
+        let mut akiko = Akiko::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cd32-nvram.bin");
+        let old_name = dir.path().join("old-name.bin");
+        std::fs::write(&path, vec![0x11u8; 1024]).unwrap();
+        std::fs::hard_link(&path, &old_name).unwrap();
+        akiko.set_nvram_path(path.clone());
+
+        i2c::start(&mut akiko, &mut chip);
+        assert!(!i2c::write_byte(&mut akiko, &mut chip, 0xA2));
+        assert!(!i2c::write_byte(&mut akiko, &mut chip, 0x42));
+        assert!(!i2c::write_byte(&mut akiko, &mut chip, 0xDE));
+        i2c::stop(&mut akiko, &mut chip);
+
+        assert_eq!(std::fs::read(&path).unwrap()[0x142], 0xDE);
+        assert!(
+            std::fs::read(&old_name).unwrap() == vec![0x11u8; 1024],
+            "the old NVRAM file was overwritten in place"
+        );
+    }
+
     /// A failed backing-file write must leave the EEPROM dirty so a
     /// later STOP retries; clearing it up front would silently drop the
     /// NVRAM contents (save games) on a transient host error.
@@ -2647,13 +2684,6 @@ mod tests {
             }
         }
         q
-    }
-
-    #[test]
-    fn q_channel_crc_is_inverted_crc16_ccitt() {
-        // CRC-16/XMODEM's check value for "123456789" is $31C3; the Q
-        // channel transmits the complement.
-        assert_eq!(q_channel_crc(b"123456789"), !0x31C3);
     }
 
     #[test]
@@ -2858,6 +2888,56 @@ mod tests {
             i = i.wrapping_add(1);
         }
         out
+    }
+
+    #[test]
+    fn nothing_leaves_the_controller_before_its_deadline() {
+        use crate::zorro_device::DeviceDeadline;
+        // Drive a command exchange and the boot-time status traffic in
+        // deadline-sized steps: one colour clock short of each deadline,
+        // neither the INT2 line, the request latch nor guest memory may
+        // have moved.
+        let mut ring = CdAudioRing::default();
+        let mut chip = vec![0u8; 64 * 1024];
+        let mut akiko = Akiko::new();
+        akiko.insert_disc(test_disc());
+        const MISC: u32 = 0x0000_1000;
+        akiko.write(AKIKO_BASE + 0x14, 4, MISC, &mut chip);
+        akiko.write(AKIKO_BASE + 0x24, 4, CDFLAG_TXD | CDFLAG_RXD, &mut chip);
+        akiko.write(
+            AKIKO_BASE + 0x10,
+            4,
+            CDINT_DRIVERECV | CDINT_RXDMADONE,
+            &mut chip,
+        );
+        let tx_base = (MISC | 0x200) as usize;
+        let cmd = [0x05u8]; // status
+        chip[tx_base] = cmd[0];
+        chip[tx_base + 1] = 0xFFu8.wrapping_sub(cmd[0]);
+        akiko.write(AKIKO_BASE + 0x1F, 1, 0xFF, &mut chip);
+        akiko.write(AKIKO_BASE + 0x1D, 1, 2, &mut chip);
+
+        let mut steps = 0;
+        let mut elapsed = 0u64;
+        while elapsed < 4 * u64::from(CCK_PER_CD_FRAME) {
+            let DeviceDeadline::In(due) = akiko.next_deadline() else {
+                panic!("the controller always has a cadence deadline");
+            };
+            let before = (akiko.int2_line(), akiko.intreq, chip.clone());
+            if due > 1 {
+                akiko.tick(due - 1, &mut chip, &mut ring);
+                let after = (akiko.int2_line(), akiko.intreq, chip.clone());
+                assert!(
+                    before == after,
+                    "a change before the deadline at step {steps}"
+                );
+            }
+            akiko.tick(1, &mut chip, &mut ring);
+            elapsed += u64::from(due);
+            steps += 1;
+        }
+        assert!(akiko.cdcomrxinx != 0, "the status reply arrived");
+        assert!(steps > 4, "deadlines cut the run into events: {steps}");
     }
 
     #[test]

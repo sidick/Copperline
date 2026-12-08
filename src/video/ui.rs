@@ -19,11 +19,15 @@ use crate::config::MachineModel;
 use crate::debugger::{BreakCond, CondOp, CondOperand};
 use crate::heatmap;
 
+mod canvas;
 mod configuration;
 mod states;
+pub(in crate::video) use canvas::{outline, Canvas, FrameCanvas};
 pub(crate) use configuration::HOST_DISK_VISIBLE_ROWS;
 use configuration::*;
-pub(in crate::video) use configuration::{clip_path_to_chars, control_live, SAVE_ACTIONS};
+pub(in crate::video) use configuration::{
+    clip_path_to_chars, control_live, egui_view, SAVE_ACTIONS,
+};
 #[cfg(feature = "game-library")]
 pub(in crate::video) use configuration::{
     library_favourite_rows, library_version_max, library_visible_rows,
@@ -570,13 +574,21 @@ pub struct DropChooserState {
 }
 
 /// Interactive state of the Input Mapping panel: a working copy of the
-/// keyboard map that is only committed to disk on Save, plus which mapping is
-/// on screen and which row (if any) is waiting for a key press.
+/// keyboard map that is only committed to disk on Save, plus which tab is on
+/// screen and which row (if any) is waiting for a key press.
 pub struct InputMapPanel {
     /// Keyboard mapping being edited (0 = controller 1, 1 = controller 2).
     pub mapping: usize,
+    /// Whether the Amiga Keys tab is on screen instead of `mapping`.
+    pub amiga_keys: bool,
+    /// The Amiga Keys page on screen: [`MAP_KEY_ROWS`] entries of
+    /// `keymap::AMIGA_KEYS` from `page * MAP_KEY_ROWS`.
+    pub page: usize,
     /// Control armed for capture: the next bindable key press binds to it.
     pub capturing: Option<crate::keymap::JoyControl>,
+    /// Amiga key armed for capture, as an index into `keymap::AMIGA_KEYS`:
+    /// the next remappable host key pressed is moved onto it.
+    pub capturing_key: Option<usize>,
     /// Working copy of the map. Edits here do not reach the live machine
     /// until Save.
     pub map: crate::keymap::KeyMap,
@@ -584,20 +596,65 @@ pub struct InputMapPanel {
     pub message: String,
 }
 
+/// The panel's resting hint on a controller tab.
+pub const INPUT_MAP_CONTROLLER_HINT: &str = "Click Set, then press the key to bind.";
+/// The panel's resting hint on the Amiga Keys tab.
+pub const INPUT_MAP_KEYS_HINT: &str = "Click Set, then press the host key that should type it.";
+
 impl InputMapPanel {
     pub fn new(map: crate::keymap::KeyMap) -> Self {
         Self {
             mapping: 0,
+            amiga_keys: false,
+            page: 0,
             capturing: None,
+            capturing_key: None,
             map,
-            message: "Click Set, then press the key to bind.".to_string(),
+            message: INPUT_MAP_CONTROLLER_HINT.to_string(),
         }
     }
 
-    /// Bind a captured host key to the armed control. Returns false (and
-    /// leaves the row armed) for a key that cannot be bound, so a stray press
-    /// does not silently cancel the capture.
+    /// Whether a row on either kind of tab is waiting for a key.
+    pub fn armed(&self) -> bool {
+        self.capturing.is_some() || self.capturing_key.is_some()
+    }
+
+    /// Disarm whichever row is waiting for a key.
+    pub fn disarm(&mut self) {
+        self.capturing = None;
+        self.capturing_key = None;
+    }
+
+    /// The `keymap::AMIGA_KEYS` indices on the Amiga Keys page on screen.
+    pub fn page_keys(&self) -> std::ops::Range<usize> {
+        let len = crate::keymap::AMIGA_KEYS.len();
+        let start = (self.page * MAP_KEY_ROWS).min(len);
+        start..(start + MAP_KEY_ROWS).min(len)
+    }
+
+    /// Feed a captured host key to the armed row: bind it to the armed
+    /// control, or move it onto the armed Amiga key. Returns false (and
+    /// leaves the row armed) for a key that cannot be bound, so a stray
+    /// press does not silently cancel the capture.
     pub fn capture_key(&mut self, code: winit::keyboard::KeyCode) -> bool {
+        if let Some(index) = self.capturing_key {
+            let Some(key) = crate::keymap::AMIGA_KEYS.get(index) else {
+                self.capturing_key = None;
+                return false;
+            };
+            if !crate::keymap::is_remappable(code) {
+                self.message = "That key cannot be remapped.".to_string();
+                return false;
+            }
+            self.map.keyboard_mut().set(code, Some(key.rawkey));
+            self.capturing_key = None;
+            self.message = format!(
+                "{} now types {}.",
+                crate::keymap::short_key_label(code),
+                key.label
+            );
+            return true;
+        }
         let Some(control) = self.capturing else {
             return false;
         };
@@ -719,9 +776,9 @@ pub fn panel_control_at(panel: &Panel, pos: (i32, i32)) -> Option<UiControl> {
                 }
             }
         }
-        Panel::InputMap(_) => {
-            for (control, button_rect) in input_map_control_rects(rect) {
-                if button_rect.contains(pos) {
+        Panel::InputMap(panel) => {
+            for (control, button_rect) in input_map_control_rects(rect, panel) {
+                if button_rect.contains(pos) && input_map_control_live(panel, control) {
                     return Some(control);
                 }
             }
@@ -914,6 +971,15 @@ pub enum UiControl {
     RemapDefaults,
     /// Input Mapping: persist the edited map and apply it.
     RemapSave,
+    /// Input Mapping: show the Amiga Keys tab.
+    RemapKeysTab,
+    /// Input Mapping: page the Amiga Keys tab on (true) or back (false).
+    RemapKeysPage(bool),
+    /// Input Mapping: arm Amiga key N (an index into `keymap::AMIGA_KEYS`)
+    /// for capture: the next host key pressed is moved onto it.
+    RemapKeyBind(usize),
+    /// Input Mapping: put Amiga key N back the way it ships.
+    RemapKeyReset(usize),
     /// Reverse-debug: step one instruction backward (reconstructed from the
     /// snapshot ring).
     DebugReverseStep,
@@ -1145,6 +1211,8 @@ pub enum UiControl {
     /// on the box it ticks rather than on the whole row.
     LauncherHostDiskEnable(usize),
     LauncherHostDiskScroll(isize),
+    /// Move the Boot Priority page's drives up or down a row.
+    LauncherBootScroll(isize),
     /// Look at the host's storage again.
     LauncherHostDiskRefresh,
     /// Attach the ticked disks to the machine.
@@ -1264,7 +1332,6 @@ fn panel_title(panel: &Panel) -> &'static str {
 
 /// The rect the launcher panel occupies, for the parts of the window that
 /// have to measure against it.
-#[cfg(feature = "game-library")]
 pub(in crate::video) fn launcher_panel_rect(ui: &UiState) -> Option<Rect> {
     match &ui.panel {
         Some(panel @ Panel::Launcher(_)) => Some(panel_rect(panel)),
@@ -1272,9 +1339,10 @@ pub(in crate::video) fn launcher_panel_rect(ui: &UiState) -> Option<Rect> {
     }
 }
 
-/// Route the wheel to the table under the pointer, including its header
-/// and arrow gutter. Other launcher pages and dialogs do not claim it.
-#[cfg(feature = "game-library")]
+/// Route the wheel to the list under the pointer: the game table or the
+/// favourites, header and arrow gutter included, or the boot order while
+/// it is longer than its page. Other launcher pages and dialogs do not
+/// claim it.
 pub(in crate::video) fn launcher_wheel_control(ui: &UiState, pos: (i32, i32)) -> Option<UiControl> {
     if ui.menu_open {
         return None;
@@ -1282,18 +1350,25 @@ pub(in crate::video) fn launcher_wheel_control(ui: &UiState, pos: (i32, i32)) ->
     let Some(Panel::Launcher(state)) = &ui.panel else {
         return None;
     };
-    if state.tab != LauncherTab::WhdloadLibrary || state.login.is_some() || state.meta.is_some() {
+    if state.save_dialog || state.confirm_reset {
         return None;
     }
     let rect = launcher_panel_rect(ui)?;
-    let whdload = state.setup.whdload_enabled();
-    if library_table_rect(rect, whdload).contains(pos) {
-        Some(UiControl::LauncherLibraryScroll(0))
-    } else if library_favourites_rect(rect, whdload).contains(pos) {
-        Some(UiControl::LauncherLibraryFavouriteScroll(0))
-    } else {
-        None
+    if state.tab == LauncherTab::BootPriority {
+        return (state.setup.boot_order_scrolls() && boot_order_rect(rect).contains(pos))
+            .then_some(UiControl::LauncherBootScroll(0));
     }
+    #[cfg(feature = "game-library")]
+    if state.tab == LauncherTab::WhdloadLibrary && state.login.is_none() && state.meta.is_none() {
+        let whdload = state.setup.whdload_enabled();
+        if library_table_rect(rect, whdload).contains(pos) {
+            return Some(UiControl::LauncherLibraryScroll(0));
+        }
+        if library_favourites_rect(rect, whdload).contains(pos) {
+            return Some(UiControl::LauncherLibraryFavouriteScroll(0));
+        }
+    }
+    None
 }
 
 fn panel_rect(panel: &Panel) -> Rect {
@@ -1307,6 +1382,12 @@ fn panel_rect(panel: &Panel) -> Rect {
 }
 
 pub(in crate::video) const TITLE_H: usize = 22;
+
+/// Where a panel sits on the canvas.
+#[cfg(test)]
+pub(in crate::video) fn panel_bounds(panel: &Panel) -> Rect {
+    panel_rect(panel)
+}
 
 fn close_button_rect(rect: Rect) -> Rect {
     Rect {
@@ -2145,8 +2226,7 @@ pub struct AnalyzerMarker {
     /// Custom-register word offset into $DFF000 of the write.
     pub offset: u16,
     pub value: u16,
-    /// Writer: "cpu", "irq" (CPU inside the Copper-triggered interrupt
-    /// window), or "copper".
+    /// Writer: "cpu" or "copper".
     pub source: &'static str,
     /// MOVE instruction address for reciprocal slot/list navigation.
     pub copper_addr: Option<u32>,
@@ -2456,20 +2536,31 @@ fn draw_text_button(
     hover: f32,
     texture_scale: usize,
 ) {
+    text_button(
+        &mut FrameCanvas::new(frame, texture_scale),
+        rect,
+        label,
+        enabled,
+        hover,
+    );
+}
+
+/// A bevelled push button with its label centred, greyed when it cannot be
+/// pressed, lit by `hover` as `light_face` says.
+pub(in crate::video) fn text_button(
+    canvas: &mut dyn Canvas,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    hover: f32,
+) {
     let face = if enabled {
         light_face(BUTTON_FACE, BUTTON_FACE_HOVER, hover)
     } else {
         BUTTON_FACE
     };
-    let scaled = scale_rect(rect, texture_scale);
-    fill_rect(frame, scaled, face, texture_scale);
-    draw_rect_bevel(
-        frame,
-        scaled,
-        BUTTON_EDGE_LIGHT,
-        BUTTON_EDGE_DARK,
-        texture_scale,
-    );
+    canvas.fill(rect, face);
+    canvas.bevel(rect, BUTTON_EDGE_LIGHT, BUTTON_EDGE_DARK);
     let color = if enabled {
         BUTTON_TEXT
     } else {
@@ -2478,12 +2569,34 @@ fn draw_text_button(
     let text_w = label.chars().count() * font::GLYPH_W;
     let x = rect.x + rect.w.saturating_sub(text_w) / 2;
     let y = rect.y + rect.h.saturating_sub(font::GLYPH_H) / 2;
-    draw_panel_text(frame, x, y, label, color, 1, texture_scale);
+    canvas.text(x, y, label, color, 1);
 }
 
 fn draw_panel_chrome(frame: &mut [u8], panel: &Panel, hover: Option<UiControl>, scale: usize) {
+    draw_panel_scrim(frame, scale);
+    panel_chrome(&mut FrameCanvas::new(frame, scale), panel, hover);
+}
+
+/// A panel's window: its face, its raised edge, and its title bar with the
+/// close gadget. The scrim behind it is the texture's.
+pub(in crate::video) fn panel_chrome(
+    canvas: &mut dyn Canvas,
+    panel: &Panel,
+    hover: Option<UiControl>,
+) {
     let rect = panel_rect(panel);
-    // Dim the display behind the window so the panel reads as modal.
+    canvas.fill(rect, PANEL_BG);
+    canvas.bevel(rect, BUTTON_EDGE_LIGHT, BUTTON_EDGE_DARK);
+    title_bar(
+        canvas,
+        rect,
+        panel_title(panel),
+        lit(hover, UiControl::PanelClose),
+    );
+}
+
+/// Dim the display behind a panel so it reads as modal.
+fn draw_panel_scrim(frame: &mut [u8], scale: usize) {
     fill_rect_blend(
         frame,
         scale_rect(
@@ -2499,76 +2612,60 @@ fn draw_panel_chrome(frame: &mut [u8], panel: &Panel, hover: Option<UiControl>, 
         SCRIM_ALPHA,
         scale,
     );
-    let scaled = scale_rect(rect, scale);
-    fill_rect(frame, scaled, PANEL_BG, scale);
-    draw_rect_bevel(frame, scaled, BUTTON_EDGE_LIGHT, BUTTON_EDGE_DARK, scale);
-    draw_title_bar(
-        frame,
-        rect,
-        panel_title(panel),
-        lit(hover, UiControl::PanelClose),
-        scale,
-    );
 }
 
 /// A panel's blue title bar, with its name and its close gadget.
-fn draw_title_bar(frame: &mut [u8], rect: Rect, title: &str, close_hover: f32, scale: usize) {
+pub(in crate::video) fn title_bar(
+    canvas: &mut dyn Canvas,
+    rect: Rect,
+    title: &str,
+    close_hover: f32,
+) {
     let bar = Rect {
         x: rect.x + 1,
         y: rect.y + 1,
         w: rect.w - 2,
         h: TITLE_H - 1,
     };
-    fill_rect(frame, scale_rect(bar, scale), PANEL_TITLE_BG, scale);
-    draw_panel_text(
-        frame,
+    canvas.fill(bar, PANEL_TITLE_BG);
+    canvas.text(
         rect.x + 10,
         rect.y + (TITLE_H - 16) / 2,
         title,
         PANEL_TITLE_TEXT,
         2,
-        scale,
     );
-    draw_close_gadget(frame, rect, close_hover, scale);
+    close_gadget(canvas, rect, close_hover);
 }
 
 /// The close gadget: a classic square with an inner square.
-fn draw_close_gadget(frame: &mut [u8], rect: Rect, close_hover: f32, scale: usize) {
+fn close_gadget(canvas: &mut dyn Canvas, rect: Rect, close_hover: f32) {
     let close = close_button_rect(rect);
     // The gadget already wears the interface's blue, so the focus lifts
     // it to the paler one rather than painting it the colour it is.
     let face = light_face_to(PANEL_TITLE_BG, BUTTON_FACE_HOVER, NAV_FACE_ON, close_hover);
-    let close_scaled = scale_rect(
-        Rect {
-            x: close.x + 1,
-            y: close.y + 1,
-            w: close.w - 2,
-            h: close.h - 1,
-        },
-        scale,
-    );
-    fill_rect(frame, close_scaled, face, scale);
-    draw_rect_bevel(
-        frame,
-        close_scaled,
-        BUTTON_EDGE_LIGHT,
-        BUTTON_EDGE_DARK,
-        scale,
-    );
+    let inset = Rect {
+        x: close.x + 1,
+        y: close.y + 1,
+        w: close.w - 2,
+        h: close.h - 1,
+    };
+    canvas.fill(inset, face);
+    canvas.bevel(inset, BUTTON_EDGE_LIGHT, BUTTON_EDGE_DARK);
     let inner = Rect {
         x: close.x + close.w / 2 - 4,
         y: close.y + close.h / 2 - 4,
         w: 8,
         h: 8,
     };
-    fill_rect(frame, scale_rect(inner, scale), PANEL_TITLE_TEXT, scale);
+    canvas.fill(inner, PANEL_TITLE_TEXT);
     let hole = Rect {
         x: inner.x + 2,
         y: inner.y + 2,
         w: 4,
         h: 4,
     };
-    fill_rect(frame, scale_rect(hole, scale), face, scale);
+    canvas.fill(hole, face);
 }
 
 // Where the focus stands while a surface is being drawn, and how far
@@ -2589,6 +2686,26 @@ thread_local! {
     /// while this is a panel, or the other way about. The keyboard is in
     /// charge either way, so the pointer lights nothing here either.
     static NAV_ELSEWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether egui is drawing the configuration screen this frame
+    /// (configuration/egui_view.rs), leaving the texture only the scrim
+    /// behind it.
+    static LAUNCHER_ON_EGUI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether egui is drawing the menu's columns this frame, leaving the
+    /// texture its veil.
+    static MENU_ON_EGUI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Say whether egui draws the menu's columns in the drawing about to
+/// happen. While it does, the texture keeps the veil over the display.
+pub(in crate::video) fn set_menu_on_egui(on: bool) {
+    MENU_ON_EGUI.with(|flag| flag.set(on));
+}
+
+/// Say whether egui draws the configuration screen in the drawing about to
+/// happen. While it does, the texture keeps the scrim that dims the
+/// display behind the panel and nothing of the panel itself.
+pub(in crate::video) fn set_launcher_on_egui(on: bool) {
+    LAUNCHER_ON_EGUI.with(|flag| flag.set(on));
 }
 
 /// Say where the focus is, and how far through its breath, for the
@@ -2833,9 +2950,132 @@ fn draw_drop_chooser(
     );
 }
 
-/// Full-display hint drawn while files hover over the window in a drag.
-/// Not a Panel: it must not gate input, and winit reports no positions
-/// during a file drag, so it can only announce that a drop will land.
+/// Which half of the drop overlay a file drag is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::video) enum DropZone {
+    /// The top half: insert the dropped disk.
+    Insert,
+    /// The bottom half: insert it into DF0: (a disc into the CD drive) and
+    /// power-cycle the machine to boot from it.
+    Reset,
+}
+
+/// What the two-zone drop overlay says, and which zone is lit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::video) struct DropZonesView {
+    /// The line under "Insert disk": where a disk goes from there.
+    pub(in crate::video) insert_note: String,
+    /// The line under "Insert and reset": what the machine boots from.
+    pub(in crate::video) reset_note: &'static str,
+    /// Whether to point at the status bar's drive buttons, which take a
+    /// drop of their own.
+    pub(in crate::video) drive_buttons: bool,
+    /// The zone a drop would land in now, if it is one of the two.
+    pub(in crate::video) lit: Option<DropZone>,
+}
+
+/// Space round the two zone boxes, between them, and under the bottom
+/// one (where the drive-button line goes), in canvas pixels.
+const DROP_ZONE_MARGIN: usize = 16;
+const DROP_ZONE_GAP: usize = 12;
+const DROP_ZONE_FOOTER: usize = 24;
+
+/// The zone under a canvas position: the display's top half inserts and
+/// its bottom half resets. The margins and the gap between the boxes go
+/// to the nearer zone, so every point of the display picks one; below the
+/// display (the status bar) is neither.
+pub(in crate::video) fn drop_zone_at(pos: (i32, i32)) -> Option<DropZone> {
+    let height = present_height() as i32;
+    match pos.1 {
+        y if y < 0 || y >= height => None,
+        y if y < height / 2 => Some(DropZone::Insert),
+        _ => Some(DropZone::Reset),
+    }
+}
+
+/// The box a zone is drawn as.
+fn drop_zone_rect(zone: DropZone) -> Rect {
+    let height = present_height();
+    let half = height / 2;
+    let w = FB_WIDTH - 2 * DROP_ZONE_MARGIN;
+    match zone {
+        DropZone::Insert => Rect {
+            x: DROP_ZONE_MARGIN,
+            y: DROP_ZONE_MARGIN,
+            w,
+            h: half.saturating_sub(DROP_ZONE_MARGIN + DROP_ZONE_GAP / 2),
+        },
+        DropZone::Reset => {
+            let y = half + DROP_ZONE_GAP / 2;
+            Rect {
+                x: DROP_ZONE_MARGIN,
+                y,
+                w,
+                h: height.saturating_sub(DROP_ZONE_FOOTER + y),
+            }
+        }
+    }
+}
+
+/// The two-zone overlay drawn while files hover over the window and the
+/// host reports where the pointer is: the zone a drop would land in is
+/// lit. Like the single hint, it is not a Panel and gates no input.
+pub(in crate::video) fn draw_drop_zones(
+    frame: &mut [u8],
+    texture_scale: usize,
+    view: &DropZonesView,
+) -> u8 {
+    draw_panel_scrim(frame, texture_scale);
+    let mut canvas = FrameCanvas::new(frame, texture_scale);
+    for (zone, title, note) in [
+        (DropZone::Insert, "Insert disk", view.insert_note.as_str()),
+        (DropZone::Reset, "Insert and reset", view.reset_note),
+    ] {
+        let rect = drop_zone_rect(zone);
+        let lit = view.lit == Some(zone);
+        canvas.blend(rect, if lit { MENU_HILIGHT_BG } else { PANEL_BG }, 0.7);
+        outline(
+            &mut canvas,
+            rect,
+            if lit {
+                PANEL_TEXT_HILIGHT
+            } else {
+                PANEL_TEXT_DIM
+            },
+        );
+        let title_w = title.len() * font::GLYPH_W * 2;
+        let note_w = note.len() * font::GLYPH_W;
+        let block_h = font::GLYPH_H * 3 + 8;
+        let top = rect.y + rect.h.saturating_sub(block_h) / 2;
+        canvas.text(
+            rect.x + rect.w.saturating_sub(title_w) / 2,
+            top,
+            title,
+            if lit { MENU_HILIGHT_TEXT } else { PANEL_TEXT },
+            2,
+        );
+        canvas.text(
+            rect.x + rect.w.saturating_sub(note_w) / 2,
+            top + font::GLYPH_H * 2 + 8,
+            note,
+            if lit { PANEL_TEXT } else { PANEL_TEXT_DIM },
+            1,
+        );
+    }
+    if view.drive_buttons {
+        let note = "Or drop on a drive button below";
+        let y = present_height().saturating_sub(DROP_ZONE_FOOTER)
+            + (DROP_ZONE_FOOTER - font::GLYPH_H) / 2;
+        let x = FB_WIDTH.saturating_sub(note.len() * font::GLYPH_W) / 2;
+        canvas.text(x, y, note, PANEL_TEXT_DIM, 1);
+    }
+    1
+}
+
+/// Full-display hint drawn while files hover over the window and there are
+/// no zones to choose between: the host does not report where the pointer
+/// is during a drag, or every drop lands the same way (netplay). Not a
+/// Panel: it must not gate input.
 pub fn draw_drop_hint(frame: &mut [u8], texture_scale: usize) -> u8 {
     fill_rect_blend(
         frame,
@@ -2907,7 +3147,7 @@ const SHORTCUT_ROWS: [(&str, &str, bool); 29] = [
     ("R", "Record video on/off", true),
     ("Shift+R", "Record input on/off", true),
     ("Shift+V", "Paste as keystrokes", true),
-    ("Shift+G", "Save clip as GIF", true),
+    ("Shift+G", "Save clip (GIF/APNG)", true),
     ("Shift+S", "Save state", true),
     ("Shift+L", "Load state", true),
     ("1-0", "Quick-save to a slot", true),
@@ -2915,7 +3155,7 @@ const SHORTCUT_ROWS: [(&str, &str, bool); 29] = [
     ("D", "Swap queued disk", true),
     ("G", "Capture mouse", true),
     ("B", "Debugger", true),
-    ("Shift+B", "Freeze (HRTMon)", true),
+    ("Shift+B", "Freeze cartridge", true),
     ("K", "Console", true),
     ("J", "Joystick input mode", true),
     ("M", "Monitor bezel off/on", true),
@@ -2958,11 +3198,14 @@ fn draw_shortcuts(frame: &mut [u8], rect: Rect, scale: usize) {
     }
 }
 
-// Input Mapping panel geometry. One row per control, two mapping tabs above
-// them, and the action buttons on the bottom edge like the other panels.
-// Widths are sized off the longest label and the longest default binding
-// list, so nothing collides: labels are drawn at the panel text size and the
-// binding column (which can hold four aliases) at half that.
+// Input Mapping panel geometry. One row per control, three tabs above them
+// (the two controller mappings and the Amiga keyboard), and the action
+// buttons on the bottom edge like the other panels. Widths are sized off the
+// longest label and the longest default binding list, so nothing collides:
+// labels are drawn at the panel text size and the binding column (which can
+// hold four aliases) at half that. The Amiga Keys tab pages through the
+// keyboard a controller's worth of rows at a time, so the panel keeps one
+// size whichever tab is up.
 const INPUT_MAP_W: usize = 640;
 const MAP_ROW_H: usize = 24;
 const MAP_TAB_W: usize = 132;
@@ -2972,6 +3215,7 @@ const MAP_SET_W: usize = 62;
 const MAP_CLEAR_W: usize = 62;
 const MAP_ACTION_W: usize = 96;
 const MAP_ACTION_H: usize = 22;
+const MAP_PAGE_W: usize = 28;
 const MAP_MARGIN: usize = 16;
 /// Font scale of the control labels, and of the binding list beside them.
 const MAP_LABEL_PX: usize = 2;
@@ -2982,6 +3226,16 @@ const MAP_SET_X: usize = 480;
 /// Footnote under the table, naming the pad-only controls once instead of
 /// repeating "(CD32)" on five rows.
 const MAP_NOTE: &str = "Green, Yellow, Play, Rewind and Forward are CD32 pad buttons.";
+/// The Amiga Keys tab's footnote: what a key nobody has moved does.
+const MAP_KEYS_NOTE: &str = "A host key types the Amiga key in its own place unless moved here.";
+/// Amiga keys per page of the Amiga Keys tab: as many as a controller has
+/// controls, so both kinds of tab fill the same table.
+pub const MAP_KEY_ROWS: usize = crate::keymap::CONTROLS.len();
+
+/// How many pages the Amiga Keys tab has.
+pub fn input_map_key_pages() -> usize {
+    crate::keymap::AMIGA_KEYS.len().div_ceil(MAP_KEY_ROWS)
+}
 
 fn input_map_rows_top(rect: Rect) -> usize {
     rect.y + TITLE_H + 10 + MAP_TAB_H + 12
@@ -3015,26 +3269,62 @@ fn clip_to_columns(text: &str, max: usize) -> String {
     format!("{kept}~")
 }
 
-/// Every clickable control in the panel, with its rect: the two mapping tabs,
-/// a Set and a Clear button per row, then Defaults / Save.
-fn input_map_control_rects(rect: Rect) -> Vec<(UiControl, Rect)> {
-    let mut out = Vec::with_capacity(2 * crate::keymap::CONTROLS.len() + 4);
-    for set in 0..crate::keymap::MAPPING_COUNT {
+/// Every control in the panel as it is now, with its rect: the three tabs,
+/// the page arrows on the Amiga Keys tab, a Set and a Clear (or Reset)
+/// button per row, then Defaults / Save. Includes controls drawn disabled;
+/// [`input_map_control_live`] says which of them take a press.
+fn input_map_control_rects(rect: Rect, panel: &InputMapPanel) -> Vec<(UiControl, Rect)> {
+    let mut out = Vec::with_capacity(2 * MAP_KEY_ROWS + 7);
+    let tab_y = rect.y + TITLE_H + 10;
+    let tabs = [
+        UiControl::RemapSet(0),
+        UiControl::RemapSet(1),
+        UiControl::RemapKeysTab,
+    ];
+    for (i, tab) in tabs.into_iter().enumerate() {
         out.push((
-            UiControl::RemapSet(set),
+            tab,
             Rect {
-                x: rect.x + MAP_MARGIN + set * (MAP_TAB_W + 8),
-                y: rect.y + TITLE_H + 10,
+                x: rect.x + MAP_MARGIN + i * (MAP_TAB_W + 8),
+                y: tab_y,
                 w: MAP_TAB_W,
                 h: MAP_TAB_H,
             },
         ));
     }
+    if panel.amiga_keys {
+        for (i, forward) in [false, true].into_iter().enumerate() {
+            out.push((
+                UiControl::RemapKeysPage(forward),
+                Rect {
+                    x: rect.x + rect.w - MAP_MARGIN - (2 - i) * MAP_PAGE_W - (1 - i) * 8,
+                    y: tab_y,
+                    w: MAP_PAGE_W,
+                    h: MAP_TAB_H,
+                },
+            ));
+        }
+    }
     let top = input_map_rows_top(rect);
-    for (i, _) in crate::keymap::CONTROLS.iter().enumerate() {
-        let y = top + i * MAP_ROW_H + (MAP_ROW_H - MAP_BUTTON_H) / 2;
+    let rows: Vec<(UiControl, UiControl)> = if panel.amiga_keys {
+        panel
+            .page_keys()
+            .map(|index| {
+                (
+                    UiControl::RemapKeyBind(index),
+                    UiControl::RemapKeyReset(index),
+                )
+            })
+            .collect()
+    } else {
+        (0..crate::keymap::CONTROLS.len())
+            .map(|i| (UiControl::RemapBind(i), UiControl::RemapClear(i)))
+            .collect()
+    };
+    for (row, (set, clear)) in rows.into_iter().enumerate() {
+        let y = top + row * MAP_ROW_H + (MAP_ROW_H - MAP_BUTTON_H) / 2;
         out.push((
-            UiControl::RemapBind(i),
+            set,
             Rect {
                 x: rect.x + MAP_SET_X,
                 y,
@@ -3043,7 +3333,7 @@ fn input_map_control_rects(rect: Rect) -> Vec<(UiControl, Rect)> {
             },
         ));
         out.push((
-            UiControl::RemapClear(i),
+            clear,
             Rect {
                 x: rect.x + MAP_SET_X + MAP_SET_W + 8,
                 y,
@@ -3070,6 +3360,20 @@ fn input_map_control_rects(rect: Rect) -> Vec<(UiControl, Rect)> {
     out
 }
 
+/// Whether a panel control takes a press. A page arrow at the end of the
+/// keyboard, and Reset on an Amiga key nothing has moved, are drawn but
+/// dead, so the pointer and the keyboard focus both pass over them.
+fn input_map_control_live(panel: &InputMapPanel, control: UiControl) -> bool {
+    match control {
+        UiControl::RemapKeysPage(false) => panel.page > 0,
+        UiControl::RemapKeysPage(true) => panel.page + 1 < input_map_key_pages(),
+        UiControl::RemapKeyReset(index) => crate::keymap::AMIGA_KEYS
+            .get(index)
+            .is_some_and(|key| panel.map.keyboard().touches(key.rawkey)),
+        _ => true,
+    }
+}
+
 fn draw_input_map(
     frame: &mut [u8],
     rect: Rect,
@@ -3077,33 +3381,55 @@ fn draw_input_map(
     hover: Option<UiControl>,
     scale: usize,
 ) {
-    let controls = input_map_control_rects(rect);
+    let controls = input_map_control_rects(rect, panel);
     let mapping = panel.map.mapping(panel.mapping);
     for (control, button_rect) in &controls {
+        let live = input_map_control_live(panel, *control);
         match *control {
-            UiControl::RemapSet(set) => {
-                let label = if set == 0 {
-                    "Controller 1"
-                } else {
-                    "Controller 2"
+            UiControl::RemapSet(_) | UiControl::RemapKeysTab => {
+                let (label, active) = match *control {
+                    UiControl::RemapSet(0) => {
+                        ("Controller 1", !panel.amiga_keys && panel.mapping == 0)
+                    }
+                    UiControl::RemapSet(_) => {
+                        ("Controller 2", !panel.amiga_keys && panel.mapping == 1)
+                    }
+                    _ => ("Amiga Keys", panel.amiga_keys),
                 };
                 draw_launcher_chip(
-                    frame,
+                    &mut FrameCanvas::new(frame, scale),
                     *button_rect,
                     label,
-                    set == panel.mapping,
+                    active,
                     lit(hover, *control),
                     false,
-                    scale,
                 );
             }
+            UiControl::RemapKeysPage(forward) => draw_text_button(
+                frame,
+                *button_rect,
+                if forward { ">" } else { "<" },
+                live,
+                lit(hover, *control),
+                scale,
+            ),
             UiControl::RemapBind(i) => {
                 let armed = panel.capturing == Some(crate::keymap::CONTROLS[i]);
-                let label = if armed { "..." } else { "Set" };
                 draw_text_button(
                     frame,
                     *button_rect,
-                    label,
+                    if armed { "..." } else { "Set" },
+                    true,
+                    lit(hover, *control),
+                    scale,
+                );
+            }
+            UiControl::RemapKeyBind(index) => {
+                let armed = panel.capturing_key == Some(index);
+                draw_text_button(
+                    frame,
+                    *button_rect,
+                    if armed { "..." } else { "Set" },
                     true,
                     lit(hover, *control),
                     scale,
@@ -3120,6 +3446,14 @@ fn draw_input_map(
                     scale,
                 );
             }
+            UiControl::RemapKeyReset(_) => draw_text_button(
+                frame,
+                *button_rect,
+                "Reset",
+                live,
+                lit(hover, *control),
+                scale,
+            ),
             UiControl::RemapDefaults => draw_text_button(
                 frame,
                 *button_rect,
@@ -3140,12 +3474,52 @@ fn draw_input_map(
         }
     }
 
+    if panel.amiga_keys {
+        // The page number sits left of the arrows, centred on the tab row.
+        let page = format!("Page {}/{}", panel.page + 1, input_map_key_pages());
+        let page_x =
+            rect.x + rect.w - MAP_MARGIN - 2 * MAP_PAGE_W - 8 - 8 - font::text_width(&page, 1);
+        draw_panel_text(
+            frame,
+            page_x,
+            rect.y + TITLE_H + 10 + (MAP_TAB_H - font::GLYPH_H) / 2,
+            &page,
+            PANEL_TEXT_DIM,
+            1,
+            scale,
+        );
+    }
+
+    // One (label, binding text, armed) triple per row of the tab on screen.
+    let rows: Vec<(&str, String, bool)> = if panel.amiga_keys {
+        panel
+            .page_keys()
+            .map(|index| {
+                let key = &crate::keymap::AMIGA_KEYS[index];
+                (
+                    key.label,
+                    panel.map.keyboard().binding_text(key.rawkey),
+                    panel.capturing_key == Some(index),
+                )
+            })
+            .collect()
+    } else {
+        crate::keymap::CONTROLS
+            .iter()
+            .map(|control| {
+                (
+                    control.label(),
+                    mapping.binding_text(*control),
+                    panel.capturing == Some(*control),
+                )
+            })
+            .collect()
+    };
     let top = input_map_rows_top(rect);
     let label_cols = columns_for(MAP_BINDING_X - MAP_MARGIN - 8, MAP_LABEL_PX);
     let binding_cols = columns_for(MAP_SET_X - MAP_BINDING_X - 8, MAP_BINDING_PX);
-    for (i, control) in crate::keymap::CONTROLS.iter().enumerate() {
-        let armed = panel.capturing == Some(*control);
-        let label_colour = if armed {
+    for (i, (label, binding, armed)) in rows.iter().enumerate() {
+        let label_colour = if *armed {
             PANEL_TEXT_HILIGHT
         } else {
             PANEL_TEXT
@@ -3154,13 +3528,12 @@ fn draw_input_map(
             frame,
             rect.x + MAP_MARGIN,
             top + i * MAP_ROW_H + (MAP_ROW_H - font::GLYPH_H * MAP_LABEL_PX) / 2,
-            &clip_to_columns(control.label(), label_cols),
+            &clip_to_columns(label, label_cols),
             label_colour,
             MAP_LABEL_PX,
             scale,
         );
-        let binding = mapping.binding_text(*control);
-        let binding_colour = if armed {
+        let binding_colour = if *armed {
             PANEL_TEXT_HILIGHT
         } else if binding == "-" {
             PANEL_TEXT_DIM
@@ -3171,7 +3544,7 @@ fn draw_input_map(
             frame,
             rect.x + MAP_BINDING_X,
             top + i * MAP_ROW_H + (MAP_ROW_H - font::GLYPH_H * MAP_BINDING_PX) / 2,
-            &clip_to_columns(&binding, binding_cols),
+            &clip_to_columns(binding, binding_cols),
             binding_colour,
             MAP_BINDING_PX,
             scale,
@@ -3192,7 +3565,11 @@ fn draw_input_map(
         frame,
         rect.x + MAP_MARGIN,
         message_y + 14,
-        MAP_NOTE,
+        if panel.amiga_keys {
+            MAP_KEYS_NOTE
+        } else {
+            MAP_NOTE
+        },
         PANEL_TEXT_DIM,
         1,
         scale,
@@ -3647,7 +4024,7 @@ fn draw_console(frame: &mut [u8], rect: Rect, panel: &ConsolePanel, scale: usize
     // a multi-byte character in half and panic.)
     let prompt = format!("> {}", panel.input);
     draw_edit_line(
-        frame,
+        &mut FrameCanvas::new(frame, scale),
         entry.x + 6,
         entry.y + (CONSOLE_INPUT_H - 8) / 2,
         &prompt,
@@ -3655,7 +4032,6 @@ fn draw_console(frame: &mut [u8], rect: Rect, panel: &ConsolePanel, scale: usize
         ENTRY_TEXT,
         ENTRY_BG,
         entry.w.saturating_sub(12),
-        scale,
     );
 }
 
@@ -3983,65 +4359,7 @@ fn quarter_rgba(pix: u32) -> u32 {
 }
 
 fn draw_outline(frame: &mut [u8], rect: Rect, color: u32, scale: usize) {
-    if rect.w == 0 || rect.h == 0 {
-        return;
-    }
-    fill_rect(
-        frame,
-        scale_rect(
-            Rect {
-                x: rect.x,
-                y: rect.y,
-                w: rect.w,
-                h: 1,
-            },
-            scale,
-        ),
-        color,
-        scale,
-    );
-    fill_rect(
-        frame,
-        scale_rect(
-            Rect {
-                x: rect.x,
-                y: rect.y + rect.h.saturating_sub(1),
-                w: rect.w,
-                h: 1,
-            },
-            scale,
-        ),
-        color,
-        scale,
-    );
-    fill_rect(
-        frame,
-        scale_rect(
-            Rect {
-                x: rect.x,
-                y: rect.y,
-                w: 1,
-                h: rect.h,
-            },
-            scale,
-        ),
-        color,
-        scale,
-    );
-    fill_rect(
-        frame,
-        scale_rect(
-            Rect {
-                x: rect.x + rect.w.saturating_sub(1),
-                y: rect.y,
-                w: 1,
-                h: rect.h,
-            },
-            scale,
-        ),
-        color,
-        scale,
-    );
+    outline(&mut FrameCanvas::new(frame, scale), rect, color);
 }
 
 fn clipped_rect(rect: Rect, clip: Rect) -> Option<Rect> {
@@ -5077,8 +5395,16 @@ fn draw_analyzer_beam_tab(
         } else {
             String::new()
         };
+        let strobe = if record.kind == crate::bus::BUS_RECORD_REFRESH {
+            match record.reg {
+                0x1fe => " NULL".to_owned(),
+                reg => format!(" {}", crate::debugger::custom_reg_name(reg)),
+            }
+        } else {
+            String::new()
+        };
         let detail = format!(
-            "reg=${:04X} addr=${:08X} data=${:016X}/{} kind={}:{} ipl={} events={}{}",
+            "reg=${:04X}{strobe} addr=${:08X} data=${:016X}/{} kind={}:{} ipl={} events={}{}",
             record.reg,
             record.addr,
             record.data,
@@ -5821,6 +6147,11 @@ pub fn draw_panel_layer(
     hover: Option<UiControl>,
     data: Option<&PanelViewData>,
 ) {
+    // egui draws the panel itself over the presented texture this frame.
+    if matches!(panel, Panel::Launcher(_)) && LAUNCHER_ON_EGUI.with(std::cell::Cell::get) {
+        draw_panel_scrim(frame, texture_scale);
+        return;
+    }
     draw_panel_chrome(frame, panel, hover, texture_scale);
     let rect = panel_rect(panel);
     match (panel, data) {
@@ -5848,7 +6179,12 @@ pub fn draw_panel_layer(
             draw_input_map(frame, rect, panel_state, hover, texture_scale)
         }
         (Panel::Console(panel_state), _) => draw_console(frame, rect, panel_state, texture_scale),
-        (Panel::Launcher(state), _) => draw_launcher(frame, rect, state, hover, texture_scale),
+        (Panel::Launcher(state), _) => draw_launcher(
+            &mut FrameCanvas::new(frame, texture_scale),
+            rect,
+            state,
+            hover,
+        ),
         (Panel::DropChooser(state), _) => {
             draw_drop_chooser(frame, rect, state, hover, texture_scale)
         }
@@ -5873,7 +6209,11 @@ pub fn draw(
         scrims += 1;
     }
     if ui.menu_open {
-        draw_menu(frame, &ui.menu_rows, &ui.menu_nav, texture_scale);
+        if MENU_ON_EGUI.with(std::cell::Cell::get) {
+            draw_menu_veil(frame, texture_scale);
+        } else {
+            draw_menu(frame, &ui.menu_rows, &ui.menu_nav, texture_scale);
+        }
         scrims += 1;
     }
     scrims
@@ -5903,40 +6243,40 @@ const MENU_VEIL_ALPHA: f32 = SCRIM_ALPHA;
 
 /// A tick, drawn rather than typed: the font stops at ASCII, and a mark built
 /// from the text scale grows with it.
-fn draw_check(frame: &mut [u8], x: usize, y: usize, color: u32, px: usize, scale: usize) {
+fn draw_check(canvas: &mut dyn Canvas, x: usize, y: usize, color: u32, px: usize) {
     // Two strokes of a check: a short one down-right, a long one up-right.
-    let dot = |frame: &mut [u8], cx: usize, cy: usize| {
-        fill_rect(
-            frame,
-            scale_rect(
-                Rect {
-                    x: cx,
-                    y: cy,
-                    w: px,
-                    h: px,
-                },
-                scale,
-            ),
+    let mut dot = |cx: usize, cy: usize| {
+        canvas.fill(
+            Rect {
+                x: cx,
+                y: cy,
+                w: px,
+                h: px,
+            },
             color,
-            scale,
         );
     };
     for i in 0..3 {
-        dot(frame, x + i * px, y + (2 + i) * px);
+        dot(x + i * px, y + (2 + i) * px);
     }
     for i in 0..4 {
-        dot(frame, x + (2 + i) * px, y + (4 - i) * px);
+        dot(x + (2 + i) * px, y + (4 - i) * px);
     }
 }
 
 /// Draw the menu: a veil over everything behind, then one column per open
 /// level from the hamburger button upward.
 fn draw_menu(frame: &mut [u8], rows: &[menu::MenuRow], nav: &menu::MenuNav, scale: usize) {
-    // The veil goes over the display, panels included: the menu takes
-    // precedence over anything it is opened on top of. The status bar
-    // below is left alight -- it is still live while the menu is up,
-    // and a dialog does not dim it either. It is painted into the
-    // presentation texture, so it never reaches a recording.
+    draw_menu_veil(frame, scale);
+    draw_menu_columns(&mut FrameCanvas::new(frame, scale), rows, nav);
+}
+
+/// The veil the menu draws over the display, panels included: the menu
+/// takes precedence over anything it is opened on top of. The status bar
+/// below is left alight -- it is still live while the menu is up, and a
+/// dialog does not dim it either. It is painted into the presentation
+/// texture, so it never reaches a recording.
+fn draw_menu_veil(frame: &mut [u8], scale: usize) {
     fill_rect_blend(
         frame,
         Rect {
@@ -5949,7 +6289,21 @@ fn draw_menu(frame: &mut [u8], rows: &[menu::MenuRow], nav: &menu::MenuNav, scal
         MENU_VEIL_ALPHA,
         scale,
     );
+}
 
+/// The menu's veil over a panel drawn on `canvas` rather than into the
+/// texture, whose own veil it lies over.
+pub(in crate::video) fn menu_veil_over(canvas: &mut dyn Canvas, panel: &Panel) {
+    canvas.blend(panel_rect(panel), MENU_VEIL, MENU_VEIL_ALPHA);
+}
+
+/// The menu's open levels: one column each, from the hamburger button
+/// upward.
+pub(in crate::video) fn draw_menu_columns(
+    canvas: &mut dyn Canvas,
+    rows: &[menu::MenuRow],
+    nav: &menu::MenuNav,
+) {
     let px = super::menu_scale().factor();
     let levels = nav.levels(rows);
     let columns = menu_columns(&levels, nav);
@@ -5965,14 +6319,8 @@ fn draw_menu(frame: &mut [u8], rows: &[menu::MenuRow], nav: &menu::MenuNav, scal
         };
         // The menu wears the status bar's own colour: it belongs to the
         // bar it hangs from, not to the panels it opens over.
-        fill_rect(frame, scale_rect(panel, scale), MENU_BG, scale);
-        draw_rect_bevel(
-            frame,
-            scale_rect(panel, scale),
-            BUTTON_EDGE_LIGHT,
-            BUTTON_EDGE_DARK,
-            scale,
-        );
+        canvas.fill(panel, MENU_BG);
+        canvas.bevel(panel, BUTTON_EDGE_LIGHT, BUTTON_EDGE_DARK);
 
         // A level that marks one of its rows indents them all, so the labels
         // stay in a line whether or not they carry the tick.
@@ -5993,19 +6341,14 @@ fn draw_menu(frame: &mut [u8], rows: &[menu::MenuRow], nav: &menu::MenuNav, scal
                 nav.open_at(depth) == Some(index)
             };
             if lit && row.enabled {
-                fill_rect(
-                    frame,
-                    scale_rect(
-                        Rect {
-                            x: rx,
-                            y: ry,
-                            w: rw,
-                            h: rh,
-                        },
-                        scale,
-                    ),
+                canvas.fill(
+                    Rect {
+                        x: rx,
+                        y: ry,
+                        w: rw,
+                        h: rh,
+                    },
                     MENU_HILIGHT_BG,
-                    scale,
                 );
             }
             let text_y = ry + rh.saturating_sub(font::GLYPH_H * px) / 2;
@@ -6021,9 +6364,9 @@ fn draw_menu(frame: &mut [u8], rows: &[menu::MenuRow], nav: &menu::MenuNav, scal
                 PANEL_TEXT
             };
             if row.marked() {
-                draw_check(frame, rx + inset, text_y, color, px, scale);
+                draw_check(canvas, rx + inset, text_y, color, px);
             }
-            draw_panel_text(frame, rx + indent, text_y, &row.label, color, px, scale);
+            canvas.text(rx + indent, text_y, &row.label, color, px);
 
             // The value sits against the right edge, before the marker a
             // submenu ends with.
@@ -6036,11 +6379,11 @@ fn draw_menu(frame: &mut [u8], rows: &[menu::MenuRow], nav: &menu::MenuNav, scal
                 } else {
                     PANEL_TEXT_HILIGHT
                 };
-                draw_panel_text(frame, vx, text_y, value, vcolor, px, scale);
+                canvas.text(vx, text_y, value, vcolor, px);
             }
             if row.is_submenu() {
                 let mx = rx + rw.saturating_sub(inset + glyph_w);
-                draw_panel_text(frame, mx, text_y, ">", color, px, scale);
+                canvas.text(mx, text_y, ">", color, px);
             }
         }
     }

@@ -65,16 +65,17 @@ impl App {
         }
     }
 
-    /// Take the grab if `[input] mouse_capture = "auto"` and the moment is
-    /// right for it: the window holds the focus, nothing else wants the
-    /// cursor, and there is a mouse on a port to drive.
+    /// Take the grab if the capture mode takes it without a click (see
+    /// `grabs_without_a_click`) and the moment is right for it: the window
+    /// holds the focus, nothing else wants the cursor, and there is a mouse
+    /// on a port to drive.
     ///
     /// Deliberately driven by discrete events (focus gain, entering
     /// fullscreen, the last panel closing) rather than polled per frame --
     /// a poll would re-take the grab the instant the operator released it
     /// with the shortcut, leaving no way to get the cursor back at all.
     pub(super) fn apply_auto_mouse_capture(&mut self) {
-        if self.mouse_capture != crate::config::MouseCapture::Auto
+        if !grabs_without_a_click(self.mouse_capture, self.fullscreen_display_is_bare())
             || self.mouse_captured
             || !self.main_window_focused
             || self.ui_wants_cursor()
@@ -83,7 +84,7 @@ impl App {
             return;
         }
         self.set_mouse_captured(true);
-        // Auto mode hides the host cursor without the operator having done
+        // This hides the host cursor without the operator having done
         // anything to ask for it, so say once how to get it back. Every
         // later focus gain re-grabs silently.
         if self.mouse_captured && !self.auto_capture_hint_shown {
@@ -91,6 +92,28 @@ impl App {
             self.show_osd(format!(
                 "Mouse captured ({HOST_SHORTCUT_MODIFIER_LABEL}+G releases)"
             ));
+        }
+    }
+
+    /// Whether the window is fullscreen with nothing in it but the
+    /// display: no status bar, and no keyboard, MT-32 or Coppersynth strip
+    /// under it. Every click in such a window lands on the display, so
+    /// click mode would take the grab on the first one anyway. Fullscreen
+    /// as the window reports it, not as asked: a compositor can refuse the
+    /// request, and the pointer must not be taken in a window that stayed
+    /// on the desktop (`settle_fullscreen_request` grabs once it is granted).
+    pub(super) fn fullscreen_display_is_bare(&self) -> bool {
+        self.reported_fullscreen() && window_present_height() == present_height()
+    }
+
+    /// The status bar or the last strip under the display has just gone.
+    /// If that left a fullscreen window with only the display in it, this
+    /// is a moment to take the grab, as entering fullscreen is. Elsewhere
+    /// it is not one: auto mode grabs on focus, and taking the grab here
+    /// would undo a shortcut release just because the bar was hidden.
+    pub(super) fn capture_if_display_left_bare(&mut self) {
+        if self.fullscreen_display_is_bare() {
+            self.apply_auto_mouse_capture();
         }
     }
 
@@ -590,11 +613,24 @@ impl App {
         let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
-        let Some(rawkey) = raw_device_qualifier_rawkey(code) else {
+        if !raw_device_host_key(code) {
+            return;
+        }
+        let pressed = event.state == ElementState::Pressed;
+        // A press goes where the map sends the key now, a release where its
+        // press went. A host Shift or Alt remapped off the qualifiers is
+        // the window's alone.
+        let rawkey = if pressed {
+            self.amiga_rawkey_for(code)
+        } else {
+            self.host_key_holds
+                .rawkey_of(code)
+                .or_else(|| self.amiga_rawkey_for(code))
+        };
+        let Some(rawkey) = rawkey.filter(|rawkey| raw_device_qualifier(*rawkey)) else {
             return;
         };
 
-        let pressed = event.state == ElementState::Pressed;
         self.raw_device_held_rawkeys[rawkey_index(rawkey)] = pressed;
         if pressed && (!self.main_window_focused || self.modal_ui_active()) {
             return;
@@ -602,36 +638,110 @@ impl App {
         if self.handle_keyboard_joystick_key(code, pressed) {
             return;
         }
-        self.handle_live_amiga_key_event(rawkey, pressed);
+        self.handle_host_amiga_key(code, pressed);
+    }
+
+    /// The Amiga rawkey a host key types, after the keyboard remap.
+    /// Every host-to-Amiga translation goes through here, so a remap
+    /// reaches the window, netplay and terminal paths alike.
+    pub(super) fn amiga_rawkey_for(&self, code: KeyCode) -> Option<u8> {
+        self.keymap.keyboard().rawkey_for(code)
+    }
+
+    /// A host key going down or up on its way to the Amiga keyboard. A
+    /// press goes through the remap and is recorded; a release goes to the
+    /// Amiga key its press went to, and only once no other host key still
+    /// holds it (see [`HostKeyHolds`]). A key that types nothing is dropped.
+    pub(super) fn handle_host_amiga_key(&mut self, code: KeyCode, pressed: bool) {
+        if pressed {
+            let Some(rawkey) = self.amiga_rawkey_for(code) else {
+                return;
+            };
+            let down = rawkey_is_held(&self.held_rawkeys, rawkey);
+            self.host_key_holds.press(code, rawkey, down);
+            self.handle_live_amiga_key_event(rawkey, true);
+        } else if let Some(rawkey) = self
+            .host_key_holds
+            .release(code, self.amiga_rawkey_for(code))
+        {
+            self.handle_live_amiga_key_event(rawkey, false);
+        }
+    }
+
+    /// Put a new input map in force. Every key the host keyboard holds is
+    /// let go first, as on focus loss: a key held across the change would
+    /// otherwise be released under the new map, which may send it to
+    /// another Amiga key or controller control than its press went to. The
+    /// raw-device listener's qualifier state was recorded under the old map
+    /// too, and a release translated by the new one would never clear it.
+    pub(super) fn apply_input_map(&mut self, map: crate::keymap::KeyMap) {
+        self.release_host_keys_on_focus_loss();
+        self.raw_device_held_rawkeys = [false; 128];
+        self.keymap = map;
     }
 
     pub(super) fn update_host_modifiers(&mut self, modifiers: ModifiersState) {
         self.modifiers = modifiers;
         if !modifiers.shift_key()
-            && !raw_device_qualifier_family_held(
-                &self.raw_device_held_rawkeys,
-                AMIGA_RAWKEY_LEFT_SHIFT,
-                AMIGA_RAWKEY_RIGHT_SHIFT,
-            )
+            && !self
+                .qualifier_family_held_elsewhere(AMIGA_RAWKEY_LEFT_SHIFT, AMIGA_RAWKEY_RIGHT_SHIFT)
         {
             self.release_amiga_rawkey_if_held(AMIGA_RAWKEY_LEFT_SHIFT);
             self.release_amiga_rawkey_if_held(AMIGA_RAWKEY_RIGHT_SHIFT);
         }
         if !modifiers.alt_key()
-            && !raw_device_qualifier_family_held(
-                &self.raw_device_held_rawkeys,
-                AMIGA_RAWKEY_LEFT_ALT,
-                AMIGA_RAWKEY_RIGHT_ALT,
-            )
+            && !self.qualifier_family_held_elsewhere(AMIGA_RAWKEY_LEFT_ALT, AMIGA_RAWKEY_RIGHT_ALT)
         {
             self.release_amiga_rawkey_if_held(AMIGA_RAWKEY_LEFT_ALT);
             self.release_amiga_rawkey_if_held(AMIGA_RAWKEY_RIGHT_ALT);
         }
     }
 
+    /// Whether a qualifier pair is still held by something `ModifiersState`
+    /// does not see: the raw-device listener's side-specific state, or a
+    /// host key remapped onto it from outside its family.
+    fn qualifier_family_held_elsewhere(&self, left: u8, right: u8) -> bool {
+        raw_device_qualifier_family_held(&self.raw_device_held_rawkeys, left, right)
+            || self.host_key_holds.iter().any(|(code, rawkey)| {
+                (rawkey == left || rawkey == right) && !host_modifiers_follow(code, rawkey)
+            })
+    }
+
     pub(super) fn release_amiga_rawkey_if_held(&mut self, rawkey: u8) {
         if rawkey_is_held(&self.held_rawkeys, rawkey) {
             self.handle_amiga_key_event(rawkey, false);
+        }
+    }
+
+    /// Let go of every key the host keyboard holds, Amiga keys and
+    /// keyboard-joystick controls alike, because the window has lost the
+    /// focus and their releases will be delivered to some other window.
+    ///
+    /// X11 and Windows already do this: winit sends a synthetic release for
+    /// each held key on focus loss. macOS sends no key releases, only a
+    /// `ModifiersChanged` with nothing held, and `update_host_modifiers`
+    /// maps that to Shift and Alt only. Cmd-Tab is where it shows: Cmd is
+    /// the Left Amiga key, so its press reaches the keyboard MCU, then the
+    /// switch takes the focus before the release arrives. Without this the
+    /// machine kept Left Amiga down after switching back, and Intuition
+    /// reads Left Amiga + select as a screen drag, so clicks on gadgets
+    /// stopped working.
+    ///
+    /// Only keys the operator's hand holds (`live_held_rawkeys`) are let
+    /// go. `held_rawkeys` also carries `--key-after`, `--script` and
+    /// control-protocol holds, which are timed in emulated time and end at
+    /// their own scheduled release whatever the window focus is doing.
+    pub(super) fn release_host_keys_on_focus_loss(&mut self) {
+        self.host_key_holds.clear();
+        let live = self.live_held_rawkeys;
+        for (index, held) in live.into_iter().enumerate() {
+            if held {
+                self.release_amiga_rawkey_if_held(index as u8);
+            }
+        }
+        if self.keyboard_joy_held.iter().any(|held| held.any_held()) {
+            self.keyboard_joy_held = Default::default();
+            self.pump_joystick_input();
         }
     }
 
@@ -703,13 +813,20 @@ impl App {
     /// lasts as long in emulated time as it did in the hand and the two
     /// clicks of a double-click land as close together. Only live input
     /// counts: scheduled and control-protocol input is timed in emulated
-    /// time already, and pasted keystrokes keep their warp speed.
+    /// time already, and pasted keystrokes keep their warp speed. Turned
+    /// off (`[emulation] warp_input_yield = false`, or Warp Settings ->
+    /// Yield to Input), warp keeps its full speed through live input too.
     pub(super) fn update_warp_input_yield(&mut self) {
         self.prune_live_input_marks();
         if self.live_input_held() {
             self.note_live_input();
         }
-        let yielding = !self.emu.paced()
+        let warping = !self.emu.paced();
+        if !warping {
+            self.warp_input_yield_hinted = false;
+        }
+        let yielding = warping
+            && self.warp_yields_to_input
             && self
                 .warp_input_yield_until
                 .is_some_and(|until| Instant::now() < until);
@@ -723,7 +840,24 @@ impl App {
                 }
             );
         }
+        if yielding {
+            self.hint_warp_input_yield();
+        }
         self.emu.set_warp_input_yield(yielding);
+    }
+
+    /// Say once per stretch of warp why it has dropped to real speed: from
+    /// the operator's side warp just stopped working when they clicked.
+    /// Tried on every yielding pass, not only as the yield begins: a message
+    /// already on screen (the warp toggle's own, typically: its shortcut's
+    /// Cmd or Alt is itself a held Amiga key) is left alone, and a yield
+    /// kept up by a held key or by clicks inside the grace can outlast it.
+    fn hint_warp_input_yield(&mut self) {
+        if self.warp_input_yield_hinted || self.osd_showing() {
+            return;
+        }
+        self.warp_input_yield_hinted = true;
+        self.show_osd_with_short(WARP_INPUT_YIELD_HINT, WARP_INPUT_YIELD_HINT_SHORT);
     }
 
     /// A transition from the host keyboard.
@@ -885,5 +1019,28 @@ impl App {
             }
         }
         self.request_redraw();
+    }
+}
+
+/// Whether `mode` takes the grab by itself at the moments
+/// `apply_auto_mouse_capture` is asked (focus gain, entering fullscreen,
+/// a menu or panel closing, a machine starting), or waits for a click on
+/// the display or the shortcut.
+///
+/// Click mode waits for the click because the window has other things to
+/// click: the status bar and the strips under the display. A fullscreen
+/// window that shows only the display (`fullscreen_bare`) has none, so
+/// the first click would only take the grab and do nothing else; there
+/// click mode grabs as auto mode does, and a session started fullscreen
+/// with the status bar hidden does not need a click before the Amiga
+/// pointer is the only one on screen.
+pub(super) fn grabs_without_a_click(
+    mode: crate::config::MouseCapture,
+    fullscreen_bare: bool,
+) -> bool {
+    match mode {
+        crate::config::MouseCapture::Auto => true,
+        crate::config::MouseCapture::Click => fullscreen_bare,
+        crate::config::MouseCapture::Manual => false,
     }
 }

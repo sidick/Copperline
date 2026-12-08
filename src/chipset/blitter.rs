@@ -20,6 +20,8 @@
 //! retire it over time. This keeps DMACONR.BBUSY observable while
 //! software waits with the standard `VBLT` macro.
 
+use crate::chipset::dma_ram::{AsDmaRam, AsDmaRamMut, DmaRam, DmaRamMut};
+
 const BLTCON0_USE_A: u16 = 1 << 11;
 const BLTCON0_USE_B: u16 = 1 << 10;
 const BLTCON0_USE_C: u16 = 1 << 9;
@@ -92,16 +94,32 @@ fn chip_off(ptr: u32, ram_len: usize) -> Option<usize> {
     (off + 1 < ram_len).then_some(off)
 }
 
-fn read_word(ram: &[u8], ptr: u32) -> u16 {
-    let Some(off) = chip_off(ptr, ram.len()) else {
+/// A blitter channel read, putting the word on the chip data bus. On a
+/// board that routes Agnus's second DRAM bank separately the pointer
+/// decodes as Agnus does there ([`crate::chipset::dma_ram`]); everything
+/// else reads the chip RAM image.
+fn read_word<M: AsDmaRam + ?Sized>(ram: &M, ptr: u32) -> u16 {
+    let ram = ram.dma_ram();
+    if let Some(word) = ram.routed_word(ptr) {
+        return word;
+    }
+    let chip = ram.chip;
+    let Some(off) = chip_off(ptr, chip.len()) else {
         return 0;
     };
-    let hi = ram[off];
-    let lo = ram[off + 1];
-    u16::from_be_bytes([hi, lo])
+    let word = u16::from_be_bytes([chip[off], chip[off + 1]]);
+    ram.drive(word);
+    word
 }
 
-fn write_word(ram: &mut [u8], ptr: u32, val: u16) {
+/// A blitter D write; routed like [`read_word`].
+fn write_word<M: AsDmaRamMut + ?Sized>(ram: &mut M, ptr: u32, val: u16) {
+    let mut ram = ram.dma_ram_mut();
+    if ram.write_routed_word(ptr, val) {
+        return;
+    }
+    ram.drive(val);
+    let ram = ram.chip;
     let len = ram.len();
     let Some(off) = chip_off(ptr, len) else {
         return;
@@ -294,6 +312,14 @@ struct LineBlitState {
     /// USEB-off wrap-triggered BZERO clear awaiting the next L3.
     #[serde(default)]
     deferred_bzero_clear: bool,
+    /// Software wrote BLTCON0 / BLTCON1 before this line published its end
+    /// state. Agnus steps ASH, SIGN and BSH inside the live registers, so
+    /// a write replaces them outright; the snapshot's end state must not be
+    /// published back over the newer value.
+    #[serde(default)]
+    con0_rewritten: bool,
+    #[serde(default)]
+    con1_rewritten: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -334,6 +360,10 @@ struct NormalBlitState {
 
     bltafwm: u16,
     bltalwm: u16,
+    /// The BLTADAT register: the constant A input of a USEA-off blit. With
+    /// USEA set, A DMA loads it with each raw fetched word (published to the
+    /// register file on the fetch slot), so a later USEA-off blit consumes
+    /// the last fetched A word.
     bltadat: u16,
     /// BLTBDAT's write-time-shifted hold word (see Blitter::b_hold_latch):
     /// the constant B input for every word of a USEB-off blit.
@@ -540,11 +570,27 @@ impl Blitter {
         if self.bbusy {
             self.disable_pending_d_output();
         }
+        if let Some(state) = self.unpublished_line_mut() {
+            state.con0_rewritten = true;
+        }
         self.bltcon0 = val;
     }
 
     pub fn write_bltcon1(&mut self, val: u16) {
+        if let Some(state) = self.unpublished_line_mut() {
+            state.con1_rewritten = true;
+        }
         self.bltcon1 = val;
+    }
+
+    /// The in-flight line blit whose end-state BLTCON0/BLTCON1 have not been
+    /// published yet (they are published when BBUSY drops, or when a drain
+    /// runs the line to completion).
+    fn unpublished_line_mut(&mut self) -> Option<&mut LineBlitState> {
+        match self.pending.as_mut() {
+            Some(PendingBlit::Line(state)) if !state.registers_released => Some(state),
+            _ => None,
+        }
     }
 
     pub fn write_bltadat(&mut self, val: u16) {
@@ -602,15 +648,19 @@ impl Blitter {
     /// snapshotted at BLTSIZE); this immediate form is kept for unit tests
     /// that check the blit math directly.
     #[cfg(test)]
-    pub fn execute(&mut self, bltsize: u16, ram: &mut [u8]) {
+    pub fn execute<M: AsDmaRamMut + ?Sized>(&mut self, bltsize: u16, ram: &mut M) {
+        let mut ram = ram.dma_ram_mut();
+        let ram = &mut ram;
         let (h, w) = decode_bltsize(bltsize);
         self.execute_dims(h, w, ram);
     }
 
     #[cfg(test)]
-    fn execute_dims(&mut self, h: u32, w: u32, ram: &mut [u8]) {
+    fn execute_dims<M: AsDmaRamMut + ?Sized>(&mut self, h: u32, w: u32, ram: &mut M) {
+        let mut ram = ram.dma_ram_mut();
+        let ram = &mut ram;
         self.pending = None;
-        if ram.is_empty() {
+        if ram.chip.is_empty() {
             self.busy = false;
             self.bbusy = false;
             return;
@@ -629,23 +679,33 @@ impl Blitter {
         self.finish_blit();
     }
 
-    pub fn start_scheduled(&mut self, bltsize: u16, ram: &[u8]) {
+    pub fn start_scheduled<M: AsDmaRam + ?Sized>(&mut self, bltsize: u16, ram: &M) {
         let (h, w) = decode_bltsize(bltsize);
         self.start_scheduled_dims(h, w, ram);
     }
 
-    pub(crate) fn start_scheduled_delayed(&mut self, size: u16, ram: &[u8], clocks: u8) {
+    pub(crate) fn start_scheduled_delayed<M: AsDmaRam + ?Sized>(
+        &mut self,
+        size: u16,
+        ram: &M,
+        clocks: u8,
+    ) {
         let old_zero = self.bzero;
         self.start_scheduled(size, ram);
         self.defer_start_strobe(clocks, old_zero);
     }
 
-    pub fn start_scheduled_ecs(&mut self, bltsizh: u16, ram: &[u8]) {
+    pub fn start_scheduled_ecs<M: AsDmaRam + ?Sized>(&mut self, bltsizh: u16, ram: &M) {
         let (h, w) = decode_ecs_bltsize(self.bltsizv, bltsizh);
         self.start_scheduled_dims(h, w, ram);
     }
 
-    pub(crate) fn start_scheduled_ecs_delayed(&mut self, size: u16, ram: &[u8], clocks: u8) {
+    pub(crate) fn start_scheduled_ecs_delayed<M: AsDmaRam + ?Sized>(
+        &mut self,
+        size: u16,
+        ram: &M,
+        clocks: u8,
+    ) {
         let old_zero = self.bzero;
         self.start_scheduled_ecs(size, ram);
         self.defer_start_strobe(clocks, old_zero);
@@ -662,7 +722,8 @@ impl Blitter {
         }
     }
 
-    fn start_scheduled_dims(&mut self, h: u32, w: u32, ram: &[u8]) {
+    fn start_scheduled_dims<M: AsDmaRam + ?Sized>(&mut self, h: u32, w: u32, ram: &M) {
+        let ram = ram.dma_ram();
         self.start_strobe_clocks = 0;
         self.busy = true;
         self.bbusy = true;
@@ -704,11 +765,20 @@ impl Blitter {
         self.debug_watched_write.take()
     }
 
+    /// The normal blit has signalled completion, but its last destination
+    /// word still needs a DMA grant.
+    pub(crate) fn final_d_write_pending(&self) -> bool {
+        matches!(self.pending.as_ref(), Some(PendingBlit::Normal(state))
+            if matches!(state.phase, NormalBlitPhase::F) && state.current_slot_needs_bus())
+    }
+
     pub(crate) fn start_strobe_pending(&self) -> bool {
         self.start_strobe_clocks != 0
     }
 
-    pub fn tick_scheduled_slot(&mut self, ram: &mut [u8]) -> bool {
+    pub fn tick_scheduled_slot<M: AsDmaRamMut + ?Sized>(&mut self, ram: &mut M) -> bool {
+        let mut ram = ram.dma_ram_mut();
+        let ram = &mut ram;
         if self.start_strobe_clocks != 0 {
             self.start_strobe_clocks -= 1;
             // The start/busy latch precedes the engine/zero reset by one
@@ -731,6 +801,12 @@ impl Blitter {
             PendingBlit::Normal(state) => {
                 let phase_before = state.phase;
                 let done = state.tick_slot(ram, &mut self.bzero);
+                if state.use_a && matches!(phase_before, NormalBlitPhase::A) {
+                    // DMA loads the raw word into BLTADAT on the fetch
+                    // cycle, so a later USEA-off blit uses the last fetched
+                    // A word rather than the last CPU-written one.
+                    self.bltadat = state.bltadat;
+                }
                 if state.use_b && matches!(phase_before, NormalBlitPhase::B) {
                     // DMA loads raw BLTBDAT and the B shifter hold on the
                     // fetch cycle. Publish here so later CPU writes during
@@ -765,12 +841,16 @@ impl Blitter {
             }
             PendingBlit::Line(state) => {
                 let phase_before = state.phase;
+                let (ash_before, bsh_before) = (state.ash_now, state.bsh);
                 let b_hold = if matches!(phase_before, LineBlitPhase::L4) && !state.use_b {
                     Some(state.current_pixel_b_hold())
                 } else {
                     None
                 };
                 let done = state.tick_slot(ram, &mut self.bzero);
+                if matches!(phase_before, LineBlitPhase::L4) {
+                    state.step_rewritten_registers(self, ash_before, bsh_before);
+                }
                 if state.use_b && matches!(phase_before, LineBlitPhase::LB) {
                     // The line shifter holds the fetched word rotated by
                     // BSH; invert that rotation for the raw data register.
@@ -977,19 +1057,20 @@ impl Blitter {
         }
     }
 
-    pub fn current_bus_access(&self, ram: &[u8]) -> Option<BlitBusAccess> {
+    pub fn current_bus_access<M: AsDmaRam + ?Sized>(&self, ram: &M) -> Option<BlitBusAccess> {
+        let ram = ram.dma_ram();
         match self.pending.as_ref()? {
             PendingBlit::Normal(state) => {
                 let fill = state.ife || state.efe;
                 let access = match state.phase {
                     NormalBlitPhase::A if state.use_a => {
-                        (0, state.apt, read_word(ram, state.apt), false, false)
+                        (0, state.apt, read_word(&ram, state.apt), false, false)
                     }
                     NormalBlitPhase::B if state.use_b => {
-                        (1, state.bpt, read_word(ram, state.bpt), false, false)
+                        (1, state.bpt, read_word(&ram, state.bpt), false, false)
                     }
                     NormalBlitPhase::C if state.use_c => {
-                        (2, state.cpt, read_word(ram, state.cpt), false, false)
+                        (2, state.cpt, read_word(&ram, state.cpt), false, false)
                     }
                     NormalBlitPhase::D if state.pipeline_full && state.write_d => {
                         (3, state.d_hold_pt, state.d_hold, true, false)
@@ -1013,10 +1094,10 @@ impl Blitter {
             PendingBlit::Line(state) => {
                 let access = match state.phase {
                     LineBlitPhase::LB if state.use_b => {
-                        (1, state.bpt, read_word(ram, state.bpt), 2, false)
+                        (1, state.bpt, read_word(&ram, state.bpt), 2, false)
                     }
                     LineBlitPhase::L2 if state.use_c => {
-                        (2, state.cpt, read_word(ram, state.cpt), 2, false)
+                        (2, state.cpt, read_word(&ram, state.cpt), 2, false)
                     }
                     LineBlitPhase::L4 if state.use_c => {
                         let a = state.a_word >> state.ash_now as u32;
@@ -1055,7 +1136,9 @@ impl Blitter {
         }
     }
 
-    pub fn finish_scheduled_now(&mut self, ram: &mut [u8]) -> bool {
+    pub fn finish_scheduled_now<M: AsDmaRamMut + ?Sized>(&mut self, ram: &mut M) -> bool {
+        let mut ram = ram.dma_ram_mut();
+        let ram = &mut ram;
         if self.start_strobe_clocks != 0 {
             self.start_strobe_clocks = 0;
             self.bbusy = true;
@@ -1069,6 +1152,7 @@ impl Blitter {
                 state.run_to_completion(
                     ram,
                     &mut self.bzero,
+                    &mut self.bltadat,
                     &mut self.bltbdat,
                     &mut self.b_hold_latch,
                 );
@@ -1090,7 +1174,7 @@ impl Blitter {
     }
 
     #[cfg(test)]
-    fn execute_normal(&mut self, h: u32, w: u32, ram: &mut [u8]) {
+    fn execute_normal(&mut self, h: u32, w: u32, ram: &mut DmaRamMut<'_>) {
         let con0 = self.bltcon0;
         let con1 = self.bltcon1;
         let use_a = con0 & BLTCON0_USE_A != 0;
@@ -1105,7 +1189,9 @@ impl Blitter {
         let ife = con1 & BLTCON1_IFE != 0;
         let efe = con1 & BLTCON1_EFE != 0;
         let fci = if con1 & BLTCON1_FCI != 0 { 1u16 } else { 0u16 };
-        let fill = desc && (ife || efe);
+        // Area fill runs whenever IFE or EFE is set; DESC only sets the
+        // pointer direction (see apply_fill).
+        let fill = ife || efe;
 
         // Pointer step per word. In descending mode pointers count
         // downwards by 2. Use wrapping_add with the wrapped i32 to keep
@@ -1153,6 +1239,8 @@ impl Blitter {
                 let a_raw = if use_a {
                     let v = read_word(ram, apt);
                     apt = apt.wrapping_add(step as u32);
+                    // A DMA fetches load the BLTADAT register itself.
+                    self.bltadat = v;
                     v
                 } else {
                     self.bltadat
@@ -1274,7 +1362,7 @@ impl Blitter {
     /// pixel's sometimes step, then updates SIGN from BLTAPT for the next
     /// pixel after applying BLTAMOD/BLTBMOD.
     #[cfg(test)]
-    fn execute_line(&mut self, npixels: u32, ram: &mut [u8]) {
+    fn execute_line(&mut self, npixels: u32, ram: &mut DmaRamMut<'_>) {
         let con0 = self.bltcon0;
         let lf = (con0 & 0xFF) as u8;
         let ash = ((con0 >> 12) & 0x0F) as u32;
@@ -1312,10 +1400,13 @@ impl Blitter {
 
         for pixel in 0..npixels {
             // Measured register-texture case: a BSH wrap after a prior pixel
-            // causes the extra inter-pixel BZERO evaluation. Prior A/C holds
-            // and effective B=$FFFF fit captured USEB-off cases. The
-            // B-DMA wrap effect remains unresolved.
-            if pixel != 0 && !use_b && bsh == 15 {
+            // causes the extra inter-pixel BZERO evaluation, but only when
+            // that pixel's step moved the line to a new row (the Y step
+            // that also clears the SING dot latch). See
+            // `line_bzero_wrap_needs_a_row_step`. Prior A/C holds and
+            // effective B=$FFFF fit captured USEB-off cases. The B-DMA wrap
+            // effect remains unresolved.
+            if pixel != 0 && !use_b && bsh == 15 && !one_dot {
                 if let Some(previous_a) = previous_a_hold {
                     if minterm(lf, previous_a, 0xFFFF, previous_c_hold) != 0 {
                         self.bzero = false;
@@ -1457,10 +1548,12 @@ impl LineBlitState {
             registers_released: false,
             previous_a_hold: None,
             deferred_bzero_clear: false,
+            con0_rewritten: false,
+            con1_rewritten: false,
         }
     }
 
-    fn tick_slot(&mut self, ram: &mut [u8], bzero: &mut bool) -> bool {
+    fn tick_slot(&mut self, ram: &mut DmaRamMut<'_>, bzero: &mut bool) -> bool {
         if self.slots_remaining == 0 {
             return true;
         }
@@ -1575,7 +1668,7 @@ impl LineBlitState {
 
     fn run_to_completion(
         &mut self,
-        ram: &mut [u8],
+        ram: &mut DmaRamMut<'_>,
         bzero: &mut bool,
         bltbdat: &mut u16,
         b_hold_latch: &mut u16,
@@ -1602,7 +1695,7 @@ impl LineBlitState {
         }
     }
 
-    fn process_phase(&mut self, ram: &mut [u8], bzero: &mut bool) {
+    fn process_phase(&mut self, ram: &mut DmaRamMut<'_>, bzero: &mut bool) {
         match self.phase {
             LineBlitPhase::StartDelay => {
                 if self.start_extra > 0 {
@@ -1630,10 +1723,17 @@ impl LineBlitState {
             }
             LineBlitPhase::L2 => {
                 // Measured register-texture case: a BSH wrap on the preceding
-                // pixel triggers this inter-pixel check. Previous A/C holds
+                // pixel triggers this inter-pixel check when that pixel's
+                // step moved to a new row (Y step; `one_dot` is the SING
+                // latch the Y step clears). A line whose steps are all in X
+                // keeps BZERO (vAmigaTS Agnus/Blitter/line/zero1, A500 ECS
+                // photo), while every One ROM wrap capture steps in Y each
+                // pixel. TODO: no hardware capture yet separates the Y step
+                // from the initial SIGN state or octant; an X-major One ROM
+                // length map (SUD set, SIGN clear) would. Previous A/C holds
                 // and effective B=$FFFF fit captured USEB-off cases; the
                 // B-DMA wrap effect remains unresolved.
-                if !self.use_b && self.bsh == 15 {
+                if !self.use_b && self.bsh == 15 && !self.one_dot {
                     if let Some(previous_a) = self.previous_a_hold {
                         if minterm(self.lf, previous_a, 0xFFFF, self.cur_c) != 0 {
                             self.deferred_bzero_clear = true;
@@ -1686,7 +1786,7 @@ impl LineBlitState {
         shift_combine(previous, raw, self.bsh as u32, false)
     }
 
-    fn process_latched_pixel(&mut self, ram: &mut [u8], bzero: &mut bool) {
+    fn process_latched_pixel(&mut self, ram: &mut DmaRamMut<'_>, bzero: &mut bool) {
         // A SING-suppressed dot only locks the store: the A shifter, the
         // minterm and the BZERO update still run on the full inputs
         // (vAmiga HOLD_A/HOLD_D are unconditional; lockD gates WRITE_D).
@@ -1742,6 +1842,29 @@ impl LineBlitState {
         self.npixels_remaining = self.npixels_remaining.saturating_sub(1);
     }
 
+    /// Step a control word software rewrote mid-line by one DMA-clocked
+    /// pixel. Agnus keeps stepping ASH, BSH and SIGN inside the live
+    /// register, so the written value advances exactly as the snapshot did
+    /// for this pixel. Pixels run by a deferred drain do not come here:
+    /// hardware never clocks them before the write that forced the drain,
+    /// so the next blit's setup stays as software wrote it.
+    fn step_rewritten_registers(&self, blitter: &mut Blitter, ash_before: i32, bsh_before: u16) {
+        if self.con0_rewritten {
+            let step = (self.ash_now - ash_before).rem_euclid(16) as u16;
+            let ash = ((blitter.bltcon0 >> 12).wrapping_add(step)) & 0x000F;
+            blitter.bltcon0 = (blitter.bltcon0 & 0x0FFF) | (ash << 12);
+        }
+        if self.con1_rewritten {
+            let step = bsh_before.wrapping_sub(self.bsh) & 0x000F;
+            let bsh = ((blitter.bltcon1 >> 12).wrapping_sub(step)) & 0x000F;
+            let mut con1 = (blitter.bltcon1 & 0x0FFF & !BLTCON1_SIGN) | (bsh << 12);
+            if (self.acc as i16) < 0 {
+                con1 |= BLTCON1_SIGN;
+            }
+            blitter.bltcon1 = con1;
+        }
+    }
+
     /// Publish the line blit's hardware-visible end state, once (see
     /// `NormalBlitState::release_registers`). The last pixel's D cycle has
     /// already advanced every one of these registers on hardware.
@@ -1749,13 +1872,22 @@ impl LineBlitState {
         if std::mem::replace(&mut self.registers_released, true) {
             return;
         }
-        let mut con1 = self.con1 & !BLTCON1_SIGN;
-        if (self.acc as i16) < 0 {
-            con1 |= BLTCON1_SIGN;
+        // A control word software rewrote while the line was busy holds the
+        // written value, already stepped by every DMA-clocked pixel since
+        // (`step_rewritten_registers`). Publishing the snapshot over it
+        // would discard the write (a drained line followed by a clear must
+        // not turn the clear into a line).
+        if !self.con1_rewritten {
+            let mut con1 = self.con1 & !BLTCON1_SIGN;
+            if (self.acc as i16) < 0 {
+                con1 |= BLTCON1_SIGN;
+            }
+            con1 = (con1 & 0x0FFF) | (self.bsh << 12);
+            blitter.bltcon1 = con1;
         }
-        con1 = (con1 & 0x0FFF) | (self.bsh << 12);
-        blitter.bltcon1 = con1;
-        blitter.bltcon0 = (self.con0 & 0x0FFF) | ((self.ash_now as u16 & 0x000F) << 12);
+        if !self.con0_rewritten {
+            blitter.bltcon0 = (self.con0 & 0x0FFF) | ((self.ash_now as u16 & 0x000F) << 12);
+        }
         let ptr_mask = blitter.dma_ptr_mask();
         blitter.bltbpt = self.bpt & ptr_mask;
         blitter.bltcpt = self.cpt & ptr_mask;
@@ -1771,7 +1903,7 @@ impl LineBlitState {
 }
 
 impl NormalBlitState {
-    fn new(blitter: &Blitter, h: u32, w: u32, _ram: &[u8]) -> Self {
+    fn new(blitter: &Blitter, h: u32, w: u32, _ram: DmaRam<'_>) -> Self {
         let con0 = blitter.bltcon0;
         let con1 = blitter.bltcon1;
         let desc = con1 & BLTCON1_DESC != 0;
@@ -1782,7 +1914,9 @@ impl NormalBlitState {
         let use_b = con0 & BLTCON0_USE_B != 0;
         let use_c = con0 & BLTCON0_USE_C != 0;
         let use_d = con0 & BLTCON0_USE_D != 0;
-        let fill = desc && con1 & (BLTCON1_IFE | BLTCON1_EFE) != 0;
+        // The fill circuit and its idle cycle are enabled by IFE/EFE alone;
+        // DESC is not part of the condition (see apply_fill).
+        let fill = con1 & (BLTCON1_IFE | BLTCON1_EFE) != 0;
 
         Self {
             debug_watch_addrs: blitter.debug_watch_addrs.clone(),
@@ -1846,7 +1980,7 @@ impl NormalBlitState {
         self.pipeline_full = false;
     }
 
-    fn tick_slot(&mut self, ram: &mut [u8], bzero: &mut bool) -> bool {
+    fn tick_slot(&mut self, ram: &mut DmaRamMut<'_>, bzero: &mut bool) -> bool {
         if self.slots_remaining == 0 {
             return true;
         }
@@ -2039,8 +2173,9 @@ impl NormalBlitState {
 
     fn run_to_completion(
         &mut self,
-        ram: &mut [u8],
+        ram: &mut DmaRamMut<'_>,
         bzero: &mut bool,
+        bltadat: &mut u16,
         bltbdat: &mut u16,
         b_hold_latch: &mut u16,
     ) {
@@ -2048,6 +2183,9 @@ impl NormalBlitState {
             self.slots_remaining = self.slots_remaining.saturating_sub(1);
             let phase_before = self.phase;
             self.process_phase(ram, bzero);
+            if self.use_a && matches!(phase_before, NormalBlitPhase::A) {
+                *bltadat = self.bltadat;
+            }
             if self.use_b && matches!(phase_before, NormalBlitPhase::B) {
                 *bltbdat = self.b_prev;
                 *b_hold_latch = self.cur_b;
@@ -2055,7 +2193,7 @@ impl NormalBlitState {
         }
     }
 
-    fn process_phase(&mut self, ram: &mut [u8], bzero: &mut bool) {
+    fn process_phase(&mut self, ram: &mut DmaRamMut<'_>, bzero: &mut bool) {
         match self.phase {
             NormalBlitPhase::StartDelay => {
                 if self.start_extra > 0 {
@@ -2067,7 +2205,7 @@ impl NormalBlitState {
             NormalBlitPhase::Init => self.phase = NormalBlitPhase::A,
             NormalBlitPhase::A => {
                 self.begin_word();
-                self.fetch_a(ram);
+                self.fetch_a(ram.view());
                 self.phase = if self.use_b {
                     NormalBlitPhase::B
                 } else if self.has_c_phase() {
@@ -2077,7 +2215,7 @@ impl NormalBlitState {
                 };
             }
             NormalBlitPhase::B => {
-                self.fetch_b(ram);
+                self.fetch_b(ram.view());
                 self.phase = if self.has_c_phase() {
                     NormalBlitPhase::C
                 } else {
@@ -2088,7 +2226,7 @@ impl NormalBlitState {
                 // Fill mode's C slot is idle (USEC clear): begin_word already
                 // set cur_c = bltcdat, so do not fetch from BLTCPT.
                 if self.use_c {
-                    self.fetch_c(ram);
+                    self.fetch_c(ram.view());
                 }
                 if self.use_d {
                     self.phase = NormalBlitPhase::D;
@@ -2182,13 +2320,16 @@ impl NormalBlitState {
         masked
     }
 
-    fn fetch_a(&mut self, ram: &[u8]) {
+    fn fetch_a(&mut self, ram: DmaRam<'_>) {
         let a_raw = if self.use_a {
             // Sample the source when A actually receives its DMA slot.
             let addr = self.apt;
             self.snap_a_idx += 1;
             self.apt = self.apt.wrapping_add(self.step as u32);
-            read_word(ram, addr)
+            let v = read_word(&ram, addr);
+            // A DMA fetches load the BLTADAT register itself, unmasked.
+            self.bltadat = v;
+            v
         } else {
             self.bltadat
         };
@@ -2198,22 +2339,22 @@ impl NormalBlitState {
         self.cur_a = a;
     }
 
-    fn fetch_b(&mut self, ram: &[u8]) {
+    fn fetch_b(&mut self, ram: DmaRam<'_>) {
         debug_assert!(self.use_b);
         let b_raw = {
             let addr = self.bpt;
             self.snap_b_idx += 1;
             self.bpt = self.bpt.wrapping_add(self.step as u32);
-            read_word(ram, addr)
+            read_word(&ram, addr)
         };
         let b = shift_combine(self.b_prev, b_raw, self.bsh, self.desc);
         self.b_prev = b_raw;
         self.cur_b = b;
     }
 
-    fn fetch_c(&mut self, ram: &[u8]) {
+    fn fetch_c(&mut self, ram: DmaRam<'_>) {
         self.cur_c = if self.use_c {
-            let v = read_word(ram, self.cpt);
+            let v = read_word(&ram, self.cpt);
             self.cpt = self.cpt.wrapping_add(self.step as u32);
             v
         } else {
@@ -2221,7 +2362,7 @@ impl NormalBlitState {
         };
     }
 
-    fn write_queued_d(&mut self, ram: &mut [u8]) {
+    fn write_queued_d(&mut self, ram: &mut DmaRamMut<'_>) {
         if !self.pipeline_full {
             return;
         }
@@ -2352,8 +2493,10 @@ fn normal_source_slots_per_word(con0: u16, con1: u16) -> u32 {
     let use_b = con0 & BLTCON0_USE_B != 0;
     let use_c = con0 & BLTCON0_USE_C != 0;
     let use_d = con0 & BLTCON0_USE_D != 0;
-    let desc = con1 & BLTCON1_DESC != 0;
-    let fill = desc && con1 & (BLTCON1_IFE | BLTCON1_EFE) != 0;
+    // IFE/EFE select the fill micro-program regardless of DESC: an
+    // ascending fill pays the same idle cycle (vAmigaTS copbbusy1f/5f/9f/13f,
+    // BLTCON1=$0010, measured on an A500+).
+    let fill = con1 & (BLTCON1_IFE | BLTCON1_EFE) != 0;
     let c_phase = use_c;
     let d_phase = use_d || !c_phase;
     let fill_idle = fill && use_d && !use_c;
@@ -2453,18 +2596,26 @@ fn line_step_y(dy: i32, bplmod: i32, cpt: &mut u32, one_dot: &mut bool) {
     *one_dot = false;
 }
 
-/// Apply area-fill (inclusive or exclusive) to a single D word in
-/// descending bit-order, carrying `fill_state` across calls within a
-/// row.
+/// Apply area-fill (inclusive or exclusive) to a single D word from bit 0
+/// upwards, carrying `fill_state` to the next word the blitter processes in
+/// the same row. The fill circuit does not look at DESC: in ascending mode
+/// it still fills each word right to left, but the carry then passes to the
+/// word on the right instead of the left, which is why the HRM tells
+/// software to fill in descending mode. vAmigaTS Agnus/Blitter/fill/fill2-7
+/// (IFE/EFE without DESC) show this ascending fill on an A500 with ECS.
 fn apply_fill(d: u16, fill_state: &mut u16, ife: bool, efe: bool) -> u16 {
     let mut out = d;
     for bit in 0..16 {
         let mask = 1 << bit;
         if *fill_state != 0 {
-            if ife {
-                out |= mask;
-            } else if efe {
+            // EFE selects the exclusive circuit whether or not IFE is set
+            // with it (vAmigaTS Agnus/Blitter/fill: fill6 and fill7, both
+            // bits, are photographed on an A500 with the output of the
+            // EFE-only fill4 and fill5).
+            if efe {
                 out ^= mask;
+            } else if ife {
+                out |= mask;
             }
         }
         if d & mask != 0 {
@@ -3234,6 +3385,80 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_normal_a_dma_loads_raw_bltadat_for_later_usea_off_blit() {
+        // A DMA loads the BLTADAT register with the raw fetched word (the
+        // FWM/LWM masks apply after it), and a later USEA-off D := A blit
+        // fills with that word, not with the last CPU-written BLTADAT.
+        let mut ram = vec![0u8; 256];
+        write_word(&mut ram, 0x10, 0x1234);
+        write_word(&mut ram, 0x12, 0x5678);
+        let mut b = Blitter::new();
+        b.bltadat = 0xFFFF;
+        b.bltafwm = 0xFFFF;
+        b.bltalwm = 0x00FF;
+        b.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
+        b.bltapt = 0x10;
+        b.bltdpt = 0x20;
+        b.start_scheduled((1 << 6) | 2, &ram);
+        while !matches!(b.pending.as_ref(), Some(PendingBlit::Normal(state)) if matches!(state.phase, NormalBlitPhase::A))
+        {
+            assert!(!b.tick_scheduled_slot(&mut ram));
+        }
+        assert!(!b.tick_scheduled_slot(&mut ram)); // first A fetch
+        assert_eq!(b.bltadat, 0x1234);
+        b.finish_scheduled_now(&mut ram);
+        assert_eq!(b.bltadat, 0x5678);
+        assert_eq!(read_word(&ram, 0x22), 0x0078);
+
+        b.bltalwm = 0xFFFF;
+        b.bltcon0 = BLTCON0_USE_D | 0x00F0; // D := A, A from BLTADAT
+        b.bltdpt = 0x30;
+        b.start_scheduled((1 << 6) | 2, &ram);
+        b.finish_scheduled_now(&mut ram);
+        assert_eq!(read_word(&ram, 0x30), 0x5678);
+        assert_eq!(read_word(&ram, 0x32), 0x5678);
+    }
+
+    #[test]
+    fn synchronous_normal_a_dma_loads_raw_bltadat() {
+        let mut ram = vec![0u8; 256];
+        write_word(&mut ram, 0x10, 0x1234);
+        write_word(&mut ram, 0x12, 0x5678);
+        let mut b = Blitter::new();
+        b.bltadat = 0xFFFF;
+        b.bltafwm = 0xFFFF;
+        b.bltalwm = 0x00FF;
+        b.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
+        b.bltapt = 0x10;
+        b.bltdpt = 0x20;
+        b.execute((1 << 6) | 2, &mut ram);
+        assert_eq!(b.bltadat, 0x5678);
+    }
+
+    #[test]
+    fn scheduled_normal_post_fetch_bltadat_write_survives_terminal_drain() {
+        let mut ram = vec![0u8; 256];
+        write_word(&mut ram, 0x10, 0x1234);
+        let mut b = Blitter::new();
+        b.bltafwm = 0xFFFF;
+        b.bltalwm = 0xFFFF;
+        b.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
+        b.bltapt = 0x10;
+        b.bltdpt = 0x20;
+        b.start_scheduled((1 << 6) | 1, &ram);
+        while !matches!(b.pending.as_ref(), Some(PendingBlit::Normal(state)) if matches!(state.phase, NormalBlitPhase::A))
+        {
+            assert!(!b.tick_scheduled_slot(&mut ram));
+        }
+        assert!(!b.tick_scheduled_slot(&mut ram)); // last A fetch
+        assert_eq!(b.bltadat, 0x1234);
+        b.write_bltadat(0xABCD);
+        b.finish_scheduled_now(&mut ram);
+        assert_eq!(b.bltadat, 0xABCD);
+        assert_eq!(read_word(&ram, 0x20), 0x1234);
+    }
+
+    #[test]
     fn scheduled_b_dma_disabled_leaves_bltbdat_unchanged() {
         let mut ram = vec![0u8; 128];
         let mut b = Blitter::new();
@@ -3639,6 +3864,45 @@ mod tests {
         assert_eq!(out, 0x001E);
     }
 
+    /// With both fill bits set the exclusive circuit is used: the output is
+    /// the EFE-only one, not the inclusive one.
+    #[test]
+    fn area_fill_is_exclusive_when_both_fill_bits_are_set() {
+        for input in [0x0022, 0x2418, 0x8001] {
+            let (mut both, mut exclusive, mut inclusive) = (0, 0, 0);
+            let out = apply_fill(input, &mut both, true, true);
+            assert_eq!(out, apply_fill(input, &mut exclusive, false, true));
+            assert_ne!(out, apply_fill(input, &mut inclusive, true, false));
+            assert_eq!(both, exclusive);
+        }
+        // Both engines, with BLTCON1 = IFE | EFE: an ascending and a
+        // descending one-word fill of $0022 give the exclusive $001E.
+        for desc in [false, true] {
+            for scheduled in [false, true] {
+                let mut ram = vec![0u8; 64];
+                write_word(&mut ram, 0x10, 0x0022);
+                let mut b = Blitter::new();
+                b.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
+                b.bltcon1 = BLTCON1_IFE | BLTCON1_EFE | if desc { BLTCON1_DESC } else { 0 };
+                b.bltafwm = 0xFFFF;
+                b.bltalwm = 0xFFFF;
+                b.bltapt = 0x10;
+                b.bltdpt = 0x20;
+                let bltsize = (1u16 << 6) | 1;
+                if scheduled {
+                    let source = ram.clone();
+                    b.start_scheduled(bltsize, &source);
+                    while b.busy {
+                        let _ = b.tick_scheduled_slot(&mut ram);
+                    }
+                } else {
+                    b.execute(bltsize, &mut ram);
+                }
+                assert_eq!(read_word(&ram, 0x20), 0x001E, "desc {desc}");
+            }
+        }
+    }
+
     #[test]
     fn area_fill_matches_hardware_manual_example() {
         let mut state = 0;
@@ -3650,54 +3914,90 @@ mod tests {
         assert_eq!(state, 0);
     }
 
-    #[test]
-    fn area_fill_requires_descending_mode_for_blit_output() {
-        let mut ram = vec![0; 64];
-        write_word(&mut ram, 0x10, 0x0022);
-
-        let mut ascending = Blitter::new();
-        ascending.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
-        ascending.bltcon1 = BLTCON1_IFE;
-        ascending.bltafwm = 0xFFFF;
-        ascending.bltalwm = 0xFFFF;
-        ascending.bltapt = 0x10;
-        ascending.bltdpt = 0x20;
-        ascending.execute((1u16 << 6) | 1, &mut ram);
-
-        assert_eq!(read_word(&ram, 0x20), 0x0022);
-
-        write_word(&mut ram, 0x20, 0);
-        let mut descending = Blitter::new();
-        descending.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
-        descending.bltcon1 = BLTCON1_DESC | BLTCON1_IFE;
-        descending.bltafwm = 0xFFFF;
-        descending.bltalwm = 0xFFFF;
-        descending.bltapt = 0x10;
-        descending.bltdpt = 0x20;
-        descending.execute((1u16 << 6) | 1, &mut ram);
-
-        assert_eq!(read_word(&ram, 0x20), 0x003E);
+    /// Run one ascending or descending IFE fill over a single two-word row
+    /// and return the destination words (left, right), on the immediate and
+    /// the scheduled engine.
+    fn two_word_fill_row(left: u16, right: u16, desc: bool) -> [(u16, u16); 2] {
+        let mut results = [(0, 0); 2];
+        for (i, scheduled) in [false, true].into_iter().enumerate() {
+            let mut ram = vec![0u8; 64];
+            write_word(&mut ram, 0x10, left);
+            write_word(&mut ram, 0x12, right);
+            let mut b = Blitter::new();
+            b.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
+            b.bltcon1 = BLTCON1_IFE | if desc { BLTCON1_DESC } else { 0 };
+            b.bltafwm = 0xFFFF;
+            b.bltalwm = 0xFFFF;
+            // Descending blits start at the last word of the row.
+            b.bltapt = if desc { 0x12 } else { 0x10 };
+            b.bltdpt = if desc { 0x22 } else { 0x20 };
+            let bltsize = (1u16 << 6) | 2;
+            if scheduled {
+                let source = ram.clone();
+                b.start_scheduled(bltsize, &source);
+                while b.busy {
+                    let _ = b.tick_scheduled_slot(&mut ram);
+                }
+            } else {
+                b.execute(bltsize, &mut ram);
+            }
+            results[i] = (read_word(&ram, 0x20), read_word(&ram, 0x22));
+        }
+        results
     }
 
     #[test]
-    fn scheduled_area_fill_requires_descending_mode() {
-        let mut ram = vec![0; 64];
-        write_word(&mut ram, 0x10, 0x0022);
+    fn area_fill_runs_in_ascending_mode_with_carry_moving_right() {
+        // The fill circuit is enabled by IFE/EFE alone. Each word still
+        // fills from bit 0 upwards; in ascending mode the carry passes to
+        // the next word in processing order, the one on the right.
+        for (left, right) in two_word_fill_row(0x0001, 0x0000, false) {
+            assert_eq!((left, right), (0xFFFF, 0xFFFF));
+        }
+        for (left, right) in two_word_fill_row(0x0000, 0x8000, false) {
+            assert_eq!((left, right), (0x0000, 0x8000));
+        }
+        // A single-word ascending fill matches the descending result.
+        for (left, _) in two_word_fill_row(0x0022, 0x0000, false) {
+            assert_eq!(left, 0x003E);
+        }
+    }
 
+    #[test]
+    fn area_fill_in_descending_mode_carries_to_the_left() {
+        for (left, right) in two_word_fill_row(0x0000, 0x8000, true) {
+            assert_eq!((left, right), (0xFFFF, 0x8000));
+        }
+        // Within the word the fill still runs from bit 0 upwards; only the
+        // word-to-word carry direction differs from ascending mode.
+        for (left, right) in two_word_fill_row(0x0001, 0x0000, true) {
+            assert_eq!((left, right), (0xFFFF, 0x0000));
+        }
+    }
+
+    #[test]
+    fn ascending_area_fill_has_the_fill_idle_cycle_and_bzero_delay() {
+        // The fill micro-program (and its idle cycle after D) is selected by
+        // IFE/EFE, not by DESC: an ascending A->D fill costs 3 CCK/word like
+        // a descending one, and has the fill's four-CCK BZERO propagation.
+        for con1 in [BLTCON1_EFE, BLTCON1_IFE, BLTCON1_DESC | BLTCON1_EFE] {
+            let words = normal_source_slots_per_word(BLTCON0_USE_A | BLTCON0_USE_D, con1);
+            assert_eq!(words, 3, "BLTCON1={con1:04X}");
+        }
+        assert_eq!(
+            normal_source_slots_per_word(BLTCON0_USE_A | BLTCON0_USE_D, 0),
+            2
+        );
+
+        let ram = vec![0u8; 64];
         let mut b = Blitter::new();
         b.bltcon0 = BLTCON0_USE_A | BLTCON0_USE_D | 0x00F0;
-        b.bltcon1 = BLTCON1_IFE;
+        b.bltcon1 = BLTCON1_EFE;
         b.bltafwm = 0xFFFF;
         b.bltalwm = 0xFFFF;
-        b.bltapt = 0x10;
-        b.bltdpt = 0x20;
-        b.start_scheduled((1u16 << 6) | 1, &ram);
-        while b.busy {
-            let _ = b.tick_scheduled_slot(&mut ram);
-        }
-
-        assert_eq!(read_word(&ram, 0x20), 0x0022);
-        assert_eq!(b.scheduled_slots_remaining(), None);
+        b.start_scheduled((2u16 << 6) | 2, &ram);
+        assert_eq!(b.scheduled_slots_remaining(), Some(2 + 4 * 3 + 2));
+        assert_eq!(b.bzero_clear_delay_cck(), 4);
     }
 
     #[test]
@@ -4100,6 +4400,67 @@ mod tests {
     }
 
     #[test]
+    fn line_bzero_wrap_needs_a_row_step() {
+        // The register-texture wrap clear follows a pixel whose step moved
+        // the line to a new row. An X-major line (SUD set) whose error term
+        // stays negative never takes a Y step, so a zero texture keeps
+        // BZERO set however often BSH wraps (vAmigaTS line/zero1, photographed
+        // on an A500 with ECS: BLTCON1 $51/$53, A=$8000, LF=$CA, B=0). The
+        // same blit with SUD clear steps in Y on every pixel and clears it,
+        // as the One ROM wrap captures do.
+        for (con1, use_c, expected_bzero) in [
+            (BLTCON1_SIGN | BLTCON1_SUD | BLTCON1_LINE, true, true),
+            (BLTCON1_SIGN | BLTCON1_SUD | BLTCON1_LINE, false, true),
+            (
+                BLTCON1_SIGN | BLTCON1_SUD | BLTCON1_SING | BLTCON1_LINE,
+                true,
+                true,
+            ),
+            (BLTCON1_SIGN | BLTCON1_LINE, true, false),
+            (BLTCON1_LINE, true, false),
+        ] {
+            let make = || {
+                let mut b = Blitter::new();
+                b.bltcon0 =
+                    BLTCON0_USE_A | if use_c { BLTCON0_USE_C } else { 0 } | BLTCON0_USE_D | 0x00CA;
+                b.bltcon1 = con1;
+                b.bltafwm = 0xFFFF;
+                b.bltalwm = 0xFFFF;
+                b.bltadat = 0x8000;
+                b.bltbdat = 0;
+                b.bltcpt = 0x0100;
+                b.bltdpt = 0x0100;
+                b.bltcmod = 40;
+                b.bltdmod = 40;
+                b.bltamod = -200;
+                b.bltbmod = 0;
+                b.bltapt = (-100i16) as u16 as u32;
+                b
+            };
+            let bltsize = (88u16 << 6) | 2;
+            let mut sync_ram = vec![0u8; 8192];
+            let mut sync = make();
+            sync.execute(bltsize, &mut sync_ram);
+            assert_eq!(
+                sync.bzero, expected_bzero,
+                "sync BLTCON1={con1:04X} USEC={use_c}"
+            );
+
+            let mut scheduled_ram = vec![0u8; 8192];
+            let mut scheduled = make();
+            let source = scheduled_ram.clone();
+            scheduled.start_scheduled(bltsize, &source);
+            while scheduled.busy {
+                scheduled.tick_scheduled_slot(&mut scheduled_ram);
+            }
+            assert_eq!(
+                scheduled.bzero, expected_bzero,
+                "scheduled BLTCON1={con1:04X} USEC={use_c}"
+            );
+        }
+    }
+
+    #[test]
     fn line_bzero_wrap_uses_previous_c_before_fetching_next_c() {
         for (previous_c, expected_bzero) in [(0x8000, true), (0x4000, false)] {
             let mut blitter = Blitter::new();
@@ -4114,11 +4475,11 @@ mod tests {
             state.cur_c = previous_c;
             let mut ram = vec![0u8; 64]; // next C word is zero.
             let mut bzero = true;
-            state.process_phase(&mut ram, &mut bzero);
+            state.process_phase(&mut ram.dma_ram_mut(), &mut bzero);
             assert_eq!(state.cur_c, 0, "L2 fetched next C after evaluating prior C");
             assert!(bzero, "USEB-off BZERO remains set through L2");
             assert_eq!(state.deferred_bzero_clear, !expected_bzero);
-            state.process_phase(&mut ram, &mut bzero); // L3 commits queued clear.
+            state.process_phase(&mut ram.dma_ram_mut(), &mut bzero); // L3 commits queued clear.
             assert_eq!(bzero, expected_bzero, "previous C={previous_c:04X}");
         }
     }
@@ -4138,14 +4499,14 @@ mod tests {
             state.npixels_remaining = 2;
             let mut ram = vec![0u8; 64];
             let mut bzero = true;
-            state.process_phase(&mut ram, &mut bzero); // first pixel holds shifted A.
+            state.process_phase(&mut ram.dma_ram_mut(), &mut bzero); // first pixel holds shifted A.
             assert_eq!(state.previous_a_hold, Some(1 >> ash));
             assert_eq!(state.bsh, 15);
             state.phase = LineBlitPhase::L2;
-            state.process_phase(&mut ram, &mut bzero);
+            state.process_phase(&mut ram.dma_ram_mut(), &mut bzero);
             assert!(bzero, "USEB-off BZERO remains set through L2");
             assert_eq!(state.deferred_bzero_clear, !expected_bzero);
-            state.process_phase(&mut ram, &mut bzero); // L3 commits queued clear.
+            state.process_phase(&mut ram.dma_ram_mut(), &mut bzero); // L3 commits queued clear.
             assert_eq!(bzero, expected_bzero, "ASH={ash}");
         }
     }

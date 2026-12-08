@@ -29,6 +29,7 @@ impl Bus {
         let hpos = self.agnus.hpos;
         if limit < 2
             || !(0x34..0xe2).contains(&hpos)
+            || self.buster_pending()
             || self.blitter.busy
             || self.cpu_posted_write_debt != 0
             || self.chip_bus_observers_on
@@ -250,20 +251,34 @@ impl Bus {
             None if eligible => self.free_chip_bus_slot_owner(),
             None => self.scheduled_dma_owner_after_fixed(false, fixed_dma_owner),
         };
-        if self.cpu_posted_write_debt > 0
-            && forced_owner.is_none()
-            && matches!(owner, ChipBusOwner::Idle)
-            && cck >= CHIP_BUS_SLOT_CCK
-            && self.emulated_cck >= self.cpu_chip_port_free_at
-        {
-            // A posted CPU chip write retires into this otherwise-idle slot.
-            // The port turns around in 2 colour clocks, so drains (and any
-            // following CPU chip access) pace to every other colour clock;
-            // see `cpu_posted_write_debt`.
-            owner = ChipBusOwner::Cpu;
-            self.cpu_posted_write_debt -= 1;
-            self.cpu_chip_port_free_at = self.emulated_cck + 2;
-            self.note_cpu_granted_chip_bus_cycle();
+        if self.cpu_posted_write_debt > 0 && forced_owner.is_none() {
+            // A posted CPU chip write is a bus request like any other: it
+            // retires into an idle slot, or into a slot a BLTPRI-clear
+            // blitter gives up once the request has been passed over for
+            // the slowdown limit (the blitter then holds its bus cycle for
+            // a colour clock, exactly as for a synchronous grant). The port
+            // turns around in 2 colour clocks, so drains (and any following
+            // CPU chip access) pace to every other colour clock; see
+            // `cpu_posted_write_debt`.
+            let slot_available = matches!(owner, ChipBusOwner::Idle)
+                || (matches!(owner, ChipBusOwner::Blitter) && self.blitter_yields_to_waiting_cpu());
+            if slot_available
+                && cck >= CHIP_BUS_SLOT_CCK
+                && self.emulated_cck >= self.cpu_chip_port_free_at
+            {
+                owner = ChipBusOwner::Cpu;
+                self.cpu_posted_write_debt -= 1;
+                self.cpu_chip_port_free_at = self.emulated_cck + 2;
+                self.note_cpu_granted_chip_bus_cycle();
+            } else {
+                // The request stays asserted whether or not the CPU is
+                // stalled behind it, so every quantum that passes it over
+                // counts towards the blitter's yield.
+                self.note_cpu_request_passed_over();
+            }
+        }
+        if self.buster_pending() && !self.buster.cpu_driving {
+            owner = self.arbitrate_buster_quantum(owner, forced_owner.is_none());
         }
         if diag_blt_slots() && self.blitter.busy {
             eprintln!(
@@ -303,7 +318,7 @@ impl Bus {
                 matches!(owner, ChipBusOwner::Blitter) || blitter_non_bus_advanced,
             );
             if matches!(owner, ChipBusOwner::Blitter) {
-                if let Some(access) = self.blitter.current_bus_access(&self.mem.chip_ram) {
+                if let Some(access) = self.blitter.current_bus_access(&self.dma_ram()) {
                     self.record_frame_blit_access(access);
                 }
             }
@@ -319,14 +334,14 @@ impl Bus {
                     hpos,
                     BUS_RECORD_REFRESH,
                     0,
-                    0x01FE,
+                    self.refresh_strobe(hpos),
                     0,
                     0,
                     0,
                     0,
                 ),
                 ChipBusOwner::Blitter => {
-                    if let Some(access) = self.blitter.current_bus_access(&self.mem.chip_ram) {
+                    if let Some(access) = self.blitter.current_bus_access(&self.dma_ram()) {
                         let subtype = access.channel
                             | if access.fill { 0x10 } else { 0 }
                             | if access.line { 0x20 } else { 0 };
@@ -374,7 +389,7 @@ impl Bus {
                 ChipBusOwner::Blitter => {
                     if self
                         .blitter
-                        .current_bus_access(&self.mem.chip_ram)
+                        .current_bus_access(&self.dma_ram())
                         .is_some_and(|access| access.final_d)
                     {
                         self.note_bus_event_named(BUS_EVENT_BLIT_FINAL_D, Some("blitter_final_d"));
@@ -438,7 +453,10 @@ impl Bus {
             } else {
                 0
             };
-            if self.blitter.tick_scheduled_slot(&mut self.mem.chip_ram) {
+            if self.blitter.tick_scheduled_slot(&mut self.mem.dma_ram_mut(
+                self.dma_second_bank,
+                std::cell::Cell::from_mut(&mut self.data_bus),
+            )) {
                 self.latch_blitter_completion("idle_pipeline");
             }
             self.note_blitter_slot_ticked(bzero_before, bzero_delay_cck);
@@ -509,7 +527,7 @@ impl Bus {
                 owner,
                 self.blitter.busy,
                 cpu_wait,
-                pending_ipl(self.paula.intena & self.cpu_visible_intreq()),
+                self.chipset_ipl(),
             );
             let beam_events = self.beam_trace_events_at(self.agnus.vpos, hpos);
             if beam_events != 0 {
@@ -525,6 +543,25 @@ impl Bus {
         if self.wave_on {
             self.wave_tap_quantum(owner);
         }
+    }
+
+    /// Offer this colour clock to a Buster-granted expansion master. Only
+    /// reached while a request or grant is outstanding; kept out of line so
+    /// the per-clock quantum body stays small on boards with no DMA master.
+    #[cold]
+    #[inline(never)]
+    fn arbitrate_buster_quantum(&mut self, owner: ChipBusOwner, unforced: bool) -> ChipBusOwner {
+        let available = owner == ChipBusOwner::Idle
+            || (owner == ChipBusOwner::Blitter && self.blitter_yields_to_waiting_cpu());
+        if self.service_buster(
+            available && unforced && self.emulated_cck >= self.cpu_chip_port_free_at,
+        ) {
+            // An external master drives the 68000 side of Agnus's CPU port.
+            self.cpu_chip_port_free_at = self.emulated_cck + u64::from(CHIP_BUS_SLOT_CCK);
+            self.note_cpu_granted_chip_bus_cycle();
+            return ChipBusOwner::Cpu;
+        }
+        owner
     }
 
     /// Step the Copper through one eligible color clock and apply any register
@@ -546,11 +583,9 @@ impl Bus {
         let trace_full = self.frame_analyzer_full;
         let trace_copper_events = trace_full || self.bus_event_observers != 0;
         let fetch_pc = (self.mem_watches_armed() || trace_full).then(|| self.copper.pc());
-        let sleeping_before = trace_copper_events && self.copper.sleeping_wait().is_some();
         let was_asleep = self.copper.sleeping_wait().is_some();
-        let mut copper = std::mem::take(&mut self.copper);
-        let action = copper.step_eligible_slot(
-            &self.mem.chip_ram,
+        let action = self.copper.step_eligible_slot(
+            &self.mem.dma_ram(self.dma_second_bank, self.data_bus),
             vpos,
             hpos,
             blitter_busy,
@@ -560,11 +595,10 @@ impl Bus {
             line_cck,
             copper_cycle_free,
         );
-        self.copper = copper;
         if was_asleep != self.copper.sleeping_wait().is_some() {
             self.invalidate_copper_wake_bound();
         }
-        if sleeping_before && self.copper.sleeping_wait().is_none() {
+        if trace_copper_events && was_asleep && self.copper.sleeping_wait().is_none() {
             self.note_bus_event_named(BUS_EVENT_COPPER_WAKE, Some("copper_wake"));
         }
         // Attributed only when the Copper actually took the slot. A
@@ -663,7 +697,6 @@ impl Bus {
     pub(super) fn advance_beam(&mut self, cck: u32) -> AgnusTick {
         let old_vpos = self.agnus.vpos;
         let old_hpos = self.agnus.hpos;
-        let old_frame_lines = self.agnus.current_frame_lines();
         let old_emulated_cck = self.emulated_cck;
         self.emulated_cck = self.emulated_cck.saturating_add(cck as u64);
         self.coper_cpu_irq_delay_cck = self.coper_cpu_irq_delay_cck.saturating_sub(cck);
@@ -689,38 +722,56 @@ impl Bus {
             }
         }
         let tick = self.agnus.advance_by_cck(cck);
+        // LOF toggles in begin_new_beam_frame below. Both observers still
+        // see the line count of the field in which this advance started.
         if !self.ui_beam_traps.is_empty() {
-            self.check_ui_beam_traps((old_vpos, old_hpos), old_frame_lines, tick.new_frames);
+            self.check_ui_beam_traps(
+                (old_vpos, old_hpos),
+                self.agnus.current_frame_lines(),
+                tick.new_frames,
+            );
         }
         if self.wave_on {
-            self.wave_note_beam((old_vpos, old_hpos), old_frame_lines, tick.new_frames);
+            self.wave_note_beam(
+                (old_vpos, old_hpos),
+                self.agnus.current_frame_lines(),
+                tick.new_frames,
+            );
         }
         // Pre-display sprite DMA is replayed in step with the beam: once a
         // line's sprite slots have passed, replay that line while chip RAM
         // still holds what those fetches would have read. Batching the whole
         // pre-display span at the display start instead let a vertical-blank
         // descriptor rewrite land before the control-word fetch was modelled.
-        // The display start is a function of the DIW registers and the
-        // frame geometry, which nothing below changes before its second
-        // use; resolve it once for the quantum.
-        let display_start = self.display_start_vpos_for_current_control();
+        // On fixed PAL/NTSC scans the display start cannot be later than
+        // RENDER_VISIBLE_START_VPOS. Once past that line, all DIW settings
+        // select live sprite capture. Programmable scans have their own top.
+        let display_start =
+            if old_vpos >= RENDER_VISIBLE_START_VPOS && !self.current_frame_geometry.programmable {
+                debug_assert!(
+                    self.display_start_vpos_for_current_control() <= RENDER_VISIBLE_START_VPOS
+                );
+                RENDER_VISIBLE_START_VPOS
+            } else {
+                self.display_start_vpos_for_current_control()
+            };
         if tick.new_frames == 0 && old_vpos < display_start {
-            // Replay every pre-display sprite slot the beam has now passed, so
-            // each fetch reads chip RAM at its own beam time. A line crossing
-            // completes the line just left; otherwise stop at the current hpos.
+            // A line crossing completes the line just left. Within a line,
+            // replay only the slots the beam has already passed.
             if tick.new_lines != 0 {
                 self.advance_sprite_dma_replay_to(self.agnus.vpos, 0);
             } else {
                 self.advance_sprite_dma_replay_to(old_vpos, self.agnus.hpos);
             }
-        }
-        if tick.new_frames == 0 && tick.new_lines == 0 {
+        } else if tick.new_frames == 0 && tick.new_lines == 0 {
             self.capture_sprite_dma_words_if_due(
                 old_vpos,
                 old_hpos,
                 self.agnus.hpos,
                 old_emulated_cck,
             );
+        }
+        if tick.new_frames == 0 && tick.new_lines == 0 {
             self.capture_bitplane_dma_words_if_due(
                 old_vpos,
                 old_hpos,
@@ -730,6 +781,7 @@ impl Bus {
         }
         if tick.new_lines != 0 || tick.new_frames != 0 {
             self.bitplane_ddfstart_miss = None;
+            self.bitplane_ddfstop_held = None;
             self.ocs_same_line_diw_start_blocked_vpos = None;
             // Carry the DDF sequencer flops into the new line. Quanta are at
             // most a few colour clocks, so exactly one line boundary can be
@@ -746,10 +798,34 @@ impl Bus {
         if tick.new_frames == 0 && old_vpos < display_start && self.agnus.vpos >= display_start {
             self.capture_current_frame_display_start();
         }
+        // A programmable scan's glass follows the blank each line's retrace
+        // runs under: sample it as the beam reaches the programmed sync
+        // pulse, the old line's before any wrap and the new line's after.
+        // An advance crosses at most one line boundary.
+        let crossed_line = tick.new_lines != 0 || tick.new_frames != 0;
+        if self.current_frame_geometry.programmable
+            && self
+                .agnus
+                .programmable_hsync_window()
+                .is_some_and(|(hsstrt, _)| {
+                    old_hpos <= hsstrt && (crossed_line || hsstrt < self.agnus.hpos)
+                })
+        {
+            self.sample_retrace_horizontal_blank();
+        }
         for _ in 0..tick.new_frames {
             self.emulated_frames = self.emulated_frames.saturating_add(1);
             self.begin_new_beam_frame();
             self.notify_video_slot_field_complete();
+        }
+        if crossed_line
+            && self.current_frame_geometry.programmable
+            && self
+                .agnus
+                .programmable_hsync_window()
+                .is_some_and(|(hsstrt, _)| hsstrt < self.agnus.hpos)
+        {
+            self.sample_retrace_horizontal_blank();
         }
         if tick.new_frames != 0 {
             // A wrap that came earlier than the bound assumed (a frame
@@ -782,7 +858,10 @@ impl Bus {
                 } else {
                     0
                 };
-                if self.blitter.tick_scheduled_slot(&mut self.mem.chip_ram) {
+                if self.blitter.tick_scheduled_slot(&mut self.mem.dma_ram_mut(
+                    self.dma_second_bank,
+                    std::cell::Cell::from_mut(&mut self.data_bus),
+                )) {
                     self.latch_blitter_completion("bus_slot");
                 }
                 self.note_blitter_slot_ticked(bzero_before, bzero_delay_cck);
@@ -855,9 +934,17 @@ impl Bus {
         self.blitter.busy && self.blitter_dma_enabled() && self.agnus.dmacon & DMACON_BLTPRI == 0
     }
 
+    // The A1200 and A4000 gate BLS with Alice's blitter completion signal.
+    // Use the fitted chips as the board proxy, including in custom profiles.
+    // TODO: establish how Akiko drives BLS on the CD32.
+    fn board_inhibits_bls_on_blitter_done(&self) -> bool {
+        self.aga_enabled() && (self.gayle.is_some() || self.gary.is_some())
+    }
+
     pub(super) fn blitter_yields_to_waiting_cpu(&self) -> bool {
         self.blitter_slowdown_counter_enabled()
             && self.blitter_slowdown_cpu_misses >= exp_miss_limit()
+            && !(self.board_inhibits_bls_on_blitter_done() && self.blitter.final_d_write_pending())
     }
 
     pub(super) fn cpu_can_use_current_slot(&self) -> bool {
@@ -879,16 +966,13 @@ impl Bus {
     }
 
     /// Who is denying the CPU the current colour clock, for the frame
-    /// analyzer's wait attribution. `for_cpu` selects the arbitration view
-    /// the waiting access is actually subject to: a synchronous grant sees
-    /// the CPU's view (`scheduled_dma_owner(true)`), so the slowdown
-    /// counter's yield reads as a free slot; a posted
-    /// 020+ write drains through the ordinary arbitration
-    /// (`scheduled_dma_owner(false)`), where a busy blitter keeps every
-    /// access cycle. A slot the access could have used is the 020+ port
-    /// turnaround wait.
-    pub(super) fn cpu_bus_denial_class(&self, for_cpu: bool) -> CpuWaitClass {
-        match self.scheduled_dma_owner(for_cpu) {
+    /// analyzer's wait attribution. A synchronous grant and the drain of a
+    /// posted 020+ write are both subject to the CPU's arbitration view
+    /// (`scheduled_dma_owner(true)`), in which the slowdown counter's yield
+    /// reads as a free slot. A slot the access could have used is the 020+
+    /// port turnaround wait.
+    pub(super) fn cpu_bus_denial_class(&self) -> CpuWaitClass {
+        match self.scheduled_dma_owner(true) {
             ChipBusOwner::Refresh => CpuWaitClass::Refresh,
             ChipBusOwner::Bitplane => CpuWaitClass::Bitplane,
             ChipBusOwner::Sprite => CpuWaitClass::Sprite,
@@ -1061,7 +1145,7 @@ impl Bus {
                     && !self.copper_bus_lockout_active_at(hpos)
                 {
                     let _ = copper.step_eligible_slot(
-                        &self.mem.chip_ram,
+                        &self.dma_ram(),
                         vpos,
                         hpos,
                         self.blitter.busy,
@@ -1082,7 +1166,7 @@ impl Bus {
             } else {
                 !matches!(
                     copper.step_eligible_slot(
-                        &self.mem.chip_ram,
+                        &self.dma_ram(),
                         vpos,
                         hpos,
                         self.blitter.busy,
@@ -1127,6 +1211,85 @@ impl Bus {
         }
 
         None
+    }
+
+    /// RGA strobes share the refresh slots. They carry sync information to
+    /// Denise/Lisa without allocating any additional chip-bus cycles.
+    ///
+    /// Agnus runs its four refresh cycles back to back, straight after its
+    /// horizontal counter wraps: in this numbering the line-end slot (E2, or
+    /// E3 on a long line) is the first of them and 1/3/5 follow. The first
+    /// cycle carries the strobe that classifies the line about to start
+    /// (STREQU/STRVBL/STRHOR); the second carries STRLONG when that line is a
+    /// long one (Agnus 8371 and Lisa specifications, "first" and "second"
+    /// refresh slot). A programmable line with no line-end refresh slot
+    /// reports them on its first two modelled refresh cycles instead.
+    fn refresh_strobe(&self, hpos: u32) -> u16 {
+        let a = &self.agnus;
+        let line_cck = a.current_line_cck();
+        let has_line_end_slot = Self::line_end_refresh_slot(line_cck.wrapping_sub(1));
+        let (kind_slot, long_slot) = if has_line_end_slot {
+            (line_cck - 1, 1)
+        } else {
+            (1, 3)
+        };
+        if hpos == long_slot {
+            return if a.lol { 0x03e } else { 0x1fe };
+        }
+        if hpos != kind_slot {
+            return 0x1fe;
+        }
+        // The line the strobe describes, and the line before it. The
+        // line-end cycle belongs to the line that follows it.
+        let frame_lines = a.current_frame_lines();
+        let (line, previous) = if has_line_end_slot {
+            let next = if a.vpos + 1 >= frame_lines {
+                0
+            } else {
+                a.vpos + 1
+            };
+            (next, a.vpos)
+        } else if a.vpos == 0 {
+            (0, frame_lines - 1)
+        } else {
+            (a.vpos, a.vpos - 1)
+        };
+        let pal = a.video_standard() == VideoStandard::Pal;
+        let equ_lines = if pal {
+            8 + u32::from(frame_lines == crate::chipset::agnus::PAL_LINES)
+        } else {
+            10
+        };
+        let ecs = a.revision().is_ecs();
+        // Original Agnus starts equalization on line 1. ECS can start it
+        // at the frame boundary. Programmable composite sync or blanking
+        // disables the hardwired equalization sequence.
+        let first_equ = u32::from(!ecs);
+        if (!ecs
+            || a.beamcon0()
+                & (crate::chipset::agnus::BEAMCON0_VARCSYEN
+                    | crate::chipset::agnus::BEAMCON0_BLANKEN)
+                == 0)
+            && (first_equ..first_equ + equ_lines).contains(&line)
+        {
+            return 0x038;
+        }
+        let blank = if let Some((start, stop)) = a.programmable_vertical_blank() {
+            // The RGA strobe precedes the vertical comparator on its line.
+            if start < stop {
+                (start..stop).contains(&previous)
+            } else {
+                previous >= start || previous < stop
+            }
+        } else {
+            let first_blank = u32::from(!self.mem.wcs.is_empty());
+            (first_blank..first_blank + if pal { 26 } else { 21 }).contains(&line)
+        };
+        if blank {
+            0x03a
+        } else {
+            0x03c
+        }
     }
 
     pub(super) fn refresh_slot_active_at(hpos: u32) -> bool {
@@ -1220,6 +1383,11 @@ impl Bus {
     }
 
     pub(super) fn read_chip_word_for_audio_dma(&self, address: u32) -> u16 {
+        if self.dma_second_bank {
+            if let Some(word) = self.dma_ram().routed_word(address) {
+                return word;
+            }
+        }
         if self.mem.chip_ram.is_empty() {
             return 0;
         }
@@ -1256,7 +1424,8 @@ impl Bus {
         // A channel uses its slots when it is fetching data this line, or on
         // its vstop line where the slots fetch the next POS/CTL control word.
         let state = &self.display_dma_sprite_state[sprite];
-        state.dma_enabled || self.agnus.vpos as i32 == state.vstop
+        let line = self.agnus.vpos as i32;
+        line == state.vstop || (state.dma_enabled && !self.sprite_scan_repeat_line(state, line))
     }
 
     pub(super) fn record_bitplane_dmacon_write(&mut self, previous: u16) {
@@ -1372,6 +1541,69 @@ impl Bus {
             .is_some_and(|miss| miss.vpos == vpos && miss.ddfstart == ddfstart)
     }
 
+    /// Once a line's fetch run has stopped -- at its DDFSTOP match or at the
+    /// hardwired stop -- it is over for the line: a DDFSTOP written after
+    /// that cannot restart it, because only a DDFSTRT match starts a run
+    /// (and the line's match has passed). The wide-FMODE value window has no
+    /// run state and would read the new register pair as a fresh window,
+    /// fetching again from the write onwards (with the modulo applied a
+    /// second time) whenever the new pair spans the beam -- a stop rewritten
+    /// below DDFSTRT, which runs to the hard stop, or one moved later. The
+    /// outgoing value is held for the rest of the line instead. The judgment
+    /// uses the sequencer's edge semantics (`ddf_line.rs`): the outgoing stop
+    /// still fires on the write's effect clock.
+    ///
+    /// TODO: a write that moves a still-pending stop behind the beam leaves
+    /// the run without a stop that can fire, so it should continue to the
+    /// hardwired stop drain as the FMODE=0 flop walk does; this value window
+    /// stops the run at the write instead.
+    pub(super) fn record_ddfstop_write_after_run_end(&mut self, previous: u16) {
+        if self.ddf_seq_active() {
+            // FMODE=0: the walked flop table keeps the run state itself.
+            return;
+        }
+        let vpos = self.agnus.vpos;
+        if self
+            .bitplane_ddfstop_held
+            .is_some_and(|held| held.vpos == vpos)
+        {
+            // An earlier write already found the run over on this line.
+            return;
+        }
+        let bplcon0 = self.effective_bitplane_bplcon0();
+        let Some((start, stop)) = effective_ddf_window(
+            self.agnus.revision(),
+            bplcon0,
+            self.denise.ddfstrt,
+            previous,
+            self.harddis_for(bplcon0),
+        ) else {
+            return;
+        };
+        let effect = u32::from(self.agnus.hpos as u16 + super::ddf_line::DDF_WRITE_COMMIT_CCK);
+        let start = u32::from(start);
+        if start >= effect || self.bitplane_ddfstart_missed_on_line(vpos, start) {
+            // No run has started on this line yet: the new stop governs it.
+            return;
+        }
+        if u32::from(stop) <= effect {
+            self.bitplane_ddfstop_held = Some(BitplaneDdfStopHeld {
+                vpos,
+                ddfstop: previous,
+            });
+        }
+    }
+
+    /// The DDFSTOP the wide-FMODE value window uses on line `vpos`: the
+    /// held value of a run that ended before a later DDFSTOP write, or the
+    /// register.
+    pub(super) fn bitplane_ddfstop_on_line(&self, vpos: u32) -> u16 {
+        match self.bitplane_ddfstop_held {
+            Some(held) if held.vpos == vpos => held.ddfstop,
+            _ => self.denise.ddfstop,
+        }
+    }
+
     pub(super) fn bitplane_slot_active_at(&self, vpos: u32, hpos: u32) -> bool {
         if self.ddf_seq_active() {
             // FMODE=0: the walked DDF sequencer table owns the decision
@@ -1454,16 +1686,12 @@ impl Bus {
         // encodes the start/last_fetch_hpos bounds). The vpos gates below only
         // matter on color clocks that are actually bitplane slots, so testing
         // the pattern first lets the off-slot majority skip them entirely.
-        let is_slot = if hpos < SLOT_MASK_BITS {
+        if hpos < SLOT_MASK_BITS {
             plan.slot_mask[(hpos / 64) as usize] & (1u64 << (hpos % 64)) != 0
         } else {
             // Programmable line wider than the bitmask: fall back to the math.
             Self::plan_slot_at(&plan, hpos)
-        };
-        if !is_slot {
-            return false;
         }
-        true
     }
 
     /// Whether `hpos` is a bitplane fetch slot for `plan`, from the fetch
@@ -1497,7 +1725,7 @@ impl Bus {
             bplen: dmacon & (DMACON_DMAEN | DMACON_BPLEN) == (DMACON_DMAEN | DMACON_BPLEN),
             bplcon0: bitplane_slot_plan_bplcon0_key(bplcon0, self.aga_enabled()),
             ddfstrt: self.denise.ddfstrt,
-            ddfstop: self.denise.ddfstop,
+            ddfstop: self.bitplane_ddfstop_on_line(self.agnus.vpos),
             fmode: self.agnus.fmode(),
             harddis: self.harddis_for(bplcon0),
         };
@@ -1614,6 +1842,18 @@ impl Bus {
     }
 
     pub(super) fn cck_until_copper_wait_position(&self, wait: CopperWait) -> Option<u32> {
+        self.cck_until_copper_wait_position_before(wait, None)
+    }
+
+    /// [`Self::cck_until_copper_wait_position`] for a caller that ignores a
+    /// position at or past `before` colour clocks: the search stops there,
+    /// and then reports nothing. A position nearer than `before` is found
+    /// and reported exactly as the unbounded search reports it.
+    pub(super) fn cck_until_copper_wait_position_before(
+        &self,
+        wait: CopperWait,
+        before: Option<u32>,
+    ) -> Option<u32> {
         if wait.is_end_of_list() {
             return None;
         }
@@ -1621,16 +1861,24 @@ impl Bus {
             return Some(0);
         }
 
-        let line_cck = self.agnus.current_line_cck();
         if wait.compare_mask() == 0xFFFE {
-            return self.cck_until_full_mask_copper_wait(wait);
+            return self.cck_until_full_mask_copper_wait(wait, before);
         }
 
+        // Walk each line at its own length: NTSC alternates long and short
+        // lines, and a masked WAIT can be true for only a couple of colour
+        // clocks (HE = $DE on line 255 matches comparator positions $DE and
+        // $DF alone), so a deadline counted at the arming line's length can
+        // land past the whole window and leave the Copper asleep.
         let mut vpos = self.agnus.vpos;
         let mut hpos = self.agnus.hpos;
+        let mut line_delta = 0;
+        let mut line_cck = self.agnus.current_line_cck();
         let frame_lines = self.agnus.current_frame_lines();
-        let frame_cck = frame_lines.saturating_mul(line_cck);
-        for delta in 1..=frame_cck {
+        let longest_line_cck = line_cck.max(self.line_cck_after_lines(1));
+        let frame_cck = frame_lines.saturating_mul(longest_line_cck);
+        let last = before.map_or(frame_cck, |before| frame_cck.min(before));
+        for delta in 1..=last {
             hpos += 1;
             if hpos >= line_cck {
                 hpos = 0;
@@ -1638,6 +1886,8 @@ impl Bus {
                 if vpos >= frame_lines {
                     vpos = 0;
                 }
+                line_delta += 1;
+                line_cck = self.line_cck_after_lines(line_delta);
             }
             if wait.comparator_is_satisfied(vpos, hpos) {
                 return Some(delta);
@@ -1646,7 +1896,11 @@ impl Bus {
         None
     }
 
-    pub(super) fn cck_until_full_mask_copper_wait(&self, wait: CopperWait) -> Option<u32> {
+    pub(super) fn cck_until_full_mask_copper_wait(
+        &self,
+        wait: CopperWait,
+        before: Option<u32>,
+    ) -> Option<u32> {
         // The comparator's horizontal input runs two color clocks ahead of
         // the beam, so a sleeping full-mask wait releases two color clocks
         // before its masked horizontal target (see
@@ -1662,6 +1916,11 @@ impl Bus {
             } else {
                 self.agnus.cck_until_line_ticks(line_delta)?
             };
+            // Later lines start later still: nothing nearer than `before`
+            // is left to find.
+            if before.is_some_and(|before| line_start_delta >= before) {
+                return None;
+            }
             let target_line_cck = self.line_cck_after_lines(line_delta);
 
             if line_delta == 0 {
@@ -1778,6 +2037,15 @@ impl Bus {
         add_agnus_tick(&mut self.pending_device_tick, tick);
     }
 
+    pub(super) fn recycle_device_trace_spans(&mut self, mut spans: Vec<BusTraceSpan>) {
+        // A synchronous board DMA read can advance the chipset while the
+        // timed callbacks run. Keep the spans generated for that next batch.
+        if self.pending_device_trace_spans.is_empty() {
+            spans.clear();
+            self.pending_device_trace_spans = spans;
+        }
+    }
+
     /// Apply any deferred timed-device color clocks (see `record_slice_bus_
     /// advance`). Called before every device-register observation (CIA, custom,
     /// and other peripheral reads/writes) and at each instruction boundary, so
@@ -1793,7 +2061,6 @@ impl Bus {
         let tick = std::mem::take(&mut self.pending_device_tick);
         let spans = std::mem::take(&mut self.pending_device_trace_spans);
         self.tick_timed_devices(cck, tick, &spans);
-        self.pending_device_trace_spans = spans;
-        self.pending_device_trace_spans.clear();
+        self.recycle_device_trace_spans(spans);
     }
 }

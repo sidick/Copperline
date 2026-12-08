@@ -22,8 +22,8 @@ use crate::chipset::agnus::{
 #[cfg(test)]
 use crate::chipset::denise::BPLCON3_PF2OF_DEFAULT;
 use crate::chipset::denise::{
-    color_register_value, rgb12_to_rgb24, rgb12_to_rgba8, rgb24_to_rgba8, BitplaneMode, DiwHigh,
-    Palette, COLOR_RGB_MASK, COLOR_TRANSPARENCY_BIT,
+    color_register_value, rgb12_to_rgb24, rgb12_to_rgba8, rgb24_to_rgba8, BitplaneMode,
+    DeniseRevision, DiwHigh, Palette, COLOR_RGB_MASK, COLOR_TRANSPARENCY_BIT,
 };
 #[cfg(feature = "profile-stats")]
 use crate::timebase::Instant;
@@ -438,7 +438,6 @@ fn palette_row_diag() -> Option<PaletteRowDiag> {
 fn beam_write_source_label(source: BeamWriteSource) -> &'static str {
     match source {
         BeamWriteSource::Cpu => "cpu",
-        BeamWriteSource::CpuCopperIrq => "cpu_copper_irq",
         BeamWriteSource::Copper => "copper",
     }
 }
@@ -470,6 +469,7 @@ fn palette_entry_for_write(bplcon3: u16, aga: bool, idx: usize) -> (u8, bool) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ControlState {
     agnus_revision: AgnusRevision,
+    denise_revision: DeniseRevision,
     harddis: bool,
     dmacon: u16,
     bplcon0: u16,
@@ -505,13 +505,31 @@ fn display_window_unprogrammed(diwstrt: u16, diwstop: u16) -> bool {
 /// change, so degenerate windows never close (or never open) and the
 /// state carries across lines. `open_runs` lists the [start, end) spans
 /// in framebuffer hires x where the window is open on this row.
+///
+/// Lisa extends both comparators by two fine bits (DIWHIGH H1 and H0), so
+/// an AGA edge can sit 70 ns or 35 ns inside a low-resolution position.
+/// The 70 ns step is a whole framebuffer column and simply lands in
+/// `open_runs`. The 35 ns step is half a column: where the canvas has
+/// 35 ns columns the open run covers the column and `closed_halves`
+/// names the half that stays border; on the 70 ns canvas the step is
+/// below the output pitch and is dropped.
 #[derive(Clone, Debug, Default)]
 pub(super) struct HWindowRow {
     open_runs: Vec<(usize, usize)>,
     /// Framebuffer x of the first HSTART comparator match on this row
     /// (None when the row's openness is only carried in from a previous
-    /// line). Feeds the playfield painter's shifter-origin anchor.
+    /// line). Feeds the playfield painter's shifter-origin anchor. This is
+    /// the low-resolution position of the match: Lisa's fine start bits
+    /// move where the window opens, not where the fetched picture sits.
     comparator_anchor: Option<usize>,
+    /// 35 ns canvas columns (two per framebuffer x) that lie inside an
+    /// open run's first or last column but on the closed side of a fine
+    /// edge. Empty unless the canvas is 35 ns wide.
+    closed_halves: Vec<usize>,
+    /// Some open run of this row starts or ends off the low-resolution
+    /// grid, so a native pixel can straddle the edge and the painter must
+    /// gate per column.
+    fine_edges: bool,
 }
 
 impl HWindowRow {
@@ -541,6 +559,137 @@ impl HWindowRow {
             .filter(|&b| b > x)
             .min()
             .unwrap_or(FB_WIDTH)
+    }
+
+    fn clear(&mut self) {
+        self.open_runs.clear();
+        self.comparator_anchor = None;
+        self.closed_halves.clear();
+        self.fine_edges = false;
+    }
+
+    /// Append the open run [start, end). `start_half` / `end_half` say the
+    /// edge sits on the second 35 ns half of its column: an opening edge
+    /// there leaves the column's first half closed, a closing edge there
+    /// leaves the first half of column `end` open.
+    fn push_run(&mut self, start: usize, start_half: bool, end: usize, end_half: bool) {
+        let end = if end_half { end + 1 } else { end };
+        if end <= start {
+            return;
+        }
+        self.open_runs.push((start, end));
+        if start_half {
+            self.closed_halves.push(start * 2);
+        }
+        if end_half {
+            self.closed_halves.push((end - 1) * 2 + 1);
+        }
+    }
+}
+
+/// Turns the window flip-flop's transitions on one beam line into that
+/// row's open runs. Positions are comparator ticks from framebuffer
+/// column 0 plus a fine offset in 35 ns samples (four per tick).
+struct HWindowRunRecorder<'a> {
+    row: Option<&'a mut HWindowRow>,
+    /// Framebuffer x the current open run started at, and whether it
+    /// started on the second 35 ns half of that column.
+    open_from: Option<(usize, bool)>,
+    /// The canvas has 35 ns columns, so half-column edges can be shown.
+    half_columns: bool,
+}
+
+impl<'a> HWindowRunRecorder<'a> {
+    fn new(row: Option<&'a mut HWindowRow>) -> Self {
+        Self {
+            row,
+            open_from: None,
+            half_columns: active_canvas_scale() == 2,
+        }
+    }
+
+    /// The beam reaches framebuffer column 0 with the flip-flop in `flop`.
+    fn framebuffer_starts(&mut self, flop: bool) {
+        if self.row.is_some() && flop {
+            self.open_from = Some((0, false));
+        }
+    }
+
+    /// The flip-flop changed to `open`, `fine` samples into `fb_tick`.
+    fn transition(&mut self, fb_tick: i32, fine: i32, open: bool) {
+        let Some(row) = self.row.as_deref_mut() else {
+            return;
+        };
+        if fb_tick < 0 {
+            return;
+        }
+        let x = (fb_tick * 2 + (fine >> 1)) as usize;
+        let half = self.half_columns && fine & 1 != 0;
+        row.fine_edges |= fine & 2 != 0 || half;
+        if x < FB_WIDTH {
+            if open {
+                self.open_from = Some((x, half));
+                if row.comparator_anchor.is_none() {
+                    row.comparator_anchor = Some((fb_tick * 2) as usize);
+                }
+            } else if let Some((start, start_half)) = self.open_from.take() {
+                row.push_run(start, start_half, x, half);
+            }
+        } else if !open {
+            // Closed right of the framebuffer (or in the wrapped tail):
+            // the visible part of the run reaches the edge. A reopening
+            // out here only matters as carry into the next line.
+            if let Some((start, start_half)) = self.open_from.take() {
+                row.push_run(start, start_half, FB_WIDTH, false);
+            }
+        }
+    }
+
+    fn finish(self) {
+        if let (Some(row), Some((start, start_half))) = (self.row, self.open_from) {
+            row.push_run(start, start_half, FB_WIDTH, false);
+        }
+    }
+}
+
+/// Apply one counter tick's comparator matches to the window flip-flop.
+/// `start` / `stop` carry the matching edge's fine offset in 35 ns
+/// samples. Two matches in one tick act in sample order; on the same
+/// sample the stop wins, as it does for an OCS/ECS window whose HSTART
+/// equals its HSTOP. `transition` is told each change of state.
+fn apply_h_window_matches(
+    flop: &mut bool,
+    start: Option<i32>,
+    stop: Option<i32>,
+    mut transition: impl FnMut(i32, bool),
+) {
+    match (start, stop) {
+        (Some(start), Some(stop)) if start != stop => {
+            let edges = if start < stop {
+                [(start, true), (stop, false)]
+            } else {
+                [(stop, false), (start, true)]
+            };
+            for (fine, open) in edges {
+                if *flop != open {
+                    *flop = open;
+                    transition(fine, open);
+                }
+            }
+        }
+        _ => {
+            let was_open = *flop;
+            if start.is_some() {
+                *flop = true;
+            }
+            if stop.is_some() {
+                *flop = false;
+            }
+            if *flop != was_open {
+                let fine = if *flop { start } else { stop };
+                transition(fine.unwrap_or(0), *flop);
+            }
+        }
     }
 }
 
@@ -602,10 +751,13 @@ fn scan_static_h_window_line(
     flop: &mut bool,
     beam_line: i32,
     is_ecs: bool,
-    hstrt: i32,
-    hstop: i32,
-    mut record: Option<&mut HWindowRow>,
+    control: ControlState,
+    record: Option<&mut HWindowRow>,
 ) {
+    let hstrt = control.diw_h_start() as i32;
+    let hstop = control.diw_h_stop() as i32;
+    let start_fine = control.diw_h_start_fine();
+    let stop_fine = control.diw_h_stop_fine();
     let free_run = beam_line < 9 && !is_ecs;
     let counter_start = if free_run {
         (H_COUNTER_LINE_ORIGIN + beam_line * 0x1C6) & 0x1FF
@@ -620,8 +772,9 @@ fn scan_static_h_window_line(
     ];
     event_ticks.sort_unstable();
 
+    let fb_start_tick = h_counter_fb_start_tick();
+    let mut recorder = HWindowRunRecorder::new(record);
     let mut framebuffer_started = false;
-    let mut open_from = None;
     let mut event_idx = 0;
     while event_idx < event_ticks.len() {
         let tick = event_ticks[event_idx];
@@ -631,55 +784,23 @@ fn scan_static_h_window_line(
         while event_idx + 1 < event_ticks.len() && event_ticks[event_idx + 1] == tick {
             event_idx += 1;
         }
-        if !framebuffer_started && tick >= h_counter_fb_start_tick() {
+        if !framebuffer_started && tick >= fb_start_tick {
             framebuffer_started = true;
-            if record.is_some() && *flop {
-                open_from = Some(0);
-            }
+            recorder.framebuffer_starts(*flop);
         }
-
-        let was_open = *flop;
-        if start_tick == Some(tick) {
-            *flop = true;
-        }
-        if stop_tick == Some(tick) {
-            *flop = false;
-        }
-        if *flop != was_open {
-            if let Some(row) = record.as_deref_mut() {
-                let fb_tick = tick - h_counter_fb_start_tick();
-                if (0..FB_WIDTH as i32 / 2).contains(&fb_tick) {
-                    let x = (fb_tick * 2) as usize;
-                    if *flop {
-                        open_from = Some(x);
-                        if row.comparator_anchor.is_none() {
-                            row.comparator_anchor = Some(x);
-                        }
-                    } else if let Some(start) = open_from.take() {
-                        if x > start {
-                            row.open_runs.push((start, x));
-                        }
-                    }
-                } else if fb_tick >= FB_WIDTH as i32 / 2 && !*flop {
-                    if let Some(start) = open_from.take() {
-                        row.open_runs.push((start, FB_WIDTH));
-                    }
-                }
-            }
-        }
+        apply_h_window_matches(
+            flop,
+            (start_tick == Some(tick)).then_some(start_fine),
+            (stop_tick == Some(tick)).then_some(stop_fine),
+            |fine, open| recorder.transition(tick - fb_start_tick, fine, open),
+        );
         event_idx += 1;
     }
 
-    if !framebuffer_started && record.is_some() && *flop {
-        open_from = Some(0);
+    if !framebuffer_started {
+        recorder.framebuffer_starts(*flop);
     }
-    if let Some(row) = record {
-        if let Some(start) = open_from {
-            if FB_WIDTH > start {
-                row.open_runs.push((start, FB_WIDTH));
-            }
-        }
-    }
+    recorder.finish();
 }
 
 /// Run the window flip-flop over one beam line, updating `flop` in place.
@@ -691,17 +812,10 @@ fn scan_h_window_line(
     is_ecs: bool,
     mut control: ControlState,
     segs: &[ControlSegment],
-    mut record: Option<&mut HWindowRow>,
+    record: Option<&mut HWindowRow>,
 ) {
     if segs.is_empty() {
-        return scan_static_h_window_line(
-            flop,
-            beam_line,
-            is_ecs,
-            control.diw_h_start() as i32,
-            control.diw_h_stop() as i32,
-            record,
-        );
+        return scan_static_h_window_line(flop, beam_line, is_ecs, control, record);
     }
     let free_run = beam_line < 9 && !is_ecs;
     let fb_start_tick = h_counter_fb_start_tick();
@@ -716,89 +830,122 @@ fn scan_h_window_line(
     };
     let mut hstrt = control.diw_h_start() as i32;
     let mut hstop = control.diw_h_stop() as i32;
+    let mut start_fine = control.diw_h_start_fine();
+    let mut stop_fine = control.diw_h_stop_fine();
     let mut seg_idx = 0usize;
-    let mut open_from: Option<usize> = None;
+    let mut recorder = HWindowRunRecorder::new(record);
     for tick in 0..H_COUNTER_TICKS_PER_LINE {
         while seg_idx < segs.len() && diw_segment_effect_tick(segs[seg_idx].x) <= tick {
             control = segs[seg_idx].control;
             hstrt = control.diw_h_start() as i32;
             hstop = control.diw_h_stop() as i32;
+            start_fine = control.diw_h_start_fine();
+            stop_fine = control.diw_h_stop_fine();
             seg_idx += 1;
         }
-        if record.is_some() && tick == fb_start_tick && *flop {
-            open_from = Some(0);
+        if tick == fb_start_tick {
+            recorder.framebuffer_starts(*flop);
         }
-        let was_open = *flop;
-        if counter == hstrt {
-            *flop = true;
-        }
-        if counter == hstop {
-            *flop = false;
-        }
-        if *flop != was_open {
-            if let Some(row) = record.as_deref_mut() {
-                let fb_tick = tick - fb_start_tick;
-                if (0..FB_WIDTH as i32 / 2).contains(&fb_tick) {
-                    let x = (fb_tick * 2) as usize;
-                    if *flop {
-                        open_from = Some(x);
-                        if row.comparator_anchor.is_none() {
-                            row.comparator_anchor = Some(x);
-                        }
-                    } else if let Some(start) = open_from.take() {
-                        if x > start {
-                            row.open_runs.push((start, x));
-                        }
-                    }
-                } else if fb_tick >= FB_WIDTH as i32 / 2 && !*flop {
-                    // Closed right of the framebuffer (or in the wrapped
-                    // tail): the visible part of the run reaches the edge.
-                    // A reopening out here only matters as carry into the
-                    // next line.
-                    if let Some(start) = open_from.take() {
-                        row.open_runs.push((start, FB_WIDTH));
-                    }
-                }
-            }
-        }
+        apply_h_window_matches(
+            flop,
+            (counter == hstrt).then_some(start_fine),
+            (counter == hstop).then_some(stop_fine),
+            |fine, open| recorder.transition(tick - fb_start_tick, fine, open),
+        );
         counter = (counter + 1) & 0x1FF;
         if counter == H_COUNTER_WRAP && !free_run {
             counter = H_COUNTER_WRAP_TARGET;
         }
     }
-    if let Some(row) = record {
-        if let Some(start) = open_from.take() {
-            if FB_WIDTH > start {
-                row.open_runs.push((start, FB_WIDTH));
-            }
+    recorder.finish();
+}
+
+/// The register history the horizontal window flip-flop runs through on
+/// the beam lines above the framebuffer.
+#[derive(Clone, Copy)]
+struct PreVisibleWindow<'a> {
+    /// Register state at the start of the frame.
+    start: ControlState,
+    /// The frame's register writes in beam order. The DIWSTRT, DIWSTOP and
+    /// DIWHIGH writes among them on lines above the framebuffer are
+    /// replayed at their beam positions.
+    events: &'a [BeamRegisterWrite],
+}
+
+/// Run the window flip-flop over the beam lines above the framebuffer,
+/// applying each DIWSTRT/DIWSTOP/DIWHIGH write there at its beam position.
+/// A stop that matches before the Copper moves both edges out of the
+/// counter's reach leaves the flip-flop closed for the frame; replaying
+/// the lines on the final values alone would carry the vertical-sync set
+/// state through instead.
+fn scan_pre_visible_h_window_lines(
+    flop: &mut bool,
+    is_ecs: bool,
+    pre_visible: PreVisibleWindow<'_>,
+    visible_line0: i32,
+) {
+    let mut control = pre_visible.start;
+    let mut writes = pre_visible
+        .events
+        .iter()
+        .filter(|event| matches!(event.offset & 0x01FE, 0x08E | 0x090 | 0x1E4))
+        .peekable();
+    let mut segments = Vec::new();
+    for beam_line in 0..visible_line0.max(0) {
+        let line_start = control;
+        segments.clear();
+        while let Some(event) = writes.next_if(|event| event.vpos as i32 <= beam_line) {
+            apply_diw_write(
+                &mut control.diwstrt,
+                &mut control.diwstop,
+                &mut control.diwhigh,
+                event.offset & 0x01FE,
+                event.value,
+            );
+            // The register-domain x a write on a framebuffer row gets.
+            let x = beam_to_framebuffer_x_unclamped(event.hpos).clamp(0, FB_WIDTH as i32);
+            segments.push(ControlSegment {
+                x: x as usize,
+                control,
+            });
         }
+        scan_h_window_line(flop, beam_line, is_ecs, line_start, &segments, None);
     }
 }
 
+/// Each framebuffer row's horizontal window from the comparator model.
+/// `pre_visible` carries the frame's register history above the
+/// framebuffer; without it (unit fixtures) those lines run on row 0's
+/// values, which already include every write made there.
 fn compute_h_window_rows_into(
     out: &mut Vec<HWindowRow>,
     base_controls: &[ControlState],
     control_segments: &[Vec<ControlSegment>],
     visible_line0: i32,
+    pre_visible: Option<PreVisibleWindow<'_>>,
 ) {
     let rows = base_controls.len();
     out.resize_with(rows, HWindowRow::default);
     out.truncate(rows);
     for row in out.iter_mut() {
-        row.open_runs.clear();
-        row.comparator_anchor = None;
+        row.clear();
     }
     if rows == 0 {
         return;
     }
     let is_ecs = base_controls[0].agnus_revision.is_ecs();
     // Vertical sync leaves the flip-flop set (vAmiga vsyncHandler). The
-    // pre-visible lines then run with the frame-start values: register
-    // writes before the visible window are already folded into row 0's
-    // base control.
+    // lines above the framebuffer then carry it to row 0.
     let mut flop = true;
-    for beam_line in 0..visible_line0.max(0) {
-        scan_h_window_line(&mut flop, beam_line, is_ecs, base_controls[0], &[], None);
+    match pre_visible {
+        Some(pre_visible) => {
+            scan_pre_visible_h_window_lines(&mut flop, is_ecs, pre_visible, visible_line0);
+        }
+        None => {
+            for beam_line in 0..visible_line0.max(0) {
+                scan_h_window_line(&mut flop, beam_line, is_ecs, base_controls[0], &[], None);
+            }
+        }
     }
     for y in 0..rows {
         let beam_line = visible_line0 + y as i32;
@@ -815,9 +962,8 @@ fn compute_h_window_rows_into(
         if display_window_unprogrammed(base_controls[y].diwstrt, base_controls[y].diwstop)
             && control_segments[y].is_empty()
         {
-            out[y].open_runs.clear();
+            out[y].clear();
             out[y].open_runs.push((0, FB_WIDTH));
-            out[y].comparator_anchor = None;
         }
     }
 }
@@ -828,7 +974,13 @@ fn compute_h_window_rows(
     visible_line0: i32,
 ) -> Vec<HWindowRow> {
     let mut rows = Vec::new();
-    compute_h_window_rows_into(&mut rows, base_controls, control_segments, visible_line0);
+    compute_h_window_rows_into(
+        &mut rows,
+        base_controls,
+        control_segments,
+        visible_line0,
+        None,
+    );
     rows
 }
 
@@ -851,6 +1003,22 @@ fn enforce_h_window_closed_intervals(
     let out_w = FB_WIDTH * canvas_scale;
     for y in 0..rows {
         let open_runs = h_window_rows[y].open_runs();
+        // A fine (35 ns) window edge closes half of an open run's first or
+        // last column; only a 35 ns canvas has those halves as columns.
+        if canvas_scale == 2 {
+            for &column in &h_window_rows[y].closed_halves {
+                let sx = column / 2;
+                let control = control_at_x(base_controls[y], &control_segments[y], sx);
+                if !(captured_open_rows.get(y).copied().unwrap_or(false)
+                    || control.display_window_contains_line(y, visible_line0))
+                    || control.border_sprite_enabled()
+                {
+                    continue;
+                }
+                let palette = palette_at_x(base_palettes[y], &palette_segments[y], sx);
+                fb[y * out_w + column] = background_pixel(&control, palette[0], true);
+            }
+        }
         if open_runs.len() == 1 && open_runs[0] == (0, FB_WIDTH) {
             continue;
         }
@@ -915,10 +1083,173 @@ fn enforce_h_window_closed_intervals(
     }
 }
 
+/// Framebuffer columns between the fetch slot of a plane-0 word
+/// ([`bitplane_fetch_framebuffer_x`]) and the column at which that BPL1DAT
+/// load opens Denise's display gate. Calibrated so that on-grid fetches
+/// (DDFSTRT $38 lo-res, $3C hi-res: the BPL1DAT slot at $3F) open the gate
+/// exactly at the first data pixel, DIW $81 -- the AGADDF and diwclip
+/// photographs show no COLOR00 in front of on-grid data.
+const BPL1DAT_DISPLAY_GATE_LAG_FB: usize = 6;
+
+/// Framebuffer column at which a bitplane-DMA line's first BPL1DAT load
+/// opens Denise's display gate.
+///
+/// The gate is set by the BPL1DAT write itself, not by the shifter load the
+/// renderer places the picture at. For an on-grid DDFSTRT the two coincide.
+/// For an off-grid lo-res DDFSTRT the picture waits for the next reload slot
+/// while the gate is already open, so COLOR00 shows between them (vAmigaTS
+/// Agnus/DDF/AGADDF agaddf3, DDFSTRT $3C: the A500+ and A1200 photos have a
+/// grey strip left of the lo-res data that the on-grid agaddf1 lacks). The
+/// gate never opens after the first painted sample (`painted_start_x`, the
+/// first fetched sample before any BPLCON1 delay): a wide-FMODE picture
+/// placed ahead of its fetch slot is not cut back.
+fn dma_display_gate_x(painted_start_x: usize, bpl1dat_fetch_hpos: Option<u32>) -> usize {
+    bpl1dat_fetch_hpos.map_or(painted_start_x, |hpos| {
+        (bitplane_fetch_framebuffer_x(hpos) + BPL1DAT_DISPLAY_GATE_LAG_FB).min(painted_start_x)
+    })
+}
+
+/// Colour clock of a line's first BPL1DAT load, given the start of its
+/// first fetch group: BPL1DAT is the last slot of the group (lo-res offset
+/// 7, hi-res 3, super-hires 1; a wide-FMODE group is that many words long).
+fn bpl1dat_first_fetch_hpos(control: ControlState, word_fetch_hpos: Option<u32>) -> Option<u32> {
+    word_fetch_hpos.map(|hpos| hpos + control.fetch_cck_per_word() * control.fetch_quantum() - 1)
+}
+
+/// The first fetched sample of a painted bitplane-DMA line, before any
+/// BPLCON1 delay: the column the playfield paint starts from.
+fn dma_painted_start_x(control: ControlState, x_start: usize, bpl_output_start_x: usize) -> usize {
+    let repeat = control.framebuffer_pixel_repeat();
+    let native = control.native_samples_per_framebuffer_pixel();
+    let fetch_start = control.fetch_start_native_x(control.diw_h_start(), repeat);
+    (x_start + fetch_start.div_ceil(native) * repeat).max(bpl_output_start_x)
+}
+
+/// Colour clocks between a manual BPL1DAT write's recorded render-event
+/// position and the Denise-side column the bus records for it: the event
+/// carries the write slot plus the Denise write-effect delay (4 CCK), the
+/// bus enable column the slot minus Denise's pixel-counter lag (4 CCK).
+const MANUAL_BPL1DAT_GATE_EVENT_LAG_CCK: i32 = 8;
+
+fn manual_bpl1dat_gate_x(event_hpos: u32) -> usize {
+    ((event_hpos as i32 - MANUAL_BPL1DAT_GATE_EVENT_LAG_CCK - copper_wait_hpos_fb0()).max(0) * 4)
+        .min(FB_WIDTH as i32) as usize
+}
+
+/// Per-row column of Denise's display gate -- the first BPL1DAT load of the
+/// line -- or `None` for a line with no load, which is border across its
+/// full width. A painted bitplane-DMA line takes its first BPL1DAT load
+/// (or an earlier manual write); any other line keeps the bus-recorded
+/// column (manual BPL1DAT writes, and DMA lines the paint did not handle),
+/// or failing that the column of its first manual BPL1DAT write event.
+fn display_gate_x_by_line_into(
+    out: &mut Vec<Option<usize>>,
+    dma_display_gate_x_by_line: &[Option<usize>],
+    manual_bpl_segments: &[ManualBplSegment],
+    bus_display_enable_x_by_y: &[Option<usize>],
+    rows: usize,
+) {
+    out.clear();
+    out.extend((0..rows).map(|y| bus_display_enable_x_for_y(bus_display_enable_x_by_y, y)));
+    for (y, gate) in out.iter_mut().enumerate() {
+        if let Some(dma_x) = dma_display_gate_x_by_line.get(y).copied().flatten() {
+            *gate = Some(dma_x);
+        }
+    }
+    for seg in manual_bpl_segments {
+        // A line without bitplane DMA keeps the bus-recorded write column
+        // when there is one; the event-derived write column only fills a
+        // gap (a frame whose events were not recorded through the bus).
+        let dma_line = dma_display_gate_x_by_line
+            .get(seg.line)
+            .copied()
+            .flatten()
+            .is_some();
+        let bus_recorded = bus_display_enable_x_by_y
+            .get(seg.line)
+            .copied()
+            .flatten()
+            .is_some();
+        let Some(gate) = out.get_mut(seg.line) else {
+            continue;
+        };
+        let mut manual_x = seg.x.clamp(0, FB_WIDTH as i32) as usize;
+        if dma_line || !bus_recorded {
+            manual_x = manual_x.min(manual_bpl1dat_gate_x(seg.hpos));
+        }
+        // The window is open wherever the manual word itself is shown:
+        // the serialiser load can sit a little left of the write column.
+        *gate = Some(gate.map_or(manual_x, |x| x.min(manual_x)));
+    }
+}
+
+/// Repaint the stretch of each row where the DIW flip-flop is open but the
+/// line's first BPL1DAT load has not happened yet with the border pixel.
+/// Runs after the playfield paint (which never draws there) and before the
+/// sprites (which the same gate clips). BRDRBLNK and COLOR00 are sampled
+/// per pixel, so a mid-line BPLCON3 write lands where it was written.
+#[allow(clippy::too_many_arguments)]
+fn enforce_display_gate_border(
+    fb: &mut [u32],
+    sprite_subpixels: &mut SpriteSubpixelState,
+    base_palettes: &[Palette],
+    palette_segments: &[Vec<PaletteSegment>],
+    base_controls: &[ControlState],
+    control_segments: &[Vec<ControlSegment>],
+    h_window_rows: &[HWindowRow],
+    display_gate_x_by_line: &[Option<usize>],
+    visible_line0: i32,
+    rows: usize,
+) {
+    let canvas_scale = active_canvas_scale();
+    let out_w = FB_WIDTH * canvas_scale;
+    for y in 0..rows {
+        let gate_x = display_gate_x_by_line
+            .get(y)
+            .copied()
+            .unwrap_or(Some(0))
+            .unwrap_or(FB_WIDTH)
+            .min(FB_WIDTH);
+        if gate_x == 0 {
+            continue;
+        }
+        let row = &mut fb[y * out_w..(y + 1) * out_w];
+        for &(open_start, open_end) in h_window_rows[y].open_runs() {
+            let stop = open_end.min(gate_x);
+            let mut sx = open_start;
+            while sx < stop {
+                let control = control_at_x(base_controls[y], &control_segments[y], sx);
+                let next_bound = control_segments[y]
+                    .iter()
+                    .map(|seg| seg.x)
+                    .chain(palette_segments[y].iter().map(|seg| seg.x))
+                    .filter(|&b| b > sx)
+                    .min()
+                    .unwrap_or(FB_WIDTH)
+                    .min(stop);
+                // Outside the vertical window the background is border already.
+                if control.display_window_contains_line(y, visible_line0) {
+                    let palette = palette_at_x(base_palettes[y], &palette_segments[y], sx);
+                    let pixel = background_pixel(&control, palette[0], true);
+                    row[sx * canvas_scale..next_bound * canvas_scale].fill(pixel);
+                    if let Some(halves) = sprite_subpixels
+                        .pixels
+                        .get_mut(y * FB_WIDTH + sx..y * FB_WIDTH + next_bound)
+                    {
+                        halves.fill([pixel; 2]);
+                    }
+                }
+                sx = next_bound;
+            }
+        }
+    }
+}
+
 impl ControlState {
     fn from_render_state(state: &RenderState) -> Self {
         Self {
             agnus_revision: state.agnus_revision,
+            denise_revision: state.denise_revision,
             harddis: state.harddis,
             dmacon: state.dmacon,
             bplcon0: state.bplcon0,
@@ -1037,8 +1368,10 @@ impl ControlState {
             }
             BPLCON3_SPRES_LORES => 4,
             BPLCON3_SPRES_HIRES => 2,
-            // ECS Super Denise accepts the SPRES encoding but retains its
-            // 70 ns sprite serializer; Lisa adds the final 35 ns rate.
+            // SPRES is Lisa's field and only Lisa has the 35 ns rate. ECS
+            // Denise has no such BPLCON3 bits, so the bus never hands it a
+            // non-zero encoding; the 70 ns arm keeps a hand-built state on
+            // the widest pitch that chip can serialize.
             BPLCON3_SPRES_SHRES => {
                 if self.aga() {
                     1
@@ -1123,6 +1456,28 @@ impl ControlState {
         self.diwhigh.h_stop(self.diwstop)
     }
 
+    /// Lisa's fine window start, in 35 ns samples past the low-resolution
+    /// position [`Self::diw_h_start`] names (DIWHIGH bits 4-3: H1 is a
+    /// 70 ns step, H0 a 35 ns step). ECS Denise has no such comparator
+    /// bits and ignores them.
+    fn diw_h_start_fine(&self) -> i32 {
+        if self.aga() {
+            i32::from(self.diwhigh.h_start_fine())
+        } else {
+            0
+        }
+    }
+
+    /// Lisa's fine window stop (DIWHIGH bits 12-11); see
+    /// [`Self::diw_h_start_fine`].
+    fn diw_h_stop_fine(&self) -> i32 {
+        if self.aga() {
+            i32::from(self.diwhigh.h_stop_fine())
+        } else {
+            0
+        }
+    }
+
     fn hires(&self) -> bool {
         self.bplcon0 & 0x8000 != 0 && !self.shres()
     }
@@ -1191,7 +1546,8 @@ impl ControlState {
         self.fetch_period().max(8)
     }
 
-    /// AGA BPLCON4 BPLAM: XOR mask applied to the bitplane pixel index.
+    /// AGA BPLCON4 mask applied to the resolved playfield colour address.
+    /// In HAM it selects the operation and base colour.
     fn bplam(&self) -> u8 {
         (self.bplcon4 >> 8) as u8
     }
@@ -1199,14 +1555,22 @@ impl ControlState {
     fn extra_half_brite(&self) -> bool {
         // OCS EHB is selected by six bitplanes with HAM and dual-playfield
         // disabled. Bitplane 6 halves the intensity of colors 0..31.
+        // KILLEHB (BPLCON2 bit 9) is a flip-flop of ECS Denise and Lisa
+        // only, and needs no ECSENA; the bus never latches it into an OCS
+        // Denise (`Bus::denise_control_latch_value`), so it reads clear
+        // here on that chip.
         self.nplanes() == 6 && self.bplcon0 & 0x0C00 == 0 && self.bplcon2 & BPLCON2_KILLEHB == 0
     }
 
     /// HAM6: HAMEN with five or six planes, on every Denise generation.
+    /// OCS and ECS Denise decode at most two planes in super-hires, so
+    /// the plane count alone keeps HAM out of that resolution there; Lisa
+    /// runs both HAM modes in every resolution ("not just LORES as
+    /// before", Lisa spec 391227).
     /// Callers that mean "any hold-and-modify variant" (history-dependent
     /// pixel output) must use [`Self::ham`], which also covers Lisa's HAM8.
     fn hold_and_modify(&self) -> bool {
-        !self.shres() && matches!(self.nplanes(), 5 | 6) && self.bplcon0 & 0x0800 != 0
+        matches!(self.nplanes(), 5 | 6) && self.bplcon0 & 0x0800 != 0
     }
 
     /// Lisa's HAM8: HAMEN with all eight planes, AGA only. Mirrors the
@@ -1224,6 +1588,22 @@ impl ControlState {
 
     fn dual_playfield(&self) -> bool {
         self.bplcon0 & 0x0400 != 0
+    }
+
+    /// ECS Denise (8373) cannot look a colour up at the super-hi-res dot
+    /// rate: it combines two pixels of each lo-res-wide group of four into
+    /// one colour register index and splits that register's RGB nibbles
+    /// across the pair ([`ecs_denise_shres_pair_outputs`]). OCS Denise has
+    /// no super-hi-res and Lisa resolves every pixel, so both keep the
+    /// per-pixel lookup. Dual playfield (and HAM, which needs more planes
+    /// than ECS super-hi-res fetches) keep it too: the measured rule covers
+    /// a single playfield only.
+    fn ecs_denise_shres_pairs_pixels(&self) -> bool {
+        self.denise_revision == DeniseRevision::Ecs8373
+            && self.shres()
+            && !self.aga()
+            && !self.dual_playfield()
+            && !self.ham()
     }
 
     fn pf2_priority(&self) -> bool {
@@ -1283,7 +1663,8 @@ impl ControlState {
     /// super-hires units. The old OCS/ECS nibble bits are renamed to H2..H5,
     /// preserving old lo-res scroll values, while the new bits provide
     /// sub-lores positioning and the extra range needed by wide FMODE fetches.
-    fn aga_bplcon1_scroll_samples(&self, pf2: bool) -> usize {
+    /// This is the scroll in 35 ns samples, wrapped to the fetch width.
+    fn aga_bplcon1_scroll_35ns(&self, pf2: bool) -> usize {
         let shres_scroll = if pf2 {
             ((self.bplcon1 >> 12) & 0x0001)
                 | ((self.bplcon1 >> 12) & 0x0002)
@@ -1303,19 +1684,51 @@ impl ControlState {
                 | ((self.bplcon1 >> 4) & 0x0040)
                 | ((self.bplcon1 >> 4) & 0x0080)
         } as usize;
-        let samples_per_native = if self.shres() {
+        let samples_per_native = self.scroll_samples_per_native();
+        // The reload tap wraps within the fetched 16/32/64 native samples,
+        // not that many lores pixels. In SHRES BPL32, legacy tap 8 already
+        // wraps; a lores-sized mask incorrectly keeps it 32 samples late.
+        let fetch_mask = 16 * self.fetch_quantum() as usize * samples_per_native - 1;
+        shres_scroll & fetch_mask
+    }
+
+    /// 35 ns samples per native pixel: 4 lo-res, 2 hi-res, 1 super-hi-res.
+    fn scroll_samples_per_native(&self) -> usize {
+        if self.shres() {
             1
         } else if self.hires() {
             2
         } else {
             4
+        }
+    }
+
+    /// The whole native pixels of a playfield's AGA scroll.
+    fn aga_bplcon1_scroll_samples(&self, pf2: bool) -> usize {
+        self.aga_bplcon1_scroll_35ns(pf2) / self.scroll_samples_per_native()
+    }
+
+    /// What is left of a playfield's AGA scroll below one native pixel, in
+    /// 35 ns samples: BPLCON1's H1/H0 bits in lo-res, H0 in hi-res. Lisa
+    /// delays the playfield by these too, so a lo-res picture moves in
+    /// quarter-pixel steps. Zero off AGA and in super-hi-res.
+    fn scroll_subsamples(&self, pf2: bool) -> usize {
+        if !self.aga() {
+            return 0;
+        }
+        self.aga_bplcon1_scroll_35ns(pf2) % self.scroll_samples_per_native()
+    }
+
+    /// The sub-pixel scroll of both playfields when either has one and the
+    /// row has planes that use it.
+    fn fine_scroll(&self, nplanes: usize) -> Option<[usize; 2]> {
+        let pf1 = self.scroll_subsamples(false);
+        let pf2 = if nplanes >= 2 {
+            self.scroll_subsamples(true)
+        } else {
+            0
         };
-        // The reload tap wraps within the fetched 16/32/64 native samples,
-        // not that many lores pixels. In SHRES BPL32, legacy tap 8 already
-        // wraps; a lores-sized mask incorrectly keeps it 32 samples late.
-        let fetch_mask = 16 * self.fetch_quantum() as usize * samples_per_native - 1;
-        let shres_scroll = shres_scroll & fetch_mask;
-        shres_scroll / samples_per_native
+        (pf1 != 0 || pf2 != 0).then_some([pf1, pf2])
     }
 
     fn scroll_for_plane(&self, plane: usize) -> usize {
@@ -1333,7 +1746,9 @@ impl ControlState {
     /// arrives at an off-grid phase of Denise's absolute reload grid, and
     /// taps at or past the arrival phase fold one gulp left of taps below
     /// it (see the wide branch below). Both cases sit one gulp left of the
-    /// base origin.
+    /// base origin. A lo-res wide-FMODE arrival more than one gulp past the
+    /// grid wraps instead: the taps below its wrapped boundary return a
+    /// negative advance, one gulp right of the base origin.
     ///
     /// The row's placement (`fetch_origin_native_shift`) quantizes an
     /// FMODE=0 fetch that starts off the shifter reload grid UP to the next
@@ -1375,38 +1790,62 @@ impl ControlState {
             // ABSOLUTE gulp grid anchored at hpos 0 (the WinUAE
             // cycle-exact `delay_cycles` model). A gulp's data becomes
             // reloadable when its fetch lands, `earliness` px past the
-            // unit grid (Agnus masks an off-grid DDFSTRT DOWN to the
-            // grid, see `align`) plus the 8-cck fetch-to-comparator
-            // pipeline, so taps at or past `earliness + pipeline` catch
-            // the reload one grid cell early and sit one full gulp left
-            // of taps below it. The boundary does NOT wrap at the gulp:
-            // the arrival slides monotonically later as the phase grows,
-            // so once the boundary passes the top of the tap range
-            // (earliness >= gulp - pipeline) no tap can reach it - every
-            // tap catches the same following grid cell, the whole
-            // playfield shares one alignment and no fold discontinuity
-            // exists. On-grid starts fold from the
-            // pipeline alone (taps at or past 16 lo-res px). The whole
-            // map is FS-UAE-verified band by band on the ddfprobe-agafold
-            // (issue #248, Alien Breed II AGA: lo-res BPL32, earliness
-            // 8 px -> boundary 24, folded taps pair with a one-gulp
-            // pointer step) and ddfprobe-agafold2 (issue #371, SANITY
-            // Roots II AGA: lo-res BPL64, DDFSTRT $58/$38, earliness
-            // 48 px -> boundary past the range, taps 16..43 render
-            // linearly, which the previous last-earliness-window rule
-            // folded; phases 0..28 swept) golden probes. A DDFSTRT below
-            // the hardwired start takes the $18 run's phase, so lo-res
-            // BPL64 $10..$16 never folds (ddfprobe-agafold3, issue #836:
-            // Skeleton Krew CD32 scrolls DDFSTRT $10 with taps 0..63; the
-            // register's phase 16 folded taps >= 48 a gulp left, the
-            // camera jumping 64 px with black past the fetched data;
-            // vAmiga-verified band by band). TODO: verify
-            // the hi-res/SHRES pipeline scaling on FS-UAE or real
-            // hardware; only lo-res is pinned.
+            // floor grid point the placement anchors to (see `align`)
+            // plus the 8-cck fetch-to-comparator pipeline, and it reloads
+            // on the first grid cell whose tap instant is at or past that
+            // arrival. So taps at or past `earliness + pipeline` catch the
+            // cell after the floor one and sit one full gulp left of taps
+            // below it, which wait a cell longer. On-grid starts fold from
+            // the pipeline alone (taps at or past 16 lo-res px).
+            //
+            // The boundary wraps at the gulp. An arrival more than one
+            // gulp past the floor point (earliness > gulp - pipeline) also
+            // misses the following cell for the taps below
+            // `boundary - gulp`: they wait one cell more and sit one full
+            // gulp RIGHT of the other taps (a negative advance). An arrival
+            // exactly one gulp past leaves every tap on the following
+            // cell, so that playfield has no discontinuity at all.
+            //
+            // Evidence, golden probes: ddfprobe-agafold (issue #248, Alien
+            // Breed II AGA: lo-res BPL32, earliness 8 px -> boundary 24,
+            // folded taps pair with a one-gulp pointer step;
+            // FS-UAE-verified) and ddfprobe-agafold2 (issue #371, SANITY
+            // Roots II AGA: lo-res BPL64, DDFSTRT $58/$38, arrival exactly
+            // one gulp, taps 16..43 render linearly; its phase-28 taps all
+            // sit at or past the wrapped boundary 8; FS-UAE-verified).
+            // ddfprobe-agafold4 (issue #1024, Turrican 2 AGA: lo-res BPL32,
+            // DDFSTRT $2C, arrival 40 px -> wrapped boundary 8) pins the
+            // wrap, vAmiga-verified band by band: the game steps its
+            // bitplane pointer one fetch on the tap 8 -> 6 step, and a
+            // saturating boundary threw its picture 32 px left on taps
+            // 0..6, showing the unfinished buffer column at the right
+            // edge. A DDFSTRT below the hardwired start takes the $18
+            // run's phase, so lo-res BPL64 $10..$16 never folds
+            // (ddfprobe-agafold3, issue #836: Skeleton Krew CD32 scrolls
+            // DDFSTRT $10 with taps 0..63; the register's phase 16 folded
+            // taps >= 48 a gulp left, the camera jumping 64 px with black
+            // past the fetched data; vAmiga-verified band by band).
+            //
+            // TODO: measure the hi-res/SHRES pipeline on FS-UAE or real
+            // hardware; only lo-res is pinned, so those resolutions keep
+            // the saturating boundary. The same wrap with the scaled 8-cck
+            // pipeline accounts for the two ddfprobe-agaresfold bands
+            // vAmiga places a gulp right (SHRES BPL64 $42, native tap 0),
+            // but it would also move a hi-res wide-fetch DDFSTRT $3C
+            // screen, which system software programs interchangeably with
+            // $38, a full gulp right at tap 0.
             let gulp_native = gulp * native_per_cck;
             let earliness = phase * native_per_cck;
             let pipeline = 8 * native_per_cck;
             let boundary = earliness + pipeline;
+            let lores = !(self.hires() || self.shres());
+            if lores && boundary > gulp_native {
+                return if (scroll as i32) < boundary - gulp_native {
+                    -gulp_native
+                } else {
+                    0
+                };
+            }
             if scroll as i32 >= boundary {
                 return gulp_native;
             }
@@ -1425,7 +1864,8 @@ impl ControlState {
 
     /// The row's reload advance: the largest advance over the playfields the
     /// plane count uses. `fetch_origin_native_shift` extends the fetch span
-    /// this far left; `sample_delay_for_plane` rebases each plane against it.
+    /// this far left (a negative advance moves it right);
+    /// `sample_delay_for_plane` rebases each plane against it.
     fn row_reload_advance(&self) -> i32 {
         let mut advance = self.reload_advance_for_scroll(self.pf1_scroll());
         if self.nplanes() >= 2 {
@@ -2399,6 +2839,7 @@ impl DisplayFramePlan {
 /// and then optionally overridden by recorded beam events.
 struct RenderState {
     agnus_revision: AgnusRevision,
+    denise_revision: DeniseRevision,
     harddis: bool,
     dmacon: u16,
     bplcon0: u16,
@@ -2442,6 +2883,7 @@ impl RenderState {
     fn from_snapshot(snapshot: RenderRegisterSnapshot) -> Self {
         Self {
             agnus_revision: snapshot.agnus_revision,
+            denise_revision: snapshot.denise_revision,
             harddis: snapshot.beamcon0_lifts_ddf_stop,
             dmacon: snapshot.dmacon,
             bplcon0: snapshot.bplcon0,
@@ -2679,53 +3121,31 @@ fn apply_render_events_and_collect_display_plan_events_with_visible_line0(
     let mut control = ControlState::from_render_state(state);
     let mut next_base_line = 0usize;
     let mut next_control_line = 0usize;
-    let cpu_palette_beam_timed = cpu_palette_writes_are_beam_timed(events, visible_line0);
-
-    if !cpu_palette_beam_timed {
-        // Lisa decodes each COLORxx write against the BPLCON3 latch standing
-        // at that write: BANK (bits 15-13) selects the block of 32 colour-table
-        // entries and LOCT (bit 9) the nibble half. A palette load that
-        // switches banks between writes therefore has to be resolved write by
-        // write, so carry BPLCON3 through the recorded (beam-ordered) events
-        // rather than resolving the whole frame against its opening value --
-        // otherwise every bank of a CPU-loaded 256-colour table collapses onto
-        // the bank that happened to be selected when the frame began. The
-        // register is a single latch, so a Copper write to it moves the
-        // decode for the CPU's next colour write just as the CPU's own does.
-        let mut bplcon3 = state.bplcon3;
-        for event in events {
-            let off = event.offset & 0x01FE;
-            if off == 0x106 {
-                bplcon3 = event.value;
-            } else if matches!(event.source, BeamWriteSource::Cpu) && matches!(off, 0x180..=0x1BE) {
-                let idx = ((off - 0x180) / 2) as usize;
-                if idx < 32 {
-                    let value = color_register_value(event.value);
-                    let (entry, loct) = palette_entry_for_write(bplcon3, control.aga(), idx);
-                    palette.write_entry(usize::from(entry), loct, value);
-                    state.palette.write_entry(usize::from(entry), loct, value);
-                }
-            }
-        }
-    }
-
     for event in events {
         let off = event.offset & 0x01FE;
-        if matches!(
-            event.source,
-            BeamWriteSource::Cpu | BeamWriteSource::CpuCopperIrq
-        ) && matches!(off, 0x180..=0x1BE)
-            && (event.vpos as i32) <= visible_line0
+        // A colour write that lands above the first captured line, from the
+        // CPU or the Copper, has reached the palette before that row's first
+        // pixel: it belongs to the row's starting palette, folded in beam
+        // order so a later write to an entry wins over an earlier one. (A
+        // change at the row's left edge would instead override writes made
+        // after it.) A write on that line in the horizontal-blank tail
+        // belongs to the line above it, so it folds too. Lisa decodes each
+        // write against the BPLCON3 bank and LOCT standing at the write,
+        // which the beam-ordered replay carries in `control`.
+        if matches!(off, 0x180..=0x1BE)
+            && ((event.vpos as i32) < visible_line0
+                || ((event.vpos as i32) == visible_line0
+                    && color_write_wraps_to_previous_output_line(event.hpos)))
         {
             let idx = ((off - 0x180) / 2) as usize;
             if idx < 32 {
                 let value = color_register_value(event.value);
-                let (entry, loct) = palette_entry_for_write(state.bplcon3, control.aga(), idx);
+                let (entry, loct) = palette_entry_for_write(control.bplcon3, control.aga(), idx);
                 palette.write_entry(usize::from(entry), loct, value);
                 state.palette.write_entry(usize::from(entry), loct, value);
-                // An earlier event of the same (or an earlier) beam line
-                // may already have seeded row 0's base palette; this write
-                // still precedes row 0's first pixel, so patch it in.
+                // An earlier event above the capture may already have
+                // seeded row 0's base palette; this write still precedes
+                // row 0's first pixel, so patch it in.
                 for base in &mut base_palettes[..next_base_line] {
                     base.write_entry(usize::from(entry), loct, value);
                 }
@@ -2762,13 +3182,6 @@ fn apply_render_events_and_collect_display_plan_events_with_visible_line0(
         }
         fill_base_palettes(base_palettes, &mut next_base_line, line, palette);
         fill_base_controls(base_controls, &mut next_control_line, line, control);
-
-        if matches!(event.source, BeamWriteSource::Cpu)
-            && matches!(off, 0x180..=0x1BE)
-            && !cpu_palette_beam_timed
-        {
-            continue;
-        }
 
         if let 0x180..=0x1BE = off {
             let idx = ((off - 0x180) / 2) as usize;
@@ -2869,6 +3282,32 @@ fn apply_render_events_and_collect_display_plan_events_with_visible_line0(
                     );
                 }
             }
+            if off == 0x106
+                && !before_visible_lines
+                && (previous_control.bplcon3 ^ next_control.bplcon3) & BPLCON3_BRDRBLNK != 0
+            {
+                // BRDRBLNK switches Denise's border output between COLOR00
+                // and black at the colour-output stage, where a COLORxx
+                // write lands, not on the later generic register timeline:
+                // a BPLCON3 MOVE that replaces one COLOR00 move of a Copper
+                // ruler blanks from exactly the stripe it replaces (vAmigaTS
+                // Denise/Registers/BPLCON3/brdrblnk2, A500+ and A1200
+                // photos). Lisa's one-hires-pixel colour delay does not
+                // apply: it is a property of the palette path. A control
+                // write a few colour clocks earlier has its own segment on
+                // the register timeline, to the right of this one; it keeps
+                // its position and takes the new blanking bit.
+                let blank_x = color_write_framebuffer_x(event.hpos, false);
+                if blank_x < beam_x {
+                    set_border_blank_from_x(
+                        control_segments,
+                        line,
+                        blank_x,
+                        base_controls[line],
+                        next_control.bplcon3 & BPLCON3_BRDRBLNK != 0,
+                    );
+                }
+            }
             control = next_control;
             if before_visible_lines {
                 // A write above the first rendered line is folded into row
@@ -2935,14 +3374,6 @@ fn apply_render_events_and_collect_display_plan_events_with_visible_line0(
         base_controls.len().saturating_sub(1),
         control,
     );
-}
-
-fn cpu_palette_writes_are_beam_timed(events: &[BeamRegisterWrite], visible_line0: i32) -> bool {
-    events.iter().any(|event| {
-        matches!(event.source, BeamWriteSource::Cpu)
-            && matches!(event.offset & 0x01FE, 0x180..=0x1BE)
-            && (event.vpos as i32) > visible_line0
-    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3084,6 +3515,49 @@ fn push_control_segment(
         return;
     }
     control_segments[line].push(ControlSegment { x, control });
+}
+
+/// Switch BRDRBLNK from framebuffer column `x` to the end of the line,
+/// leaving every other control bit where the segments already recorded put
+/// it. BRDRBLNK acts at the colour-output stage, ahead of the generic
+/// register timeline, so `x` can lie left of segments an earlier write on
+/// the line has recorded: those keep their columns and carry the new bit.
+fn set_border_blank_from_x(
+    control_segments: &mut [Vec<ControlSegment>],
+    line: usize,
+    x: usize,
+    base_control: ControlState,
+    blank: bool,
+) {
+    let Some(segments) = control_segments.get_mut(line) else {
+        return;
+    };
+    let x = x.min(FB_WIDTH);
+    let with_blank = |mut control: ControlState| {
+        control.bplcon3 =
+            (control.bplcon3 & !BPLCON3_BRDRBLNK) | if blank { BPLCON3_BRDRBLNK } else { 0 };
+        control
+    };
+    // Segments are recorded in ascending column order.
+    let at = segments.partition_point(|segment| segment.x < x);
+    for segment in &mut segments[at..] {
+        segment.control = with_blank(segment.control);
+    }
+    if segments.get(at).is_some_and(|segment| segment.x == x) {
+        return;
+    }
+    let in_force = at
+        .checked_sub(1)
+        .map_or(base_control, |before| segments[before].control);
+    if with_blank(in_force) != in_force {
+        segments.insert(
+            at,
+            ControlSegment {
+                x,
+                control: with_blank(in_force),
+            },
+        );
+    }
 }
 
 fn bitplane_scroll_effect_x(segment_x: usize, visible_x_stop: usize) -> usize {
@@ -3372,6 +3846,7 @@ fn any_control_matching(
             .any(|segment| predicate(segment.control))
 }
 
+#[cfg(test)]
 fn advance_bitplane_ptrs_for_rows(
     ptrs: &mut [u32; 8],
     rows: usize,
@@ -3654,6 +4129,33 @@ impl<'a> TimedChipRam<'a> {
     }
 }
 
+/// A DIWSTRT, DIWSTOP or DIWHIGH write. Writing DIWSTRT/DIWSTOP re-arms the
+/// OCS-implicit high bits: an ECS DIWHIGH value only applies until the next
+/// DIWSTRT/DIWSTOP write (the Agnus side clears its diwhigh_written flag
+/// here for the same reason). Without this, a stale DIWHIGH (e.g. $00FF,
+/// pushing V-start off-screen) keeps the display window empty even after
+/// the window is reprogrammed.
+fn apply_diw_write(
+    diwstrt: &mut u16,
+    diwstop: &mut u16,
+    diwhigh: &mut DiwHigh,
+    off: u16,
+    val: u16,
+) {
+    match off {
+        0x08E => {
+            *diwstrt = val;
+            *diwhigh = DiwHigh::ocs_implicit();
+        }
+        0x090 => {
+            *diwstop = val;
+            *diwhigh = DiwHigh::ocs_implicit();
+        }
+        0x1E4 => *diwhigh = DiwHigh::ecs_explicit(val),
+        _ => {}
+    }
+}
+
 fn apply_move(state: &mut RenderState, off: u16, val: u16) {
     match off {
         0x100 => state.bplcon0 = val,
@@ -3670,20 +4172,13 @@ fn apply_move(state: &mut RenderState, off: u16, val: u16) {
             state.clxcon2 = 0;
         }
         0x10E => state.clxcon2 = val & 0x0FFF,
-        // Writing DIWSTRT/DIWSTOP re-arms the OCS-implicit high bits: an ECS
-        // DIWHIGH value only applies until the next DIWSTRT/DIWSTOP write (the
-        // Agnus side clears its diwhigh_written flag here for the same reason).
-        // Without this, a stale DIWHIGH (e.g. $00FF, pushing V-start off-screen)
-        // keeps the display window empty even after the window is reprogrammed.
-        0x08E => {
-            state.diwstrt = val;
-            state.diwhigh = DiwHigh::ocs_implicit();
-        }
-        0x090 => {
-            state.diwstop = val;
-            state.diwhigh = DiwHigh::ocs_implicit();
-        }
-        0x1E4 => state.diwhigh = DiwHigh::ecs_explicit(val),
+        0x08E | 0x090 | 0x1E4 => apply_diw_write(
+            &mut state.diwstrt,
+            &mut state.diwstop,
+            &mut state.diwhigh,
+            off,
+            val,
+        ),
         0x092 => state.ddfstrt = val,
         0x094 => state.ddfstop = val,
         0x096 => {
@@ -3767,157 +4262,6 @@ fn apply_move(state: &mut RenderState, off: u16, val: u16) {
     }
 }
 
-fn projected_primary_bitplane_pointer(mut ptr: u32, events: &[BeamRegisterWrite]) -> u32 {
-    for event in events {
-        match event.offset & 0x01FE {
-            0x0E0 => {
-                ptr = (ptr & 0x0000_FFFF) | ((event.value as u32 & 0x001F) << 16);
-            }
-            0x0E2 => {
-                ptr = (ptr & 0x00FF_0000) | (event.value as u32 & 0xFFFE);
-            }
-            _ => {}
-        }
-    }
-    ptr
-}
-
-fn primary_bitplane_buffer_carries_forward(
-    completed_bpl0: u32,
-    completed_events: &[BeamRegisterWrite],
-    current_bpl0: u32,
-    current_events: &[BeamRegisterWrite],
-) -> bool {
-    let completed = projected_primary_bitplane_pointer(completed_bpl0, completed_events);
-    let current = projected_primary_bitplane_pointer(current_bpl0, current_events);
-    completed != 0 && completed == current
-}
-
-fn is_cpu_copper_irq_palette_event(event: &BeamRegisterWrite) -> bool {
-    matches!(event.offset & 0x01FE, 0x180..=0x1BE)
-        && matches!(event.source, BeamWriteSource::CpuCopperIrq)
-}
-
-fn has_non_irq_beam_palette_events(events: &[BeamRegisterWrite], visible_line0: i32) -> bool {
-    events.iter().any(|event| {
-        if !matches!(event.offset & 0x01FE, 0x180..=0x1BE) {
-            return false;
-        }
-        match event.source {
-            BeamWriteSource::Copper => true,
-            BeamWriteSource::Cpu => (event.vpos as i32) > visible_line0,
-            BeamWriteSource::CpuCopperIrq => false,
-        }
-    })
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn should_replay_bottom_palette_events(
-    frame_events: &[BeamRegisterWrite],
-    frame_cpu_copper_palette_events: &[BeamRegisterWrite],
-    bottom_palette_replay_events: &[BeamRegisterWrite],
-    beam_bottom_palette_valid: bool,
-) -> bool {
-    should_replay_bottom_palette_events_with_visible_line0(
-        frame_events,
-        frame_cpu_copper_palette_events,
-        bottom_palette_replay_events,
-        beam_bottom_palette_valid,
-        PAL_VISIBLE_LINE0,
-    )
-}
-
-fn should_replay_bottom_palette_events_with_visible_line0(
-    frame_events: &[BeamRegisterWrite],
-    frame_cpu_copper_palette_events: &[BeamRegisterWrite],
-    bottom_palette_replay_events: &[BeamRegisterWrite],
-    beam_bottom_palette_valid: bool,
-    visible_line0: i32,
-) -> bool {
-    if bottom_palette_replay_events.is_empty() || !beam_bottom_palette_valid {
-        return false;
-    }
-    if palette_event_sequences_equivalent(
-        bottom_palette_replay_events,
-        frame_cpu_copper_palette_events,
-    ) {
-        return true;
-    }
-    frame_cpu_copper_palette_events.is_empty()
-        && !has_non_irq_beam_palette_events(frame_events, visible_line0)
-}
-
-/// Decide whether the copper-interrupt-positioned bottom-palette replay events
-/// must be injected into this frame's render events.
-///
-/// They are needed only in the carry-forward case: the bottom palette was
-/// established by a copper interrupt in an earlier frame, and this frame carries
-/// no raw CpuCopperIrq palette writes of its own to position from. When the
-/// frame does contain those raw writes (the same-frame case), they already carry
-/// beam-accurate positions from the cycle-stepped CPU. Injecting the replay
-/// events as well would apply each write a second time at the copper interrupt's
-/// trigger beam position, which precedes the 68000 interrupt latency before the
-/// handler's MOVE executes. That double-application recolors the scanline on
-/// which the copper raised the interrupt, one line ahead of where the palette
-/// truly changes.
-fn should_inject_bottom_palette_replay_events_with_visible_line0(
-    frame_events: &[BeamRegisterWrite],
-    frame_cpu_copper_palette_events: &[BeamRegisterWrite],
-    bottom_palette_replay_events: &[BeamRegisterWrite],
-    beam_bottom_palette_valid: bool,
-    visible_line0: i32,
-) -> bool {
-    frame_cpu_copper_palette_events.is_empty()
-        && should_replay_bottom_palette_events_with_visible_line0(
-            frame_events,
-            frame_cpu_copper_palette_events,
-            bottom_palette_replay_events,
-            beam_bottom_palette_valid,
-            visible_line0,
-        )
-}
-
-#[cfg(test)]
-fn should_inject_bottom_palette_replay_events(
-    frame_events: &[BeamRegisterWrite],
-    frame_cpu_copper_palette_events: &[BeamRegisterWrite],
-    bottom_palette_replay_events: &[BeamRegisterWrite],
-    beam_bottom_palette_valid: bool,
-) -> bool {
-    should_inject_bottom_palette_replay_events_with_visible_line0(
-        frame_events,
-        frame_cpu_copper_palette_events,
-        bottom_palette_replay_events,
-        beam_bottom_palette_valid,
-        PAL_VISIBLE_LINE0,
-    )
-}
-
-fn append_bottom_palette_replay_events(
-    out: &mut Vec<BeamRegisterWrite>,
-    events: &[BeamRegisterWrite],
-    bottom_palette: Palette,
-) {
-    for event in events {
-        let off = event.offset & 0x01FE;
-        let idx = ((off - 0x180) / 2) as usize;
-        if idx < bottom_palette.len() {
-            let mut replay = *event;
-            replay.value = bottom_palette[idx];
-            out.push(replay);
-        }
-    }
-}
-
-fn palette_event_sequences_equivalent(a: &[BeamRegisterWrite], b: &[BeamRegisterWrite]) -> bool {
-    !a.is_empty()
-        && a.len() == b.len()
-        && a.iter().zip(b).all(|(a, b)| {
-            (a.offset & 0x01FE) == (b.offset & 0x01FE)
-                && color_register_value(a.value) == color_register_value(b.value)
-        })
-}
-
 /// Everything `render_from_input` needs to paint a completed frame, owned so
 /// it can outlive the `Bus` borrow (and, with the render-thread pipeline, be
 /// moved to a worker). It is a snapshot of the just-finished frame: the bus
@@ -3925,20 +4269,15 @@ fn palette_event_sequences_equivalent(a: &[BeamRegisterWrite], b: &[BeamRegister
 /// end-of-frame swap, so rendering is a pure function of this bundle.
 pub struct RenderInput {
     geometry: FrameGeometry,
-    /// Sync-anchored glass window for programmable scans
+    /// Glass window for programmable scans
     /// ([`crate::bus::Bus::frame_presentation_h_window`]).
     presentation_h_window: Option<(i32, u32)>,
     /// Vertical counterpart
     /// ([`crate::bus::Bus::frame_presentation_v_window`]).
     presentation_v_window: Option<(i32, u32)>,
     visible_start_vpos: u32,
-    palette_split: (Palette, Palette, bool),
     render_base: RenderRegisterSnapshot,
     frame_render_events: Vec<BeamRegisterWrite>,
-    current_render_base: RenderRegisterSnapshot,
-    current_render_events: Vec<BeamRegisterWrite>,
-    bottom_palette_events: Vec<BeamRegisterWrite>,
-    top_palette_end: Palette,
     chip_ram: std::sync::Arc<Vec<u8>>,
     chip_ram_writes: Vec<BeamChipRamWrite>,
     captured_bitplane_rows: std::sync::Arc<Vec<Option<CapturedBitplaneRow>>>,
@@ -3983,13 +4322,8 @@ struct RenderContentPrefix {
     presentation_h_window: Option<(i32, u32)>,
     presentation_v_window: Option<(i32, u32)>,
     visible_start_vpos: u32,
-    palette_split: (Palette, Palette, bool),
     render_base: RenderRegisterSnapshot,
     frame_render_events: Vec<BeamRegisterWrite>,
-    current_render_base: RenderRegisterSnapshot,
-    current_render_events: Vec<BeamRegisterWrite>,
-    bottom_palette_events: Vec<BeamRegisterWrite>,
-    top_palette_end: Palette,
     chip_ram_len: usize,
     sprite_dma_observed: bool,
     frame_lines: u32,
@@ -4009,13 +4343,8 @@ impl RenderContentPrefix {
             presentation_h_window: input.presentation_h_window,
             presentation_v_window: input.presentation_v_window,
             visible_start_vpos: input.visible_start_vpos,
-            palette_split: input.palette_split,
             render_base: input.render_base,
             frame_render_events: input.frame_render_events.clone(),
-            current_render_base: input.current_render_base,
-            current_render_events: input.current_render_events.clone(),
-            bottom_palette_events: input.bottom_palette_events.clone(),
-            top_palette_end: input.top_palette_end,
             chip_ram_len: input.chip_ram.len(),
             sprite_dma_observed: input.sprite_dma_observed,
             frame_lines: input.frame_lines,
@@ -4041,13 +4370,8 @@ impl RenderContentPrefix {
         different!(presentation_h_window);
         different!(presentation_v_window);
         different!(visible_start_vpos);
-        different!(palette_split);
         different!(render_base);
         different!(frame_render_events);
-        different!(current_render_base);
-        different!(current_render_events);
-        different!(bottom_palette_events);
-        different!(top_palette_end);
         if self.chip_ram_len != input.chip_ram.len() {
             return Some("chip_ram_len");
         }
@@ -4203,13 +4527,8 @@ impl RenderInput {
             presentation_h_window: bus.frame_presentation_h_window(),
             presentation_v_window: bus.frame_presentation_v_window(),
             visible_start_vpos: bus.frame_visible_start_vpos(),
-            palette_split: bus.frame_palette_split(),
             render_base: bus.frame_render_base(),
             frame_render_events: bus.frame_render_events().to_vec(),
-            current_render_base: bus.current_render_base(),
-            current_render_events: bus.current_render_events().to_vec(),
-            bottom_palette_events: bus.frame_bottom_palette_events().to_vec(),
-            top_palette_end: bus.frame_top_palette_end(),
             chip_ram: bus.frame_chip_ram_shared(),
             chip_ram_writes: bus.frame_chip_ram_writes().to_vec(),
             captured_bitplane_rows: bus.frame_captured_bitplane_rows_shared(),
@@ -4219,7 +4538,7 @@ impl RenderInput {
             sprite_dma_observed: bus.frame_sprite_dma_observed(),
             frame_lines: bus.frame_lines(),
             programmable_vertical_blank: bus.agnus.programmable_vertical_blank(),
-            programmable_horizontal_blank: bus.agnus.programmable_horizontal_blank(),
+            programmable_horizontal_blank: bus.display_horizontal_blank(),
             emulated_seconds: bus.emulated_seconds(),
             emulated_frames: bus.emulated_frames(),
             debug_plane_mask: bus.ui_layer_masks().planes,
@@ -4277,14 +4596,8 @@ impl RenderInput {
             presentation_h_window: parts.presentation_h_window,
             presentation_v_window: parts.presentation_v_window,
             visible_start_vpos: parts.visible_start_vpos + skip as u32,
-            palette_split: parts.palette_split,
             render_base: parts.render_base,
             frame_render_events,
-            // Nothing of the following frame exists yet.
-            current_render_base: parts.render_base,
-            current_render_events: Vec::new(),
-            bottom_palette_events: parts.bottom_palette_events.to_vec(),
-            top_palette_end: parts.top_palette_end,
             chip_ram: std::sync::Arc::new(parts.chip_ram.to_vec()),
             chip_ram_writes: parts.chip_ram_writes.to_vec(),
             captured_bitplane_rows: std::sync::Arc::new(
@@ -4299,7 +4612,7 @@ impl RenderInput {
             sprite_dma_observed: parts.sprite_dma_observed,
             frame_lines: parts.frame_lines,
             programmable_vertical_blank: bus.agnus.programmable_vertical_blank(),
-            programmable_horizontal_blank: bus.agnus.programmable_horizontal_blank(),
+            programmable_horizontal_blank: bus.display_horizontal_blank(),
             emulated_seconds: bus.emulated_seconds(),
             emulated_frames: bus.emulated_frames(),
             // A peripheral sees the real picture, never debugger masking.
@@ -4317,6 +4630,16 @@ impl RenderInput {
         self.canvas_origin_cck = cck;
     }
 
+    /// Let go of the frame's shared buffers (the chip-RAM snapshot and
+    /// the captured bitplane rows) once the bundle has been rendered, so
+    /// the capture side can take the allocations back at the next frame
+    /// wrap instead of starting afresh. The bundle is not renderable until
+    /// refilled.
+    pub fn release_shared_buffers(&mut self) {
+        self.chip_ram = std::sync::Arc::new(Vec::new());
+        self.captured_bitplane_rows = std::sync::Arc::new(Vec::new());
+    }
+
     /// Re-snapshot the just-finished frame into this bundle, reusing the
     /// vector allocations left over from a previous frame (the chip-RAM
     /// copy alone is up to 2 MiB per frame). Field-for-field this must
@@ -4330,16 +4653,8 @@ impl RenderInput {
         self.presentation_h_window = bus.frame_presentation_h_window();
         self.presentation_v_window = bus.frame_presentation_v_window();
         self.visible_start_vpos = bus.frame_visible_start_vpos();
-        self.palette_split = bus.frame_palette_split();
         self.render_base = bus.frame_render_base();
         copy_into(&mut self.frame_render_events, bus.frame_render_events());
-        self.current_render_base = bus.current_render_base();
-        copy_into(&mut self.current_render_events, bus.current_render_events());
-        copy_into(
-            &mut self.bottom_palette_events,
-            bus.frame_bottom_palette_events(),
-        );
-        self.top_palette_end = bus.frame_top_palette_end();
         self.chip_ram = bus.frame_chip_ram_shared();
         copy_into(&mut self.chip_ram_writes, bus.frame_chip_ram_writes());
         self.captured_bitplane_rows = bus.frame_captured_bitplane_rows_shared();
@@ -4355,7 +4670,7 @@ impl RenderInput {
         self.sprite_dma_observed = bus.frame_sprite_dma_observed();
         self.frame_lines = bus.frame_lines();
         self.programmable_vertical_blank = bus.agnus.programmable_vertical_blank();
-        self.programmable_horizontal_blank = bus.agnus.programmable_horizontal_blank();
+        self.programmable_horizontal_blank = bus.display_horizontal_blank();
         self.emulated_seconds = bus.emulated_seconds();
         self.emulated_frames = bus.emulated_frames();
         self.debug_plane_mask = bus.ui_layer_masks().planes;
@@ -4382,9 +4697,20 @@ impl RenderInput {
         self.chip_ram = chip_ram;
         std::sync::Arc::make_mut(&mut rows).clone_from(&self.captured_bitplane_rows);
         self.captured_bitplane_rows = rows;
-        // Taken at the wrap, the bus's in-progress events are the whole next
-        // frame; a render of this field when it was current saw none of them.
-        self.current_render_events.clear();
+    }
+
+    /// Show every bitplane and sprite, whatever the debugger's layer
+    /// toggles say: those hide layers on the host's display, and a
+    /// video-slot card sees Denise's output, not the display.
+    pub(crate) fn show_all_layers(&mut self) {
+        self.debug_plane_mask = 0xFF;
+        self.debug_sprite_mask = 0xFF;
+    }
+
+    /// The layer-isolation masks, `(planes, sprites)`.
+    #[cfg(test)]
+    pub(crate) fn debug_masks(&self) -> (u8, u8) {
+        (self.debug_plane_mask, self.debug_sprite_mask)
     }
 
     /// Override the layer-isolation masks on an existing snapshot (tests
@@ -4433,8 +4759,8 @@ impl RenderInput {
 
     /// Finest programmed playfield/sprite pitch for an unfiltered capture.
     pub(crate) fn native_canvas_scale(&self) -> usize {
-        // ECS accepts SPRES=11 but keeps its 70 ns serializer; only Lisa
-        // emits 35 ns sprite samples (sprite_pixel_repeat_subpixels).
+        // Only Lisa has the SPRES field and emits 35 ns sprite samples
+        // (sprite_pixel_repeat_subpixels).
         let sprite_shres = self.render_base.agnus_revision == AgnusRevision::AgaAlice
             && (self.render_base.bplcon3 & BPLCON3_SPRES_MASK == BPLCON3_SPRES_SHRES
                 || self.frame_render_events.iter().any(|event| {
@@ -4542,9 +4868,6 @@ struct RenderScratch {
     base_controls: Vec<ControlState>,
     control_segments: Vec<Vec<ControlSegment>>,
     manual_bpl_segments: Vec<ManualBplSegment>,
-    frame_cpu_copper_palette_events: Vec<BeamRegisterWrite>,
-    current_cpu_copper_palette_events: Vec<BeamRegisterWrite>,
-    merged_render_events: Vec<BeamRegisterWrite>,
     playfield_mask: Vec<u8>,
     sprite_subpixels: SpriteSubpixelState,
     collision_pixels: Vec<CollisionPixel>,
@@ -4552,6 +4875,8 @@ struct RenderScratch {
     sprite_lines: [Vec<SpriteLine>; 8],
     attached_sprite_beams: [Vec<i32>; 4],
     dma_output_start_x_by_line: Vec<Option<usize>>,
+    dma_display_gate_x_by_line: Vec<Option<usize>>,
+    display_gate_x_by_line: Vec<Option<usize>>,
     h_window_rows: Vec<HWindowRow>,
     ham_select_pixels: Vec<u8>,
 }
@@ -4782,6 +5107,18 @@ pub(crate) fn render_wide(
     let fb_w = FB_WIDTH * scale;
     out.clear();
     out.resize(stride * rows, 0);
+    if rows == 0 {
+        // A line below the capture's last row (a card read during the
+        // bottom of the field): there is no picture, and the painter
+        // expects at least one row for the line's register writes.
+        return WideRender {
+            rows,
+            stride,
+            visible_start_vpos: input.visible_start_vpos,
+            canvas_scale: scale,
+            interlaced: input.geometry.lace,
+        };
+    }
     if scratch.len() < fb_w * rows {
         scratch.resize(fb_w * rows, 0);
     }
@@ -5002,7 +5339,11 @@ pub fn sprite_framebuffer_origin(bus: &Bus, sprite: usize) -> Option<(i32, i32)>
         0
     };
     let x = (hstart + crate::bus::SPRITE_OUTPUT_DELAY_LORES - DIW_HSTART_FB0 + shift) * 2
-        + i32::from(top.hsub_70ns && base.bplcon0 & BPLCON0_SHRES != 0);
+        + i32::from(
+            top.hsub_70ns
+                && (matches!(base.agnus_revision, AgnusRevision::AgaAlice)
+                    || base.bplcon0 & BPLCON0_SHRES != 0),
+        );
     // Logical sprite coordinates live in the hi-res pitch domain; the
     // presented canvas may be double-width for a 35 ns super-hi-res scan.
     let scale = bus.frame_canvas_scale() as i32;
@@ -5112,92 +5453,11 @@ fn render_from_input_with_scratch(
     let rows = geometry.visible_lines.min(fb.len() / out_w);
     debug_assert!(fb.len() >= out_w * rows);
     let visible_line0 = input.visible_start_vpos as i32;
-    let (beam_top_palette, beam_bottom_palette, beam_bottom_palette_valid) = input.palette_split;
-    let frame_render_events = input.frame_render_events.as_slice();
-    let current_render_base = input.current_render_base;
-    let current_render_events = input.current_render_events.as_slice();
-    let primary_buffer_carries_forward = primary_bitplane_buffer_carries_forward(
-        state.bplpt[0],
-        frame_render_events,
-        current_render_base.bplpt[0],
-        current_render_events,
-    );
-    let mut frame_cpu_copper_palette_events =
-        std::mem::take(&mut scratch.frame_cpu_copper_palette_events);
-    frame_cpu_copper_palette_events.clear();
-    frame_cpu_copper_palette_events.extend(
-        frame_render_events
-            .iter()
-            .copied()
-            .filter(is_cpu_copper_irq_palette_event),
-    );
-    let mut current_cpu_copper_palette_events =
-        std::mem::take(&mut scratch.current_cpu_copper_palette_events);
-    current_cpu_copper_palette_events.clear();
-    let bottom_palette_replay_events = input.bottom_palette_events.as_slice();
-    let mut merged_render_events = std::mem::take(&mut scratch.merged_render_events);
-    merged_render_events.clear();
-    let render_events = if should_inject_bottom_palette_replay_events_with_visible_line0(
-        frame_render_events,
-        &frame_cpu_copper_palette_events,
-        bottom_palette_replay_events,
-        beam_bottom_palette_valid,
-        visible_line0,
-    ) {
-        // Carry-forward case: the bottom palette was established by a copper
-        // interrupt in an earlier frame, so this frame contains no raw
-        // CpuCopperIrq palette writes of its own. Replay the bottom-palette
-        // writes at the copper interrupt beam position to reconstruct the
-        // palette for this frame.
-        merged_render_events.extend_from_slice(frame_render_events);
-        append_bottom_palette_replay_events(
-            &mut merged_render_events,
-            bottom_palette_replay_events,
-            beam_bottom_palette,
-        );
-        merged_render_events.sort_by_key(|event| (event.vpos, event.hpos));
-        merged_render_events.as_slice()
-    } else if should_replay_bottom_palette_events_with_visible_line0(
-        frame_render_events,
-        &frame_cpu_copper_palette_events,
-        bottom_palette_replay_events,
-        beam_bottom_palette_valid,
-        visible_line0,
-    ) {
-        // Same-frame case: this frame already contains the raw CpuCopperIrq
-        // palette writes that produced the bottom palette, and those raw writes
-        // now carry beam-accurate positions because the CPU is cycle-stepped.
-        // Re-injecting the replay events would apply each write a second time at
-        // the copper interrupt's trigger position, which precedes the 68000
-        // interrupt latency before the handler's MOVE executes, recoloring the
-        // scanline on which the copper raised the interrupt one line ahead of
-        // where the palette truly changes. Use the raw beam-accurate writes.
-        frame_render_events
-    } else if frame_cpu_copper_palette_events.is_empty() && primary_buffer_carries_forward {
-        current_cpu_copper_palette_events.extend(
-            current_render_events
-                .iter()
-                .copied()
-                .filter(is_cpu_copper_irq_palette_event),
-        );
-        if !current_cpu_copper_palette_events.is_empty() {
-            merged_render_events.extend_from_slice(frame_render_events);
-            merged_render_events.extend_from_slice(&current_cpu_copper_palette_events);
-            merged_render_events.sort_by_key(|event| (event.vpos, event.hpos));
-            merged_render_events.as_slice()
-        } else {
-            frame_render_events
-        }
-    } else {
-        frame_render_events
-    };
-    if beam_bottom_palette_valid {
-        state.palette = if primary_buffer_carries_forward {
-            input.top_palette_end
-        } else {
-            beam_top_palette
-        };
-    }
+    // The frame opens with Denise's palette as it stood at the wrap
+    // (`render_base`), and every COLORxx write of the frame, CPU or Copper,
+    // is replayed at the beam slot where it landed. Nothing is carried in
+    // from other frames: a palette stays what the last write left it.
+    let render_events = input.frame_render_events.as_slice();
     let frame_start_bplpt = state.bplpt;
     let frame_start_bpldat = state.bpldat;
     let frame_start_control = ControlState::from_render_state(&state);
@@ -5386,6 +5646,9 @@ fn render_from_input_with_scratch(
     let mut dma_output_start_x_by_line = std::mem::take(&mut scratch.dma_output_start_x_by_line);
     dma_output_start_x_by_line.resize(rows, None);
     dma_output_start_x_by_line.fill(None);
+    let mut dma_display_gate_x_by_line = std::mem::take(&mut scratch.dma_display_gate_x_by_line);
+    dma_display_gate_x_by_line.resize(rows, None);
+    dma_display_gate_x_by_line.fill(None);
 
     let background_started = render_timing_start();
     let mut h_window_rows = std::mem::take(&mut scratch.h_window_rows);
@@ -5394,6 +5657,10 @@ fn render_from_input_with_scratch(
         &base_controls,
         &control_segments,
         visible_line0,
+        Some(PreVisibleWindow {
+            start: frame_start_control,
+            events: render_events,
+        }),
     );
     fill_background_with_visible_line0(
         fb,
@@ -5426,25 +5693,33 @@ fn render_from_input_with_scratch(
         let clipped_rows = frame_start_control.clipped_display_rows_before_frame(visible_line0);
         if clipped_rows != 0 {
             let control = line_control_at_x(&base_controls, &control_segments, 0, frame_start_x);
-            replay_bitplane_pointer_events_through_beam(
-                render_events,
-                &mut next_bitplane_pointer_event,
-                visible_line0 as u32,
-                bitplane_fetch_hpos(control, 0),
-                &mut ptrs,
-            );
             // Bitplane DMA only fetched on the clipped lines where it was
             // enabled at the time: replay this frame's BPLCON0/DMACON writes
             // across the span instead of sampling the canvas-row-0 control
             // (mirrors the capture side's advance_display_dma_for_clipped_rows;
             // the CDTV boot screen opens DIW at line 5 but raises BPLCON0 to
             // 6 planes only at line 24).
+            //
+            // BPLxPT is one live counter, so a pointer write inside the span
+            // replaces whatever the clipped lines before it fetched: the
+            // writes replay in beam order with the per-line advance, each one
+            // landing between its plane's fetch slots on its own line.
+            // Replaying them all ahead of the span ran a window opened in
+            // vertical blank ahead by every DMA line before the Copper's
+            // reload (a DIWSTRT.V of 1 with BPLEN left on across the frame
+            // wrap and the pointers reloaded at line 25 skipped 24 rows).
             let mut line_control = control;
             line_control.bplcon0 = frame_start_control.bplcon0;
             line_control.dmacon = frame_start_control.dmacon;
+            // The fetch window the clipped lines ran with, from the frame's
+            // DDFSTRT/DDFSTOP and their writes, not row zero's control.
+            line_control.ddfstrt = frame_start_control.ddfstrt;
+            line_control.ddfstop = frame_start_control.ddfstop;
+            line_control.captured_ddf_window = false;
             let fetch_gate_hpos = u32::from(BITPLANE_DDF_HARD_START);
             let first_line = visible_line0 - clipped_rows as i32;
             let mut event_idx = 0usize;
+            let mut ddf_idx = 0usize;
             for vpos in first_line..visible_line0 {
                 while event_idx < render_events.len()
                     && ((render_events[event_idx].vpos as i32) < vpos
@@ -5465,25 +5740,102 @@ fn render_from_input_with_scratch(
                     }
                     event_idx += 1;
                 }
-                if !line_control.bitplane_dma_enabled() {
-                    continue;
+                // A DDF write reaches its own line only while that line's
+                // DDFSTRT comparator has not yet fired.
+                while let Some(event) = render_events.get(ddf_idx) {
+                    if !matches!(event.offset, 0x092 | 0x094) {
+                        ddf_idx += 1;
+                        continue;
+                    }
+                    let line_start = line_control
+                        .ddf_window()
+                        .map_or(fetch_gate_hpos, |(start, _)| u32::from(start));
+                    if event.vpos as i32 > vpos
+                        || (event.vpos as i32 == vpos && event.hpos > line_start)
+                    {
+                        break;
+                    }
+                    if event.offset == 0x092 {
+                        line_control.ddfstrt = event.value;
+                    } else {
+                        line_control.ddfstop = event.value;
+                    }
+                    ddf_idx += 1;
                 }
                 let nplanes = line_control.dma_planes();
-                if nplanes == 0 {
+                if !line_control.bitplane_dma_enabled()
+                    || nplanes == 0
+                    || line_control.ddf_window().is_none()
+                {
+                    // No fetch on this line: its pointer writes simply land.
+                    replay_bitplane_pointer_events_through_beam(
+                        render_events,
+                        &mut next_bitplane_pointer_event,
+                        vpos as u32,
+                        u32::MAX,
+                        &mut ptrs,
+                    );
                     continue;
                 }
                 let native_w = native_frame_width_for_control(line_control);
                 let words_per_row = line_control.words_per_row(native_w);
-                advance_bitplane_ptrs_for_rows(
-                    &mut ptrs,
-                    1,
-                    nplanes,
-                    words_per_row,
-                    &line_control,
-                    vpos,
-                    ram_mask,
-                );
+                let ddf_start = u32::from(effective_ddf_start_hpos(
+                    line_control.agnus_revision,
+                    line_control.hires() || line_control.shres(),
+                    line_control.ddfstrt,
+                ));
+                // Walk the line's fetch slots, merging each pointer write
+                // into its plane's counter between the fetches either side
+                // of it (the capture side's clipped-row replay does the same).
+                let mut fetched = [0usize; 8];
+                let mut modulos_added = false;
+                let mut advance_to = |ptrs: &mut [u32; 8], hpos: u32| {
+                    if modulos_added {
+                        return;
+                    }
+                    let mut line_done = false;
+                    for (plane, done) in fetched.iter_mut().enumerate().take(nplanes.min(8)) {
+                        let (words, last) = crate::chipset::agnus::bitplane_dma_line_progress(
+                            line_control.bplcon0,
+                            line_control.fmode,
+                            ddf_start,
+                            words_per_row,
+                            nplanes,
+                            plane,
+                            hpos,
+                        );
+                        ptrs[plane] =
+                            ptrs[plane].wrapping_add(2 * (words - *done) as u32) & ram_mask;
+                        *done = words;
+                        line_done |= last;
+                    }
+                    if line_done {
+                        for (plane, ptr) in ptrs.iter_mut().enumerate().take(nplanes.min(8)) {
+                            let modulo = line_control.modulo_for_plane(plane, vpos) as i64;
+                            *ptr = ((*ptr as i64).wrapping_add(modulo) as u32) & ram_mask;
+                        }
+                        modulos_added = true;
+                    }
+                };
+                while let Some(event) = render_events.get(next_bitplane_pointer_event) {
+                    if event.vpos as i32 > vpos {
+                        break;
+                    }
+                    if event.vpos as i32 == vpos && (0x0E0..=0x0FF).contains(&event.offset) {
+                        advance_to(&mut ptrs, event.hpos);
+                    }
+                    apply_bitplane_pointer_write(&mut ptrs, event.offset & 0x01FE, event.value);
+                    next_bitplane_pointer_event += 1;
+                }
+                advance_to(&mut ptrs, u32::MAX);
             }
+            replay_bitplane_pointer_events_through_beam(
+                render_events,
+                &mut next_bitplane_pointer_event,
+                visible_line0 as u32,
+                bitplane_fetch_hpos(control, 0),
+                &mut ptrs,
+            );
         }
         let mut row_words: [Vec<u16>; 8] = std::array::from_fn(|_| Vec::new());
         let mut row_pixels = Vec::new();
@@ -5577,11 +5929,18 @@ fn render_from_input_with_scratch(
             // logged as control segments describe windows the sequencer
             // never ran (the oldhwstop band-entry rows), and the register-
             // derived maximum would otherwise disagree with the captured
-            // planes and push the row onto the fallback re-fetch path.
+            // planes and push the row onto the fallback re-fetch path. A
+            // wide-FMODE row has no run origin, but its capture is sized to
+            // the run the bus fetched (a DDFSTOP rewritten after the run
+            // stopped describes a window that never ran), so it is the
+            // authority too.
             let words_per_row = captured_bitplane_rows
                 .get(y)
                 .and_then(Option::as_ref)
-                .filter(|row| row.fetch_origin_cck.is_some() && row.words_per_row != 0)
+                .filter(|row| {
+                    (row.fetch_origin_cck.is_some() || base_controls[y].fetch_quantum() != 1)
+                        && row.words_per_row != 0
+                })
                 .map(|row| row.words_per_row)
                 .unwrap_or_else(|| line_words_per_row(base_controls[y], row_control_segments));
             let beam_y = visible_line0 as u32 + y as u32;
@@ -5830,6 +6189,15 @@ fn render_from_input_with_scratch(
             );
             let bpl_output_start_x = dma_output_start_x.unwrap_or(0);
             dma_output_start_x_by_line[y] = dma_output_start_x;
+            let bpl1dat_fetch_hpos = bpl1dat_first_fetch_hpos(
+                pixel_control,
+                line_fetch_plan_for_word(base_controls[y], row_control_segments, 0, 1)
+                    .word_fetch_hpos,
+            );
+            dma_display_gate_x_by_line[y] = Some(dma_display_gate_x(
+                dma_painted_start_x(pixel_control, x_start, bpl_output_start_x),
+                bpl1dat_fetch_hpos,
+            ));
             render_planned_playfield_line_with_subpixels(
                 &line_plan,
                 fb,
@@ -5937,6 +6305,35 @@ fn render_from_input_with_scratch(
         fb,
         visible_line0,
     );
+    // Denise's display gate is the DIW flip-flop AND the line's first
+    // BPL1DAT load. The playfield paint above already starts at the first
+    // fetched word; what is left between an open DIW edge and that load (or
+    // across a whole line with no load at all) is still border, which
+    // BRDRBLNK blanks. Sprites are clipped by the same gate below.
+    let mut display_gate_x_by_line = std::mem::take(&mut scratch.display_gate_x_by_line);
+    display_gate_x_by_line_into(
+        &mut display_gate_x_by_line,
+        &dma_display_gate_x_by_line,
+        &manual_bpl_segments,
+        sprite_display_enable_x_by_y,
+        rows,
+    );
+    enforce_display_gate_border(
+        fb,
+        &mut sprite_subpixels,
+        &base_palettes,
+        &palette_segments,
+        &base_controls,
+        &control_segments,
+        &h_window_rows,
+        &display_gate_x_by_line,
+        visible_line0,
+        rows,
+    );
+    let sprite_display_gate = SpriteDisplayGate {
+        display_enable_x_by_y: &display_gate_x_by_line,
+        h_window_rows: &h_window_rows,
+    };
     let sprite_started = render_timing_start();
     let mut sprite_group_mask = std::mem::take(&mut scratch.sprite_group_mask);
     let mut sprite_lines = std::mem::take(&mut scratch.sprite_lines);
@@ -5955,7 +6352,7 @@ fn render_from_input_with_scratch(
         &palette_segments,
         &base_controls,
         &control_segments,
-        sprite_display_enable_x_by_y,
+        sprite_display_gate,
         &playfield_mask,
         &mut sprite_subpixels,
         &mut collision_pixels,
@@ -5988,7 +6385,7 @@ fn render_from_input_with_scratch(
         &palette_segments,
         &base_controls,
         &control_segments,
-        sprite_display_enable_x_by_y,
+        sprite_display_gate,
         &playfield_mask,
         visible_line0,
     );
@@ -6062,9 +6459,6 @@ fn render_from_input_with_scratch(
     scratch.base_controls = base_controls;
     scratch.control_segments = control_segments;
     scratch.manual_bpl_segments = manual_bpl_segments;
-    scratch.frame_cpu_copper_palette_events = frame_cpu_copper_palette_events;
-    scratch.current_cpu_copper_palette_events = current_cpu_copper_palette_events;
-    scratch.merged_render_events = merged_render_events;
     scratch.playfield_mask = playfield_mask;
     scratch.sprite_subpixels = sprite_subpixels;
     scratch.collision_pixels = collision_pixels;
@@ -6072,6 +6466,8 @@ fn render_from_input_with_scratch(
     scratch.sprite_lines = sprite_lines;
     scratch.attached_sprite_beams = attached_sprite_beams;
     scratch.dma_output_start_x_by_line = dma_output_start_x_by_line;
+    scratch.dma_display_gate_x_by_line = dma_display_gate_x_by_line;
+    scratch.display_gate_x_by_line = display_gate_x_by_line;
     scratch.h_window_rows = h_window_rows;
     scratch.ham_select_pixels = ham_select_pixels;
     // COPPERLINE_DIAG_AUTOCROP: log the per-frame content envelope the
@@ -6079,7 +6475,7 @@ fn render_from_input_with_scratch(
     // the hi-res pitch, y in rendered rows). The tool for judging what a
     // title's crop will be from a headless run; `programmable` says which
     // window model the presentation will carry it through (a multisync
-    // scan's sync-anchored glass, else the standard centring).
+    // scan's glass window, else the standard centring).
     if crate::envcfg::flag("COPPERLINE_DIAG_AUTOCROP") {
         log::info!(
             "[DIAG_AUTOCROP] secs={:.3} programmable={} content_rect={:?}",
@@ -6182,13 +6578,9 @@ fn blank_window_contains(pos: u32, strt: u32, stop: u32) -> bool {
     }
 }
 
-/// The colour clock a framebuffer column sits in, as
-/// [`apply_programmable_blanking`] tests it against HBSTRT/HBSTOP: one
-/// colour clock spans two lo-res DIW positions, i.e. four hi-res
-/// framebuffer pixels.
-fn framebuffer_column_cck(x: usize) -> u32 {
-    let diw_pos = diw_hstart_fb0() + (x as i32) / 2;
-    (diw_pos / 2).max(0) as u32
+/// Beam position of a physical output sample in 35 ns (super-hires) ticks.
+fn blank_sample_position(x: usize, scale: usize) -> u32 {
+    (diw_hstart_fb0() * 4 + (x * (2 / scale)) as i32).max(0) as u32
 }
 
 /// Trim the content envelope to what the blanking left showing: rows the
@@ -6213,7 +6605,10 @@ fn trim_content_rect_to_blanking(
     };
     let column_blanked = |x: usize| {
         programmable_horizontal_blank.is_some_and(|(strt, stop)| {
-            blank_window_contains(framebuffer_column_cck(x), strt, stop)
+            let scale = active_canvas_scale();
+            (x * scale..(x + 1) * scale).all(|sample| {
+                blank_window_contains(blank_sample_position(sample, scale), strt, stop)
+            })
         })
     };
     let ContentRect {
@@ -6240,7 +6635,8 @@ fn trim_content_rect_to_blanking(
 /// ECS programmable blanking (plan 1.2): force the composite blank windows
 /// to black on the finished frame. Vertical blanking follows VBSTRT/VBSTOP
 /// under BEAMCON0.VARVBEN; horizontal blanking follows HBSTRT/HBSTOP under
-/// BEAMCON0.BLANKEN. The windows are read from the live Agnus latches rather
+/// BEAMCON0.BLANKEN on ECS and the Lisa fine comparators on AGA.
+/// The windows are read from the chipset latches rather
 /// than the beam-ordered replay log: software that runs a programmable scan
 /// sets them once at mode switch, so per-frame sampling is sufficient.
 ///
@@ -6270,23 +6666,20 @@ fn apply_programmable_blanking(
     }
 
     if let Some((strt, stop)) = programmable_horizontal_blank {
-        // HBSTRT/HBSTOP are in colour clocks; one colour clock spans two
-        // lo-res DIW positions, i.e. four hi-res framebuffer pixels.
-        let mut blank_cols = [false; FB_WIDTH];
-        let mut any = false;
-        for (x, blank) in blank_cols.iter_mut().enumerate() {
-            if in_window(framebuffer_column_cck(x), strt, stop) {
-                *blank = true;
-                any = true;
+        // A wrapping interval can cut both ends of a row. Find each span
+        // once, then paint it on all rows at the actual output pitch.
+        let mut x = 0;
+        while x < out_w {
+            let start = x;
+            while x < out_w && in_window(blank_sample_position(x, canvas_scale), strt, stop) {
+                x += 1;
             }
-        }
-        if any {
-            for row in fb.chunks_exact_mut(out_w) {
-                for (x, blank) in blank_cols.iter().enumerate() {
-                    if *blank {
-                        row[x * canvas_scale..(x + 1) * canvas_scale].fill(BLANK_RGBA);
-                    }
+            if x > start {
+                for row in fb.chunks_exact_mut(out_w) {
+                    row[start..x].fill(BLANK_RGBA);
                 }
+            } else {
+                x += 1;
             }
         }
     }
@@ -6382,6 +6775,55 @@ fn fast_playfield_run_interior(
     let x_lo = x_start + q_lo * pr;
     let x_hi = x_start + q_hi * pr;
     Some((x_lo as usize, x_hi as usize, f0 as usize, planes_mask))
+}
+
+/// Write one framebuffer pixel whose two 35 ns halves were resolved
+/// separately: the halves stay apart for sprite composition and blend into
+/// one pixel on the standard canvas, as a super-hi-res pair does.
+fn write_playfield_half_pair(
+    samples: [DeniseBitplaneSample; 2],
+    outputs: [DenisePlayfieldOutput; 2],
+    control: ControlState,
+    collision_table: &[CollisionPixel; 256],
+    fb: &mut [u32],
+    playfield_mask: &mut [u8],
+    sprite_subpixels: &mut SpriteSubpixelState,
+    collision_pixels: &mut [CollisionPixel],
+    clxdat: &mut u16,
+    fb_idx: usize,
+    out_base: usize,
+    canvas_scale: usize,
+) {
+    let composite = shres_composite_sample(samples[0], samples[1]);
+    let collision = collision_table[composite.idx as usize];
+    let pf_mask = collision.playfield_mask();
+    *clxdat |= collision.clxdat_bits();
+    if pf_mask != 0 {
+        playfield_mask[fb_idx] = pf_mask;
+    }
+    collision_pixels[fb_idx] = collision;
+    sprite_subpixels.playfield_masks[fb_idx] = [
+        collision_table[samples[0].idx as usize].playfield_mask(),
+        collision_table[samples[1].idx as usize].playfield_mask(),
+    ];
+    let pair: [u32; 2] = std::array::from_fn(|half| {
+        let transparent =
+            control.genlock_transparent(outputs[half].color_latch, Some(samples[half]), false);
+        rgb24_to_rgba8_alpha(outputs[half].color, !transparent)
+    });
+    sprite_subpixels.pixels[fb_idx] = pair;
+    sprite_subpixels.set_source(
+        fb_idx,
+        [
+            pixel_source_for_playfield(outputs[0].pf_mask),
+            pixel_source_for_playfield(outputs[1].pf_mask),
+        ],
+    );
+    if canvas_scale == 2 {
+        fb[out_base..out_base + 2].copy_from_slice(&pair);
+    } else {
+        fb[out_base] = rgba8_blend_halves(pair[0], pair[1]);
+    }
 }
 
 /// The interior itself: one prepared byte, two table loads, and the stores
@@ -6623,8 +7065,11 @@ fn render_planned_playfield_line_impl(
     emulated_seconds: f64,
     emulated_frames: u64,
 ) {
-    let mut ham_color = rgb12_to_rgb24(color_rgb12(palette[0]));
+    let mut ham_color = palette.rgb24(0) & 0x00ff_ffff;
     let mut next_ham_native_x = 0usize;
+    // The last native sample the sub-pixel scroll path resolved in HAM, kept
+    // so the two 35 ns halves that share it advance the hold colour once.
+    let mut fine_ham_last: Option<(usize, DenisePlayfieldOutput)> = None;
     let mut x = plan.x_start;
     let beam_y = visible_line0 + plan.y as i32;
     let ham_diag = ham_pixel_diag_spec().filter(|spec| {
@@ -6716,6 +7161,10 @@ fn render_planned_playfield_line_impl(
         // hoisted out of the pixel loop.
         let window_open = h_row.open_at(x);
         run_stop = run_stop.min(h_row.next_boundary_after(x));
+        // Lisa's fine DIWHIGH bits can put a window edge inside a native
+        // pixel. On such a row the pixel shows on exactly the columns the
+        // window has open, so openness is asked per column, not per run.
+        let fine_window = h_row.fine_edges;
 
         let pixel_repeat = pixel_control.framebuffer_pixel_repeat();
         let native_per_pixel = pixel_control.native_samples_per_framebuffer_pixel();
@@ -6733,13 +7182,24 @@ fn render_planned_playfield_line_impl(
             .native_x_offset(pixel_diw_h_start, pixel_repeat)
             .saturating_sub(carried_open_ext_fb / pixel_repeat * native_per_pixel);
         let shres = pixel_control.shres();
+        let ecs_shres_pairs = output_control.ecs_denise_shres_pairs_pixels();
         let canvas_scale = active_canvas_scale();
         let out_w = FB_WIDTH * canvas_scale;
         let line_visible =
             plan.captured_open || pixel_control.display_window_contains_line(plan.y, visible_line0);
-        let background_rgb24 = rgb12_to_rgb24(color_rgb12(palette[0]));
+        let background_rgb24 = palette.rgb24(0) & 0x00ff_ffff;
         let nplanes = sample_control.nplanes().min(plan.plane_words.len());
         let delays = std::array::from_fn(|plane| sample_control.sample_delay_for_plane(plane));
+        // AGA sub-pixel scroll: BPLCON1's bits below one native pixel delay
+        // a lo-res or hi-res playfield by 35 ns samples. Such a run is
+        // resolved one framebuffer pixel at a time, two 35 ns samples each,
+        // the way a super-hi-res run is.
+        let fine_scroll = if shres {
+            None
+        } else {
+            sample_control.fine_scroll(nplanes)
+        };
+        let fine_samples_per_native = sample_control.scroll_samples_per_native() as i64;
         let hold_final_fetch_sample = pixel_control.holds_final_lowres_fetch_sample_at_diwstop();
         let ham_mode = output_control.ham();
         let indexed_outputs = if ham_mode {
@@ -6761,7 +7221,7 @@ fn render_planned_playfield_line_impl(
         // content. All edges - scroll lead-in, the DDFSTOP hold pixel,
         // window, segment and fetch-span boundaries - keep the per-pixel
         // loop below, which runs before and after the interior unchanged.
-        let fast_interior = if fast_runs {
+        let fast_interior = if fast_runs && fine_scroll.is_none() && !fine_window {
             fast_playfield_run_interior(
                 plan,
                 x,
@@ -6818,6 +7278,169 @@ fn render_planned_playfield_line_impl(
                     continue;
                 }
             }
+            if let Some(fine) = fine_scroll {
+                let column_open = if fine_window {
+                    h_row.open_at(x)
+                } else {
+                    window_open
+                };
+                let visible =
+                    line_visible && column_open && x < plan.x_stop && x >= bpl_output_start_x;
+                let plane_mask = active_debug_plane_mask();
+                let position = 2 * (x - plan.x_start) as i64;
+                let mut halves: [Option<(DeniseBitplaneSample, DenisePlayfieldOutput)>; 2] =
+                    [None; 2];
+                let mut last_native_x = None;
+                for (half, slot) in halves.iter_mut().enumerate() {
+                    // Native sample each playfield shows in this 35 ns
+                    // half, relative to the first fetched sample.
+                    let relative = |subsamples: usize| {
+                        (position + half as i64 - subsamples as i64)
+                            .div_euclid(fine_samples_per_native)
+                            - pixel_fetch_start_native_x as i64
+                    };
+                    let pf1 = relative(fine[0]);
+                    let pf2 = if nplanes >= 2 && !ham_mode {
+                        relative(fine[1])
+                    } else {
+                        pf1
+                    };
+                    let latest = pf1.max(pf2);
+                    if latest < 0 {
+                        continue;
+                    }
+                    let native_x = latest as usize + native_x_offset;
+                    last_native_x = Some(native_x);
+                    if ham_mode {
+                        // The hold colour advances once per native sample,
+                        // in order; both planes' groups follow PF1 here.
+                        let output = match fine_ham_last {
+                            Some((resolved, output)) if resolved == native_x => output,
+                            _ if native_x >= next_ham_native_x => {
+                                let preroll_stop = native_x.min(plan.fetched_pixels);
+                                while next_ham_native_x < preroll_stop {
+                                    let skipped =
+                                        plan.sample_prepared(nplanes, &delays, next_ham_native_x);
+                                    denise_playfield_output(
+                                        output_control,
+                                        &palette,
+                                        skipped.idx & plane_mask,
+                                        &mut ham_color,
+                                    );
+                                    next_ham_native_x += 1;
+                                }
+                                let sample = plan.sample_prepared_with_final_fetch_hold(
+                                    nplanes,
+                                    &delays,
+                                    native_x,
+                                    hold_final_fetch_sample,
+                                );
+                                let output = denise_playfield_output(
+                                    output_control,
+                                    &palette,
+                                    sample.idx & plane_mask,
+                                    &mut ham_color,
+                                );
+                                next_ham_native_x = native_x + 1;
+                                fine_ham_last = Some((native_x, output));
+                                output
+                            }
+                            _ => {
+                                let sample = plan.sample_prepared(nplanes, &delays, native_x);
+                                let mut scratch = ham_color;
+                                denise_playfield_output(
+                                    output_control,
+                                    &palette,
+                                    sample.idx & plane_mask,
+                                    &mut scratch,
+                                )
+                            }
+                        };
+                        let sample = plan.sample_prepared_with_final_fetch_hold(
+                            nplanes,
+                            &delays,
+                            native_x,
+                            hold_final_fetch_sample,
+                        );
+                        *slot = Some((sample, output));
+                        continue;
+                    }
+                    if !visible {
+                        continue;
+                    }
+                    // A playfield one native sample behind the other taps
+                    // its planes one sample later.
+                    let mut fine_delays = delays;
+                    for (plane, delay) in fine_delays.iter_mut().enumerate() {
+                        let own = if plane & 1 == 0 { pf1 } else { pf2 };
+                        *delay += (latest - own) as i32;
+                    }
+                    let sample = plan.sample_prepared_with_final_fetch_hold(
+                        nplanes,
+                        &fine_delays,
+                        native_x,
+                        hold_final_fetch_sample,
+                    );
+                    let output = match indexed_outputs {
+                        Some(outputs) => {
+                            cached_indexed_output(outputs, sample.idx & plane_mask, &mut ham_color)
+                        }
+                        None => denise_playfield_output(
+                            output_control,
+                            &palette,
+                            sample.idx & plane_mask,
+                            &mut ham_color,
+                        ),
+                    };
+                    *slot = Some((sample, output));
+                }
+                if !ham_mode {
+                    if !visible {
+                        ham_color = background_rgb24;
+                    }
+                    if let Some(native_x) = last_native_x {
+                        next_ham_native_x = next_ham_native_x.max(native_x + 1);
+                    }
+                }
+                if visible && (halves[0].is_some() || halves[1].is_some()) {
+                    // A half ahead of the first fetched sample shows the
+                    // background, as the pixels left of it do.
+                    let blank = || {
+                        let mut scratch = background_rgb24;
+                        (
+                            DeniseBitplaneSample {
+                                idx: 0,
+                                nplanes,
+                                active: false,
+                            },
+                            denise_playfield_output(output_control, &palette, 0, &mut scratch),
+                        )
+                    };
+                    let (left, left_out) = halves[0].unwrap_or_else(blank);
+                    let (right, right_out) = halves[1].unwrap_or_else(blank);
+                    write_playfield_half_pair(
+                        [left, right],
+                        [left_out, right_out],
+                        pixel_control,
+                        collision_table,
+                        fb,
+                        playfield_mask,
+                        sprite_subpixels,
+                        collision_pixels,
+                        clxdat,
+                        plan.y * FB_WIDTH + x,
+                        plan.y * out_w + x * canvas_scale,
+                        canvas_scale,
+                    );
+                }
+                x += 1;
+                // Runs hand over on native pixel boundaries, as the stepped
+                // loop below leaves them.
+                if x >= run_stop && (x - plan.x_start).is_multiple_of(pixel_repeat) {
+                    break;
+                }
+                continue;
+            }
             let output_native_x = ((x - plan.x_start) / pixel_repeat) * native_per_pixel;
             let Some(relative_native_x) = output_native_x.checked_sub(pixel_fetch_start_native_x)
             else {
@@ -6828,11 +7451,17 @@ fn render_planned_playfield_line_impl(
                 continue;
             };
             let native_x = relative_native_x + native_x_offset;
+            let column_open = |pixel_x: usize| {
+                if fine_window {
+                    h_row.open_at(pixel_x)
+                } else {
+                    window_open
+                }
+            };
             let visible_sample = line_visible
-                && window_open
                 && (0..pixel_repeat).any(|dx| {
                     let pixel_x = x + dx;
-                    pixel_x < plan.x_stop && pixel_x >= bpl_output_start_x
+                    column_open(pixel_x) && pixel_x < plan.x_stop && pixel_x >= bpl_output_start_x
                 });
             // Debugger layer isolation masks the colour-resolution index
             // only; `sample.idx` stays true for collisions and priority.
@@ -6877,7 +7506,20 @@ fn render_planned_playfield_line_impl(
             let (sample, output, shres_pair, shres_sample_pair) = if shres {
                 let left = plan.sample_prepared(nplanes, &delays, native_x);
                 let right = plan.sample_prepared(nplanes, &delays, native_x + 1);
-                let (left_out, right_out) = if let Some(outputs) = indexed_outputs {
+                let (left_out, right_out) = if ecs_shres_pairs {
+                    // The fetched data starts on a native multiple of 4 and
+                    // ECS scrolls in whole lo-res pixels (4 samples), so
+                    // this grid is the data's lo-res pixel grid.
+                    let base = native_x & !3;
+                    let group = std::array::from_fn(|i| {
+                        plan.sample_prepared(nplanes, &delays, base + i).idx & plane_mask
+                    });
+                    ecs_denise_shres_pair_outputs(
+                        &palette,
+                        group,
+                        [left.idx & plane_mask, right.idx & plane_mask],
+                    )
+                } else if let Some(outputs) = indexed_outputs {
                     let left_out =
                         cached_indexed_output(outputs, left.idx & plane_mask, &mut ham_color);
                     let right_out =
@@ -6966,7 +7608,7 @@ fn render_planned_playfield_line_impl(
             *clxdat |= collision.clxdat_bits();
             for dx in 0..pixel_repeat {
                 let pixel_x = x + dx;
-                if pixel_x >= plan.x_stop || !window_open {
+                if pixel_x >= plan.x_stop || !column_open(pixel_x) {
                     continue;
                 }
                 let fb_idx = plan.y * FB_WIDTH + pixel_x;
@@ -7333,7 +7975,7 @@ fn manual_bpl_ham_seed_color(
     control_segments: &[Vec<ControlSegment>],
 ) -> u32 {
     if seg.line >= base_controls.len() {
-        return rgb12_to_rgb24(color_rgb12(seg.palette[0]));
+        return seg.palette.rgb24(0) & 0x00ff_ffff;
     }
     let sample_x = seg.x.clamp(0, FB_WIDTH.saturating_sub(1) as i32) as usize;
     let control = control_at_x(
@@ -7342,12 +7984,11 @@ fn manual_bpl_ham_seed_color(
         sample_x,
     );
     if !control.ham() {
-        return rgb12_to_rgb24(color_rgb12(seg.palette[0]));
+        return seg.palette.rgb24(0) & 0x00ff_ffff;
     }
     if seg.x <= 0 {
-        return rgb12_to_rgb24(color_rgb12(
-            palette_at_x(base_palettes[seg.line], &palette_segments[seg.line], 0)[0],
-        ));
+        return palette_at_x(base_palettes[seg.line], &palette_segments[seg.line], 0).rgb24(0)
+            & 0x00ff_ffff;
     }
     let previous_x = (seg.x - 1).min(FB_WIDTH.saturating_sub(1) as i32) as usize;
     let out_w = FB_WIDTH * active_canvas_scale();
@@ -7441,7 +8082,7 @@ fn draw_manual_bpl_word(
         });
         if !visible_sample {
             if !source_control.shres() {
-                *ham_color = rgb12_to_rgb24(color_rgb12(source_palette[0]));
+                *ham_color = source_palette.rgb24(0) & 0x00ff_ffff;
                 *ham_select = 0;
             }
             x_cursor += pixel_repeat as i32;
@@ -7460,13 +8101,30 @@ fn draw_manual_bpl_word(
         };
         let (source_output, manual_shres_pair) = if source_control.shres() {
             let right_sample = right_sample.expect("SHRES right sample");
-            let (left_out, right_out) = denise_shres_playfield_output_pair(
-                source_control,
-                &source_palette,
-                left_sample.idx & plane_mask,
-                right_sample.idx & plane_mask,
-                ham_color,
-            );
+            let (left_out, right_out) = if source_control.ecs_denise_shres_pairs_pixels() {
+                // A manual word starts on a lo-res pixel of its own grid.
+                let base = native_idx & !3;
+                let group = std::array::from_fn(|i| {
+                    shifter
+                        .sample(source_control, base + i)
+                        .unwrap_or_default()
+                        .idx
+                        & plane_mask
+                });
+                ecs_denise_shres_pair_outputs(
+                    &source_palette,
+                    group,
+                    [left_sample.idx & plane_mask, right_sample.idx & plane_mask],
+                )
+            } else {
+                denise_shres_playfield_output_pair(
+                    source_control,
+                    &source_palette,
+                    left_sample.idx & plane_mask,
+                    right_sample.idx & plane_mask,
+                    ham_color,
+                )
+            };
             (
                 blend_shres_outputs(left_out, right_out),
                 Some((left_out, right_out)),
@@ -7694,17 +8352,28 @@ fn effective_ddf_window(
     ddfstop: u16,
     harddis: bool,
 ) -> Option<(u16, u16)> {
-    // The start is not floored to the hardwired window: a DDFSTRT below $18
-    // keeps its raw fetch-grid position (see `effective_ddf_start_hpos`).
-    let (_, hard_stop) = ddf_hard_bounds(harddis);
+    let (hard_start, hard_stop) = ddf_hard_bounds(harddis);
     let start = effective_ddf_start_hpos_raw(revision, hires, ddfstrt);
     let mut stop = effective_ddf_stop_hpos(revision, hires, ddfstop);
     if start == 0 || start > hard_stop {
         return None;
     }
-    if matches!(revision, AgnusRevision::Ocs) && stop == start {
+    // A DDFSTOP match before the start finds no run to stop; the run DDFSTRT
+    // starts ends at the hardwired stop (see
+    // `agnus::effective_bitplane_ddf_window`, including its two-run TODO).
+    if stop < start || (matches!(revision, AgnusRevision::Ocs) && stop == start) {
         stop = hard_stop;
     }
+    // OCS keeps a DDFSTRT below $18 at its raw fetch-grid position (see
+    // `effective_ddf_start_hpos`). On an ECS Agnus or AGA Alice such a match
+    // only latches BPHSTART and the run starts at SHW ($18, see
+    // `ddf_run_start_hpos`), so its words count from there, as the bus
+    // fetches them.
+    let start = if matches!(revision, AgnusRevision::Ocs) {
+        start
+    } else {
+        start.max(hard_start)
+    };
     let stop = stop.min(hard_stop);
     (stop >= start).then_some((start, stop))
 }

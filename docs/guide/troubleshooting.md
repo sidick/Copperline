@@ -41,6 +41,7 @@ These older spellings have specific compatibility behaviour:
 | `[lide] drives` | `[lide] drive0` through `drive3` | Old array still accepted; named slots override it. |
 | `[floppy.dfN] bridge_auto_cache` | Remove the key. | Rejected. FluxBridge no longer does a background disk sweep. |
 | `[emulation] speed` | Remove the key. | Accepted with a warning and ignored; it does not choose a timing model. |
+| `[recording] native_screenshot_button` | Remove the key. | Accepted and ignored; native screenshots use `Cmd+Option+S` / `Ctrl+Alt+S` and `--native-screenshots`. |
 
 Replace an alias rather than adding the current spelling beside it. Both
 spellings together are a duplicate-field error. For CPU speed, use
@@ -107,12 +108,34 @@ CIA version 2. That does not make the resulting states readable by 1.0.x.
 Forward compatibility is not guaranteed merely because the container version
 is the same. Preserve a copy before trying a state in another build.
 
-The post-1.1.0 external-drive ID fix is another one-way boundary even though
-the container and chunk versions did not change: current maintenance builds
-read 1.1.0 states, but 1.1.0 cannot read their states. Its floppy decoder
-requires `external_id_mode`, which newer states no longer write. An error
-naming that missing field calls for a newer reader or a new snapshot made by
-the older executable.
+1.2.0 is another one-way boundary even though the container and chunk
+versions did not change: 1.2.0 reads 1.1.0 states, but 1.1.0 cannot read
+1.2.0 states. Its decoder requires the floppy drives' `external_id_mode` and
+the device clock's wall-clock fields, which newer states no longer write. An
+error naming one of those missing fields calls for a newer reader or a new
+snapshot made by the older executable.
+
+1.3.0 moves the expansion-board chunk (`ZORR`) to version 2, which every
+state carries. 1.3.0 reads the version 1 chunks of 1.2.0 and earlier by
+migration, but 1.2.0 refuses every state 1.3.0 writes, naming the `ZORR`
+chunk as newer than it reads.
+
+Built-in board firmware -- the ROM `copperhf.device` runs from, and the
+bundled `[hostsocket]` and `[zz9k]` boards' plugin modules and ROM -- is
+part of Copperline, not of a state, so a state is only sound in a build
+with the same firmware. A state records the identity of the built-in
+firmware it was saved with, and a build whose firmware differs refuses to
+load it, with an error naming the board ("this save state was made with
+different built-in board firmware than this build of Copperline: the
+copperhf.device boot ROM of the copperhf hard-drive board ([copperhf]) is
+...") rather than resuming into a hang. Boot that machine afresh and save a
+new state, or load the state in the Copperline version that saved it.
+
+States written by 1.2.0 and earlier do not record it. They load as before,
+with a warning in the log naming the firmware that could not be checked.
+1.2.0 changed the `copperhf.device` driver, so a 1.1.0 state saved with a
+`[copperhf]` drive attached can hang after loading in 1.2.0 or later; boot
+that machine afresh and save a new state.
 
 The reader must also have support for every expansion board in the state.
 A file that loads in one feature build may fail in another. The
@@ -125,7 +148,9 @@ when the current config selects something else. It is **not a disk backup**:
 hard-drive and CD images reopen by path, and later writes to a host disk or
 mounted folder are not undone. Keep the original backing images available.
 Physical drives, host networking and other live services also prevent a full
-timeline rewind. See [save states](ui.md#save-states) and the
+timeline rewind. The host paths and mounts a state names are opened on load
+whatever the current config says, so only load states from a source you
+would accept a config file from. See [save states](ui.md#save-states) and the
 [determinism boundaries](../internals/savestate.md#determinism-boundaries).
 
 ## Known emulation limits
@@ -139,10 +164,12 @@ for individual programs. The linked subsystem chapters give the details.
 | JIT and CPU `speed = "fastest"` | JIT batches execution; `fastest` also adapts the CPU clock to spare host time. Use the default fixed clock and JIT disabled for precise timing investigations. [CPU execution modes](../internals/cpu.md#the-batch-jit-execution-mode). |
 | External 68851 MMU on a 68020 | Not modelled. The on-chip MMUs on the full 68030/040/060 are separate supported devices; EC variants omit them. [CPU configuration](configuration.md#id-cpu). |
 | A2024 / UHRES dual-scan output | Not emulated. [Chipset gaps](../internals/chipset.md#known-aga-ecs-gaps-and-non-goals). |
-| External genlock | Physical genlock input/output is not emulated. This does not remove the CD32 FMV module's internal digital video compositing. [Chipset gaps](../internals/chipset.md#known-aga-ecs-gaps-and-non-goals). |
+| External genlock | Generic physical genlock video input/output and ZD key-signal output beyond register storage are not emulated. External genlock sync (`[chipset] genlock`), the Video Toaster 4000 video-slot card, and the CD32 FMV module's internal digital video compositing are separate supported features. [Chipset gaps](../internals/chipset.md#known-aga-ecs-gaps-and-non-goals). |
 | AGA display fetch | Sub-unit DDF stop effects beyond whole fetch-unit completion are not modelled. [Chipset gaps](../internals/chipset.md#known-aga-ecs-gaps-and-non-goals). |
-| CDTV CD+G | Subcode payload delivery is not implemented; CD audio playback is separate. [CDTV](../internals/peripherals.md#cdtv-cdtv-rs-cdrom-rs). |
+| CD+G graphics | Subcode R-W data reaches the CDTV and CD32 only from an image that stored it: a `.sub` file beside the image, a cue sheet `CDG` track, or a CHD with raw subcode. CHD "cooked" subcode is not read. [CD images](configuration.md#cd-config). |
 | Toccata recording | The capture FIFO is a stub: reads return zero and no record half-full interrupt fires. Playback is implemented. [Toccata scope](../internals/toccata.md#out-of-scope). |
+| Video Flyer | Clip recording into the Flyer, SMPTE time code, and the TBC module are not emulated. Playback, editing/cutting, and clip import/export are supported. [Video slot](configuration.md#video-slot). |
+| SCSI tape | Setmarks, partitions, `READ POSITION`, `LOCATE`, and mechanical tape-motion timing are not modelled. [Tape drives](configuration.md#tape-drives). |
 
 Browser and libretro builds also have host integration limits; see the
 [browser guide](browser.md) and [libretro guide](libretro.md) for the available

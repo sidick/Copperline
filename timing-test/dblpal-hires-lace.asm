@@ -28,7 +28,7 @@
 ;
 ; Not cross-checkable against vAmiga's regression capture: this probe
 ; reprograms the beam to DblPAL (HTOTAL $081, VTOTAL $23D) and renders a
-; 1432x1134 SHRES/laced canvas, while vAmiga's regression screenshot is a
+; 1432x1104 SHRES/laced canvas, while vAmiga's regression screenshot is a
 ; fixed 716x285 PAL-sized raw that cannot represent it.  Both emulators do
 ; place the two sprite bars in the same order with no third bar, but there is
 ; no like-for-like frame to diff, so the FS-UAE provenance above stands
@@ -96,7 +96,7 @@ SPR_LINES   equ ($04a-$02a)/2   ; SSCAN2 repeats each fetched data row
         lea SPR1,a0
         move.w #$2a40,(a0)+       ; POS: HSTART=128
         move.w #$4a00,(a0)+       ; CTL
-        move.w #SPR_LINES-1,d0
+        move.w #2*SPR_LINES-1,d0  ; SH10 clear: one data pair per beam line
 .spr1line:
         clr.w (a0)+               ; DATA
         move.w #$ffff,(a0)+       ; DATB: colour 18

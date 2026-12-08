@@ -2,8 +2,11 @@
 
 ## The wrapper and the bus adapter
 
-`M68kMachine` (`src/cpu.rs`) wraps the published pure-Rust
-[`m68k` 0.13 core](https://docs.rs/crate/m68k/0.13.0). The core sees
+`M68kMachine` (`src/cpu.rs`) uses the pure-Rust m68k core. Copperline and the
+conformance runner pin the same revision of the CopperlineHQ fork, based on
+release 0.18.3 with native support for polling loops.
+
+The core sees
 the machine through an adapter implementing its `AddressBus` trait, so
 every CPU-visible access -- RAM, ROM, custom registers, CIA, RTC,
 autoconfig, Gayle, Akiko -- routes into the shared `Bus` and is billed in
@@ -26,15 +29,17 @@ colour clocks:
   CD32 boot, which is why the earlier per-byte slow-class billing started
   the boot show visibly late.
 - Addresses are masked to the model's bus width: 24-bit for
-  68000/68010/68EC020, 32-bit for 68020/030/040/060.
+  68000/68010/68EC020, 32-bit for 68020/68EC030/68030/68EC040/68040/68EC060/68060.
 
-Selectable models: 68000, 68010, 68EC020, 68020, 68030, 68040, 68060.
+Selectable models: 68000, 68010, 68EC020, 68020, 68EC030, 68030, 68EC040,
+68040, 68EC060, 68060 (setting `[cpu] fpu = false` on a 68040 or 68060
+models the FPU-less 68LC040/68LC060).
 
 `[cpu] fpu` fits a 68881/68882 to any 020 or 030; it is on by default
 for the 68040 and 68060, whose FPU is on-die. The `m68k` core executes
 the 6888x instruction set in true 80-bit extended precision via a
 pure-Rust software floating-point engine
-([`softfloat.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/fpu/softfloat.rs)).
+([`softfloat.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/fpu/softfloat.rs)).
 It models arithmetic (add, sub, mul, div, sqrt, and the single-accuracy
 FSGLMUL/FSGLDIV, which round the mantissa to 24 bits but keep the
 extended exponent range -- gcc -m68040 emits them for `float` arithmetic,
@@ -46,7 +51,7 @@ FBcc/FScc/FDBcc/FTRAPcc, the control registers, the FPCR rounding
 mode/precision, the FPSR exception/accrued bytes, and the FSAVE/FRESTORE
 state frames. The state frame is NULL after reset and, once the FPU has
 been touched, the CPU's own IDLE frame: the 68881-style $18-byte frame on
-020/030 systems, the 68040's version-$41, $28-byte frame on the 040, and
+020/030 systems, the 68040's four-byte ($4100) idle frame on the 040, and
 three long words on the 060 (see [The 68060](#the-68060)).
 Guests validate the size byte, and Linux/m68k's sigreturn kills a process
 whose saved FPU frame carries a foreign size. FMOD/FREM compute the exact
@@ -57,12 +62,12 @@ The transcendentals (FSIN/FCOS/FTAN, FASIN/FACOS/FATAN, the hyperbolics,
 FETOX/FETOXM1/FTWOTOX/FTENTOX, FLOGN/FLOGNP1/FLOG2/FLOG10) and FSINCOS run
 in extended precision too: a double-`FloatX80` ("double-double",
 ~128-bit) layer
-([`dd.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/fpu/dd.rs))
+([`dd.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/fpu/dd.rs))
 evaluates Taylor/atanh series over reduced ranges and rounds the result
 to extended under the FPCR mode, setting INEX and the domain flags
 (OPERR/DZ). Accuracy is validated against an arbitrary-precision oracle
 (the pure-Rust `astro-float`, a dev-only dependency;
-[`fpu_accuracy.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/tests/fpu_accuracy.rs)):
+[`fpu_accuracy.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/tests/fpu_accuracy.rs)):
 every function is within 1 ULP across a wide sweep and all four rounding
 modes, and round-to-nearest is correctly rounded in practice. The results
 are not chip-bit-exact -- the real 6888x uses its own CORDIC/polynomial
@@ -70,7 +75,7 @@ microcode, and on a bare 68040 these instructions trap to a software FPSP.
 
 The 68000's per-instruction cycle counts in the `m68k` core have been
 corrected to exact totals across the SingleStepTests 68000 cycle corpus
-([validation details](https://github.com/benletchford/m68k-rs/tree/m68k-v0.13.0#validation--testing)),
+([validation details](https://github.com/benletchford/m68k-rs/tree/m68k-v0.17.1#validation--testing)),
 which is what makes cycle-budgeted pacing trustworthy. Instruction
 semantics are also checked against Toni Wilen's WinUAE cputest suites
 (generated register and memory states): `crates/cputest-runner` drives the
@@ -107,28 +112,61 @@ check mandatory in GitHub repository settings.
 for the core's instruction-budgeted batch path
 (`CpuCore::run_batch`): hot straight-line runs and self-loops execute as
 compiled Cranelift traces (the `cpu-jit` cargo feature; without it, wasm
-builds included, the same trace machinery runs interpreted).
+builds included, the same trace machinery runs interpreted). The native
+build also compiles loops that test or compare a directly mapped memory
+location and branch back to repeat the test. Polls of custom or CIA
+registers leave the trace at the read. A turn of such a loop that comes
+back to its head has changed nothing but the condition codes, and no
+device advances inside a batch, so every turn left in the batch's budget
+would repeat it: the core executes one turn and retires the rest of the
+budget without executing it. The instruction count, and so the time
+billed, is what running every turn would have given. Copperline services
+devices between batches, and the next batch reads the operand again.
 
 Local memory reaches the core as direct-memory regions, read and written
 without a bus call. The primary window (`AddressBus::fast_mem`) is the
 fast-RAM bank the batch starts executing in, else the bank it covered last
 (a call into ROM or an interrupt handler in chip RAM keeps its caller's
 bank, with the caller's stack and data), else the largest bank. Following
-the code matters because the guest decides where things live: Kickstart
-3.2 on an A3000 gives the motherboard RAM it sizes itself a higher
-allocation priority (30) than a Zorro III board (20), so with 16 MB on the
-motherboard and a 256 MB board, ExecBase, libraries and programs land in
-the smaller bank first. Up to eight further regions
-(`AddressBus::fast_mem_regions`) cover read-only main and extended ROM and
-the other motherboard, accelerator and Zorro fast-RAM banks. Chip and slow
-RAM, the boot-time ROM overlay, WCS and device or cartridge mappings stay
-on the bus. A store or a whole read-modify-write instruction aimed at ROM,
-and an access that crosses a region boundary, falls back to the bus before
-the instruction changes any register. The mappings are captured afresh for
-each native batch and never serialized, but the primary bank choice is
-saved with the machine (`MachineRuntimeState::jit_window_bank`): with more
-banks fitted than the table holds it still decides which accesses allocate
-cache lines, so it is emulated state, not only host speed.
+the code matters because the guest decides where things live: Kickstart 3.2
+on an A3000 gives the motherboard RAM it sizes itself a higher allocation
+priority (30) than a Zorro III board (20), so with 16 MB on the motherboard
+and a 256 MB board, ExecBase, libraries and programs land in the smaller
+bank first.
+
+Up to eight further regions (`AddressBus::fast_mem_regions`) cover
+read-only main and extended ROM and the other motherboard, accelerator and
+Zorro fast-RAM banks, and then the boot ROM of any expansion board that
+declares it plain (`ZorroDevice::plain_rom`). Copperline's own boards do:
+`copperhf.device` and the HOSTFS handlers execute in place from their board
+windows, and through the device path every opcode word they fetch is a
+two-colour-clock expansion-bus access that also flushes the timed devices.
+Mapped as local memory that code runs like Kickstart's, in deadline-bounded
+batches and compiled traces, which more than halves the emulated time
+small-file traffic on a `copperhf` volume takes. Only the ROM bytes are
+mapped: a board's registers, tables and pools, and every write to its
+window, stay on the device path, and the precise core keeps the
+expansion-bus timing for all of it. The core holds the ROM's address until
+its batch returns, and the batch can contain the access that makes the
+board reset or rebuild itself, so a board keeps those bytes in one place
+for as long as it exists: the services board writes its power-on image
+back into the same storage when its DiagPoint rings the doorbell. Chip and
+slow RAM, the boot-time ROM overlay, WCS and every other device or cartridge
+mapping stay on the bus. A store or a whole read-modify-write instruction
+aimed at ROM, and an access that crosses a region boundary, falls back to
+the bus before the instruction changes any register.
+
+The host pointers are taken afresh for each native batch and never
+serialized. Which regions exist is worked out once and reused by the
+batches that follow (a batch ends at every shared-bus access, so OS code
+starts one every few dozen instructions) until something that can move a
+mapping happens: a write to anything but memory or the custom chips, RESET,
+a new primary bank, or the end of the CPU slice. Custom-chip writes are
+exempt because no register there moves a CPU mapping and the OS writes
+INTENA for every `Disable` and `Enable`. The primary bank choice is saved
+with the machine (`MachineRuntimeState::jit_window_bank`): with more banks
+fitted than the table holds it still decides which accesses allocate cache
+lines, so it is emulated state, not only host speed.
 
 The timing contract is deliberately approximate
 (`M68kMachine::step_slice_jit`):
@@ -145,21 +183,29 @@ The timing contract is deliberately approximate
   shared silicon), and CIA/RTC accesses keep their E-clock costs, keeping
   chipset side effects ordered against display DMA;
 - a batch of code in fast RAM or ROM runs at most 4096 instructions and
-  stops at the next hardware deadline: the next CIA timer or alarm, a
-  CIA interrupt reaching Paula's request input, Copper wake-up, blitter
-  completion or interrupt, audio, floppy, storage, serial, keyboard or pot
-  event, the end of the scanline, or a pending interrupt's recognition
-  latency, and in any case within 64 colour clocks, which bounds
-  host-driven devices whose events cannot be predicted. The budget converts that horizon to instructions with both
+  stops at the CPU's event horizon (`Bus::cpu_event_horizon`, the same
+  one a CPU halted in `STOP` naps to; see "Interrupts and STOP" below):
+  the next CIA timer or alarm, a CIA interrupt reaching Paula's request
+  input, Copper wake-up, blitter completion or interrupt, audio, floppy,
+  storage or expansion-board, serial, keyboard or pot event, or a pending
+  interrupt's recognition latency; then at the end of the scanline, and in
+  any case within 64 colour clocks. The budget converts that horizon to instructions with both
   fractional clock carries, so a batch overshoots it by at most one
-  instruction;
+  instruction. Because the batch ends at the end of the line or 64 colour
+  clocks on at the latest, the horizon it asks for
+  (`Bus::cpu_event_horizon_before`) stops looking for the Copper's
+  wake-up there: a `WAIT` for a position further down the frame is
+  otherwise searched for line by line at the start of every batch;
 - inside such a batch the core reports each completed instruction through
   `AddressBus::batch_boundary`, which only records the count: no device
   advances while the batch runs from local memory. Because it runs before
   every decoded instruction, the hook compares a cached interrupt level and
-  stop condition against the SR mask; only a shared-bus access or a prefix
-  flush, the sole ways the interrupt state can change mid-batch, makes it
-  read the chipset again. `CpuBus` bills the
+  stop condition against the SR mask; when no interrupt is pending, no host
+  stop is active, and no shared-bus fetch is waiting to complete, a fast
+  `JitTiming::quiet` flag lets the inline boundary hook check only whether a
+  shared-bus access occurred. Only a shared-bus access or a prefix flush, the
+  sole ways the interrupt state can change mid-batch, clears `quiet` and makes
+  it read the chipset again. `CpuBus` bills the
   completed prefix when something could observe it -- before a chip-bus or
   device access, a cache-control operation or RESET -- and the host bills
   the rest when the batch returns. A chip-bus or device access ends the
@@ -179,13 +225,24 @@ The timing contract is deliberately approximate
   the precise CPU mode. A spare-time burst (below) still runs one
   instruction there, since a shared-bus access ends it. A lump captures
   its direct regions when it starts, so a board it configures becomes
-  direct, and leaves the cache models, from the next batch. A
+  direct, and leaves the cache models, from the next batch. It also holds
+  those regions until it returns, through any device write or RESET it
+  executes, where a batch of local code ends at such an access and the
+  next one maps afresh. So a lump is never handed a board's boot ROM as a
+  direct region (`CpuBus::withhold_board_roms`): a RESET or a
+  configuration write can unmap the board under it. Its accesses to the
+  ROM go through the bus instead, which looks the board up where it is
+  configured now, takes its current bytes and bills the same nothing.
+  This is how a board's expansion-init code runs on a machine with no
+  fast RAM: Kickstart calls each DiagPoint from a copy in RAM, which is
+  chip RAM there. RAM banks stay direct in a lump, so a board's RAM that a
+  RESET unconfigures stays readable there until the lump returns, at most
+  63 instructions later. A
   one-instruction batch gets no direct pointers (it cannot enter a native
   trace), but its local accesses keep the same cache exclusions as the
   batches around it.
-  With cache models present a slice reuses those exclusions until a
-  peripheral write, RESET or a new primary bank invalidates them; slice
-  entry and state adoption always rebuild them;
+  A slice reuses those exclusions on the same terms as the region list
+  above; slice entry and state adoption always rebuild them;
 - interrupts are recognized at batch boundaries from the live
   INTENA/INTREQ state, and a fast-RAM or ROM batch also ends as soon as a
   pending level rises above the mask (an SR write unmasking it, say). A
@@ -212,30 +269,48 @@ instruction completes. Code that is rewritten, has its cache cleared
 and runs again within one batch (LoadSeg over previously cached chip
 RAM, then CacheClearU) therefore executes the new bytes.
 
-The fastmem window is offered with the cache models present. The core
-reads and writes the window directly, past every `CpuBus` method, so a
-store there never reaches the data cache's write-through invalidation,
-and the instruction cache does not snoop anyway: a line held inside the
-window would serve stale bytes to the accesses the batch still sends
-through the bus (instructions the full dispatcher runs, extension words,
-exception frames). The models therefore hold no lines inside the window
-while the core has it (`CpuBus::keep_caches_out_of_window`): capturing a
-window drops the lines it overlaps, and a miss there allocates nothing.
-Under JIT a fast-RAM access is free whether it hits or misses, so nothing
-is lost. The exclusion covers every offered region, ROM included:
-capturing a mapping drops the lines it newly covers, a batch that runs
-with no direct regions lets the bus path cache them again, and a restored
-state rebuilds the list, with its evictions, on its first batch. Chip RAM
-is never offered and stays cached. Code inside any region is coherent the
-moment it changes, whether the guest rewrites it or a device DMAs it there
-(LoadSeg through copperhf): compiled traces compare their code bytes on
-every entry, and no cache line can hold the old bytes. All regions are
-withheld while something must see every plain fast-RAM access:
-memory-write debug hooks, the heat map, SMC detection, and injected bus
-faults force each access back onto the bus. Arming any per-instruction
-debug or diagnostic hook (breakpoints, watches, traces,
-`COPPERLINE_DBG_*`) drops the whole slice back to the precise loop, so the
-debugger always sees every instruction.
+The fastmem window is offered with the cache models present. The core reads
+and writes the window directly, past every `CpuBus` method, so a store
+there never reaches the data cache's write-through invalidation, and the
+instruction cache does not snoop anyway: a line held inside the window
+would serve stale bytes to the accesses the batch still sends through the
+bus (instructions the full dispatcher runs, extension words, exception
+frames). The models therefore hold no lines inside the window while the
+core has it (`CpuBus::keep_caches_out_of_window`): capturing a window drops
+the lines it overlaps, and a miss there allocates nothing. Under JIT a
+fast-RAM access is free whether it hits or misses, so nothing is lost. The
+exclusion covers every offered region, ROM included: capturing a mapping
+drops the lines it newly covers, a batch that runs with no direct regions
+lets the bus path cache them again, and a restored state rebuilds the list,
+with its evictions, on its first batch. Chip RAM is never offered and stays
+cached. Code inside any region is coherent the moment it changes, whether
+the guest rewrites it or a device DMAs it there (LoadSeg through copperhf):
+compiled traces compare their code bytes on every entry, and no cache line
+can hold the old bytes. All regions are withheld while something must see
+every plain fast-RAM access: memory-write debug hooks, the heatmap, SMC
+detection, and injected bus faults force each access back onto the bus.
+Arming any per-instruction debug or diagnostic hook (breakpoints, watches,
+traces, `COPPERLINE_DBG_*`) drops the whole slice back to the precise loop,
+so the debugger always sees every instruction.
+
+The accesses a batch still sends through the bus take a shortcut of their
+own (`CpuBus::jit_local_read`, `jit_local_write`): while a batch runs,
+`CpuBus` keeps descriptors of the regions it offered and serves a read,
+fetch or RAM write inside one straight from memory. Nothing is skipped that
+the batch contract uses, since such an access bills no bus time, finds no
+cache line, has no watch, heatmap or fault injection to pass (their
+presence withholds the regions) and takes no interrupt sample (the batch
+path reads the live level). For the same reason an access that does go
+through the bus keeps no interrupt sample on a JIT machine
+(`CpuBus::sample_ipl`): it only lets a staged CIA request that is due
+reach Paula, and switching JIT off takes one sample for the precise
+core's first boundary. A state saved by a JIT machine records the level
+a sample taken at the save would latch, so a precise core that resumes
+it starts the same way. About one instruction in eight of compiled C
+still goes through the bus this way, so the ordinary decode of every such
+access had been a measurable share of host time. The descriptors are
+dropped the moment `run_batch` returns: exception entry, interrupt service
+and the precise loop always take the ordinary path.
 
 The regions hold physical addresses, and they stay in use when the guest
 enables the MMU (bundled AROS does at boot, as do mmu.library, MuForce and
@@ -316,14 +391,113 @@ precise.
 
 ### CPU-core batch extensions
 
-Copperline requires `m68k` 0.15.0, the first release with the two batch
-extensions it depends on:
+`m68k` 0.15.0 was the first release with the two batch extensions
+Copperline depends on:
 [PR #222](https://github.com/benletchford/m68k-rs/pull/222) added the
 `AddressBus::batch_boundary` callback (and `wants_batch_boundaries`, which
 lets a host decline it for a batch) and
 [PR #223](https://github.com/benletchford/m68k-rs/pull/223) the extra
 physical RAM/ROM regions (`FastMemRegion`). Every Cargo workspace resolves
-that same published release (see the lockfile check above).
+the same `m68k` source (see the lockfile check above).
+
+(cpu-core-conformance-fixes-awaiting-upstream)=
+### CPU core release and conformance fixes
+
+The pinned core includes the CPU, FPU and MMU conformance fixes from
+`m68k` 0.17.1 described below. That release also adds faster indexed
+operations and memory accesses under translation
+([PR #264](https://github.com/benletchford/m68k-rs/pull/264)).
+A decoded batch can reuse a translated instruction page when a single fastmem
+region covers the whole page. A native trace can use a live 68040/68060 data
+ATC hit for a 4 KiB page in the primary window. A write that needs to set the
+modified bit goes through the normal translation path.
+
+- **Integer core and exceptions.** DIVU/DIVS clear C on overflow and before
+  a zero-divide exception. CAS and CAS2 set the flags of `<ea> - Dc`. An
+  instruction that takes a non-trap exception (illegal, line A/F,
+  privilege violation) is not traced, and the 68040/68060 do not report a
+  trace pending with TRAP, TRAPV, CHK or a zero divide. CALLM and RTM are
+  illegal instructions on the 68030 and later. RTE accepts each model's
+  own frame formats ($3 on the 68040/68060, $4 on the 68LC040/68EC040, $9
+  on the 68020/68030; no throwaway frame on the 68060).
+- **Address-error frames.** The 68000 stacks its seven-word group 0 frame
+  in hardware order (status word lowest, PC highest), with I/N clear
+  during instruction processing, the full 32-bit access address, program
+  space for a PC-relative operand, and the prefetch address as the stacked
+  PC; the layout and PC are checked against the SingleStepTests hardware
+  traces. The 68010 frame carries the special status word and the fault
+  address. The 68020/68030 stack the format $B bus fault frame for an odd
+  instruction fetch, the 68060 the format $2 frame the 68040 already had.
+  Where the manual is silent, the 68000 follows the vAmigaTS
+  `CPU/Exceptions/StackFrame/addrerr11`-`43` tests, each photographed on
+  an A500. A fault does not undo an address register update the CPU has
+  already written back: a `-(An)` operand read leaves An decremented,
+  and a fault on the destination of MOVE, CMPM or ADDX/SUBX keeps the
+  source register's update, while `(An)+` and MOVE.L to `-(An)` leave An
+  as it was. JMP, JSR and DBcc to an odd target fault inside the
+  instruction, on the 68010 as well: JSR has pushed nothing, and DBcc
+  faults even when its counter has expired. The PC the 68000 stacks for
+  them depends on the instruction. It is the opcode address + 2 for
+  DBcc, for JSR `(An)` and `(d16,An)` and for every JMP mode: JMP
+  `(An)`, JSR `(d16,An)` and DBcc are the photographed cases, and the
+  SingleStepTests traces give the same value for JSR `(An)` and the
+  other JMP modes. The remaining JSR modes (indexed, PC-relative and
+  absolute) have no photograph and keep the SingleStepTests value, the
+  address of the next instruction: opcode + 4, or + 6 for `JSR xxx.L`.
+  PEA with an odd stack pointer and MOVEM `(d8,An,Xn)` stack their
+  measured PCs, MOVE.B/.W set the CCR before the destination write, and
+  DIVU overflow sets N and clears Z. The 68010 keeps the core's restart model: a full
+  register rollback, and the instruction's own address as the stacked
+  PC whatever the instruction (an odd `JMP (An)` at `$2000` stacks
+  `$2000`, where the 68000 stacks `$2002`), so its frames match
+  hardware only in the special status word, the fault address and the
+  CCR. The debugger's exception stop is separate from both frames: for
+  an odd jump target it reports the address of the jump instruction
+  itself as the faulting PC on the 68000 and the 68010, and the odd
+  target from the 68020 on.
+- **FPU.** Enabled exceptions (BSUN, SNAN, OPERR, OVFL, UNFL, DZ, INEX)
+  are taken through vectors 48-54. A signalling NaN raises SNAN alone.
+  FPCR and FPSR read their unused bits as zero. FRESTORE validates the
+  frame and takes a format error for one the FPU does not accept; the
+  68040 idle FSAVE frame is the four-byte one. The 68040 rounded opmodes
+  (FSADD, FDMUL, FSSQRT and friends) take the F-line exception on a
+  6888x. FMOVECR rounds per FPCR and reports INEX2; packed-decimal
+  conversions report their inexact results; the IEEE-nonaware predicates
+  set BSUN on an unordered condition. An extended operand with a zero
+  mantissa is a zero whatever its exponent field holds (dividing by one
+  used to panic the host). With its trap gate clear the 68040 saves the
+  unimplemented-instruction and busy state frames, traps denormalized and
+  unnormalized operands, and completes or reports what an FRESTOREd frame
+  describes.
+- **MMU.** Table searches write the used and modified bits back into the
+  descriptors on the 68030, 68040 and 68060 (an ATC entry loaded by a read
+  is re-walked by the first write to set M). 68040 PTEST reports the page
+  descriptor's fields in MMUSR. A fault on the later part of a page-split
+  access sets the misaligned-access bit of the 68040 SSW / 68060 FSLW. A
+  write through a write-protected 68040/68060 transparent-translation
+  register faults, and the 68060's TTRs are matched at all. The 68030 TT
+  registers are decoded at their documented bit positions, the root
+  pointer and long-descriptor limits are enforced, and PTEST level 0
+  searches the ATC.
+
+Register-destination arithmetic exceptions can stay pending until the next
+FPU instruction. The 68060 saves and restores its EXCP frame. With the guest
+software package enabled, the 68040 and 68060 trap arithmetic overflow and
+underflow even when their enable bits are clear. On both models, FMOVE to
+memory or a data register still completes without taking an arithmetic
+exception, and rounding to single or double precision retains the extended
+exponent range. PMOVE still omits the MMU configuration exception. The PMMU checks write permission on the first read of
+a locked TAS, CAS or CAS2 operand. On the 68030, transparent translation
+of that operand requires a TT register with RWM set. A fault releases the
+bus before stacking the frame and records the read-modify-write status
+in the 68010/020/030 SSW, the 68040 SSW or the 68060 FSLW.
+
+On a failed 68040 CAS2, Copperline writes the original value back to
+destination 1 to end the locked transfer. The programmer's reference
+names destination 1, while the 68040 user's manual describes the last
+operand read. The external operand order has yet to be verified on
+silicon. [M68000 Family Programmer's Reference Manual, p. 4-68](https://www.nxp.com/docs/en/reference-manual/M68000PRM.pdf)
+and [M68040 User's Manual, section 7.4.5](https://www.nxp.com/docs/en/reference-manual/MC68040UM.pdf)
 
 The boundary callback is a no-op for ordinary embedders; Copperline uses
 it to keep hardware accesses ordered without calling the host from every
@@ -335,7 +509,7 @@ before a save or rollback can happen.
 
 The 68000's two-word instruction prefetch queue (IRD/IRC) is modelled in
 the `m68k` core
-([`prefetch_queue`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/core/cpu.rs)):
+([`prefetch_queue`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/core/cpu.rs)):
 the next opcode is fetched before the current instruction finishes, so
 self-modifying code that overwrites the *next* instruction executes the
 stale pre-write word (real MC68000 Class 1 SMC behaviour), while a taken
@@ -416,13 +590,13 @@ DBcc loop mode: a DBcc that branches -4 back to a loopable one-word
 instruction holds the body/DBcc pair in the prefetch queue and re-executes
 it with no instruction fetches until the condition turns true, the counter
 expires, or an exception intervenes (`loop_mode` in
-[`core/cpu.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/core/cpu.rs);
+[`core/cpu.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/core/cpu.rs);
 the loopable set and the DBcc entry/exit arms live in
-[`core/decode.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/core/decode.rs)).
+[`core/decode.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/core/decode.rs)).
 A looping DBcc iteration costs 6 internal clocks and touches the bus only
 for the body's operands, which is what makes tight copy/clear loops
 measurably faster on a real 68010.
-[`loop_mode_timing_tests.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/tests/loop_mode_timing_tests.rs)
+[`loop_mode_timing_tests.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/tests/loop_mode_timing_tests.rs)
 pins engagement, the 68000's non-engagement, and the no-fetch iteration
 cost.
 
@@ -437,7 +611,56 @@ before its write, long register shifts/rotates use the same base-8 cycle
 total as the 68000 rather than the later barrel-shifter timing, a
 format-0 RTE is 24 clocks (the format word is read once, not re-read),
 and an interrupt dispatch is 46 clocks (12 internal before the four-word
-format-0 frame) against the 68000's 44. STOP semantics are shared with
+format-0 frame) against the 68000's 44. The conditional branches follow
+the 68010's own table (M68000UM Table 9-15, against Table 8-9 for the
+68000): a Bcc that is not taken costs 6 clocks with a byte displacement
+and 10 with a word (8 and 12 on the 68000), and outside loop mode a DBcc
+costs 10 with its condition true (12) and 16 when its count expires (14).
+The manual gives totals only; the internal clocks sit where Moira puts
+them, two before the first bus cycle on every path and the expired
+DBcc's extra two between its discarded read and the refill. A taken
+branch is 10 clocks on both processors. A MOVE from memory to an
+absolute long address keeps the 68000's Class 2 order: the write follows
+the first extension-word prefetch, and the second extension-word
+prefetch and the final prefetch follow the write. A MOVE to `-(An)`
+keeps the 68000's sequence too: the final prefetch comes before the
+write, a long writes its low word first, and the address computation
+costs no clocks of its own. Moira is the reference for both orders on
+the 68010; neither is measured on 68010 silicon. The golden probe
+`regprobe-longwrite-68010` holds all three against the beam and matches
+vAmiga 4.4's 68010 pixel for pixel.
+
+From 0.18.3 the 68010 has its own timing table, as the 68020, 68040 and
+68060 do:
+[`timing_010.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.18.3/src/core/timing_010.rs)
+transcribes the M68000UM Section 9 times for every instruction whose
+time the opcode fixes. The core bills each internal clock where it falls
+rather than leaving it for Copperline to add after the instruction's
+last bus cycle, where it would land behind the final prefetch or write
+and vanish whenever DMA had held that cycle off. Two exceptions remain:
+BCLR to memory leaves the two clocks Table 9-14 gives it over BSET, and
+a divide by zero its lead-in clocks, for Copperline to add at the end.
+Instructions that end
+on a register prefetch first and idle after, as on the 68000; Scc, TAS,
+MOVE from SR and CLR to memory, which the 68010 does not read first,
+spend Table 9-1's no-fetch clocks ahead of the prefetch and the write;
+and loop mode times each body with its DBcc as the pairs Tables 9-3 to
+9-17 print. A few rows follow photographs of an A500 with an MC68010
+(vAmigaTS `CPU/Timing` and `CPU/68010/Loopmode`) where they disagree
+with the manual: ADDQ/SUBQ.W to An is 8 clocks, CMP.L from memory 4
+plus the fetch, ADDA/SUBA.L from a register or immediate 8 plus the
+fetch, MOVE.L `Rn,-(An)` 12, a taken TRAPV 40. The multiplies and
+divides follow vAmigaTS `CPU/Prefetch` and `CPU/Timing/MUL`/`DIV`: the
+multiplier prefetches after it computes and the divider before (DIVU
+after a 16-clock lead-in), the reverse of the 68000; MULU is 40 and DIVU
+108 for any operand, MULS 40 (42 with a negative multiplier) and DIVS
+118 with no negative operand (the manual's 122 otherwise, unmeasured).
+[`cycle_timing_68010_tests.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.18.3/tests/cycle_timing_68010_tests.rs)
+checks about 1,900 instruction forms and 36 loops against the tables
+and asserts that the core bills their clocks itself (BCLR to memory
+excepted).
+
+STOP semantics are shared with
 the 68000: the SR operand is loaded verbatim (a single-stepped STOP
 observes S and T exactly as written; the SingleStepTests 68000 fixtures
 pin this), and an S-clear SR stops only momentarily -- at the next
@@ -446,7 +669,7 @@ privilege violation stacking the STOP itself, so the handler's RTE
 re-executes it; a pending trace (T set in the SR the instruction started
 with) has priority and recovers from the stop, while a T bit loaded *by*
 STOP does not fire while stopped.
-[`stop_and_68010_timing_tests.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/tests/stop_and_68010_timing_tests.rs)
+[`stop_and_68010_timing_tests.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/tests/stop_and_68010_timing_tests.rs)
 pins all of these.
 
 ## Caches
@@ -565,7 +788,7 @@ walker and TC[15] enable; PTEST is gone (undefined F-line) and PLPAR/PLPAW trans
 an address into An, faulting with the format $4 frame.
 
 **Timing.**
-[`timing_060.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/core/timing_060.rs)
+[`timing_060.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/core/timing_060.rs)
 replaces the 020+ scaling formula for the 060: every opcode word
 classifies (a build-once 64K table over a pure function) into the
 MC68060UM Chapter 10 dispatch classes with a pOEP cycle cost -- most
@@ -592,10 +815,80 @@ over-pair): the sOEP EA subset and dual-memory rule are coarser than UM
 Table 10-1; the 96-byte IFU FIFO and AGU change/use stalls are not
 modelled; the store buffer is stored (CACR.ESB) but writes bill at bus
 rate; pairing across a folded branch is not modelled, and a branch
-folds only when a pairing window is open; the FSAVE EXCP frame is not
-generated (the softfloat FPU retires every operation completely); FPSR
-quotient-bit and denormal traps behave as on the other parts rather
-than through the 060's unsupported-data path.
+folds only when a pairing window is open. With the 68060 software package
+in the guest, a denormalized or unnormalized operand takes the
+unsupported-data-type exception and FSAVE records it in an EXCP frame.
+
+(the-68040-fpu)=
+## The 68040 FPU and 68040.library
+
+The 68040's FPU implements FMOVE, FADD, FSUB, FMUL, FDIV, FSQRT, FABS,
+FNEG, FCMP, FTST, FSGLMUL/FSGLDIV and their single- and double-rounding
+forms. Everything else is left to Motorola's floating-point software
+package (M68040FPSP), which AmigaOS ships as `68040.library`:
+
+- The transcendental instructions, FMOD/FREM/FSCALE, FGETEXP/FGETMAN,
+  FINT/FINTRZ, FSINCOS and FMOVECR are **unimplemented instructions**: the
+  Line-F vector with the six-word format $2 frame (next-instruction PC,
+  the operand's effective address), FPIAR at the instruction.
+- Packed decimal operands, and denormalized or unnormalized operands of
+  the hardware instructions (the source in any format, the destination
+  register of a dyadic instruction, the register of an FMOVE to memory),
+  are **unsupported data types**: vector 55, with the four-word frame for
+  an instruction whose destination is a floating-point register and the
+  format $3 frame carrying the destination address for an FMOVE out.
+
+`[cpu] unimplemented = "trap"` (the default) raises those exceptions;
+`"native"` computes the result in the core, as every Copperline release
+before this one did on the 68040.
+
+The package does its work from the FPU's internal state, which FSAVE
+exposes and FRESTORE reloads, and that state is what the core models.
+After an unimplemented instruction FSAVE writes the $34-byte frame
+(`$4130`): the command word (CMDREG1B), the source converted to extended
+(ETEMP) and the destination register (FPTEMP) with their type tags, the U
+flag, and E1 with the raw twelve bytes for a packed source. After an
+unsupported data type it writes the $64-byte busy frame (`$4160`) with E1
+set and the same operands; the T flag marks an FMOVE out. The handler
+normalizes or unpacks the operands in the saved frame, sets its CU_SAVEPC
+byte to `$FE` and FRESTOREs it, and the FPU then runs the instruction from
+the frame: that FRESTORE is where a `fadd.x` on a denormal finally
+executes. A frame restored with E1 or E3 still set is an exception the
+package wants reported (an enabled exception of an instruction it
+emulated, or the overflow of one): the next floating-point instruction
+takes it, and overflow and underflow are taken there even when disabled,
+because the package's own overflow and underflow handlers store the
+result. Enabled arithmetic exceptions of the hardware instructions leave a
+busy frame as well (E1 with the operands for SNAN, OPERR and DZ; E3 with
+the result in WBTEMP for OVFL, UNFL and INEX).
+
+The frame layout follows the package's own equates and was checked
+against the displacements in `68040.library` 37.30. That library, opened
+on Kickstart 3.1, was run with the earlier `copperline/040-fpsp` core
+through 792 floating-point cases (every
+unimplemented instruction, packed conversions in and out, denormalized
+and unnormalized operands of each hardware instruction in every rounding
+mode and precision, FMOVE out of denormals) under `"trap"` and compared
+with `"native"`. 587 cases are bit-identical in result and FPSR, 14
+transcendental results differ by at most two units in the last place, and
+54 have the same result with different FPSR status (the package flags
+UNFL for a denormal result, for one). The other 137 are places where the
+package's result is not the native one: it rounds to single or double
+range as well as precision (93), writes four-digit packed exponents and
+an infinity's `$7FFF` (19), converts a denormal to the integer 0 in every
+rounding mode (9), and normalizes unnormalized operands, which the native
+arithmetic does not (16).
+
+The current core defers register-destination arithmetic exceptions until the
+next floating-point instruction. FSAVE can capture a pending exception before
+it is delivered. Arithmetic exceptions of FMOVE to memory or a data register
+remain unimplemented. The 68LC040/68EC040's format $4 frame for floating-point
+instructions is not modelled (they take the plain Line-F frame). In `68040.library` 37.30
+the unsupported-data-type handler stores an FMOVE.B/W/L of a denormal to
+a data register through a register table it indexes with the whole
+opcode word (the mask its operand-error handler applies is missing
+there), so that one case does not complete under `"trap"`; whether real
+hardware survives it was not checked.
 
 ## 68020 timing
 
@@ -606,7 +899,7 @@ instruction cache, a three-stage pipeline, execution overlap, dynamic bus
 sizing, and alignment-dependent transfers, so an opcode does not have one
 context-free cycle count.
 
-[`timing_020.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/core/timing_020.rs)
+[`timing_020.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/core/timing_020.rs)
 transcribes the integer timing tables from section 8.2 of the
 [MC68020 User's Manual](https://www.nxp.com/docs/en/data-sheet/MC68020UM.pdf).
 The manual publishes Best Case (cached with maximum execution overlap),
@@ -711,7 +1004,8 @@ source of the per-opcode constants.
 On AGA machines, the 020+ CPU uses Alice's 32-bit chip-RAM path. One granted
 slot transfers a longword, and the two-entry fetch latch serves sequential
 opcode words from an already fetched longword without another bus access.
-OCS/ECS retain a 16-bit chip bus. The 68000/010 use their four-clock bus
+The custom registers are a 16-bit port even there: a long register access
+is two word cycles. OCS/ECS retain a 16-bit chip bus. The 68000/010 use their four-clock bus
 cycle; the 020+ path is selected by `Bus::cpu_short_bus_cycle`.
 
 For precise 020+ execution, the CPU's position is
@@ -741,6 +1035,16 @@ two-colour-clock cadence. Memory is currently updated before the deferred
 slot retires, so DMA can observe a posted write early; this is a modelling
 limitation.
 
+A posted write is still a CPU bus request for as long as it is pending,
+whether or not execution has stalled behind it. Every colour clock that
+passes it over counts towards the blitter's slowdown yield, so with BLTPRI
+clear the blitter gives up one bus cycle for it after three misses, the
+same one-in-four share a synchronous access gets. With BLTPRI set the write
+waits for a cycle the blit does not use. Tests:
+`posted_write_request_counts_blitter_misses_while_the_cpu_runs_on`,
+`back_to_back_posted_writes_are_not_starved_by_a_nice_blitter`,
+`posted_write_waits_out_a_bltpri_blitter`; golden probe `bltprobe-post`.
+
 Custom-register reads use a separate return path: one colour clock for
 data return, another for crossing the chipset's 16-bit bus, and one CPU
 synchronizer clock. They are deliberately not aligned to the chip-RAM
@@ -765,7 +1069,7 @@ claim that the full 020 pipeline is cycle-exact.
 
 ## 68040 timing
 
-[`timing_040.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.13.0/src/core/timing_040.rs)
+[`timing_040.rs`](https://github.com/benletchford/m68k-rs/blob/m68k-v0.17.1/src/core/timing_040.rs)
 (m68k 0.12) gives the 68040 a single-issue pipeline model in place of the
 scaled approximation, which the same accelprobe columns (a 25 MHz A3640,
 two byte-identical serial captures) measured as ~2-2.5x pessimistic on
@@ -850,8 +1154,9 @@ loads an entry, and a `PMOVE` to TC, SRP or CRP flushes the cache unless it
 is the `PMOVEFD` form. A write to a descriptor does not reach the cache;
 software flushes, as on real hardware. A write to a write-protected page
 misses and re-walks, which raises the fault. Not modelled: entries for
-invalid translations (the B bit), the CI and modified bits, and the part's
-exact replacement order. The cache is saved with the CPU state, so a
+invalid translations (the B bit), the CI bit, and the part's exact
+replacement order (the modified bit is tracked: an ATC entry loaded by a read
+re-walks on the first write to set M). The cache is saved with the CPU state, so a
 resumed run misses where the original would have. Before it existed every
 translated access, including instruction fetches that hit the instruction
 cache, re-walked the tables. A 68030 with its MMU on (bundled AROS enables
@@ -924,14 +1229,16 @@ would touch the physically adjacent page instead of the mapped one (under
 Linux/m68k that mis-fetched the low half of a page-straddling `BSR.L`
 displacement and sent execution mid-instruction).
 
-`PTEST` (68040) walks the addressed page and reports the physical address and
-resident bit in MMUSR (the cache-mode/used/modified attribute bits are not yet
-filled in). The 68030 `PTEST` performs a real level-limited walk in the
-extension word's function-code space and composes the 16-bit MMUSR (B, S, W
--- reported for read tests too -- I, T, and the level count N); with the A
-bit it hands back the physical address of the last descriptor examined,
-which is how mmu.library's fault handler locates the shared descriptor slot
-to materialize.
+`PTEST` (68040) walks the addressed page, fills in the physical address and
+MMUSR attribute and status bits (G, U1/U0, S, CM, M, W, R, T, B), and updates
+descriptor U/M history and the ATC. The 68030 `PTEST` searches the TT
+registers and ATC at level 0 (`T`, `I`, `W`, `M`), or performs a real
+level-limited table walk in the extension word's function-code space at
+levels 1-7 and composes the 16-bit MMUSR (`B`, `L`, `S`, `W` -- reported for
+read tests too -- `I`, `M`, and the level count `N`); with the `A` bit it
+hands back the physical address of the last descriptor examined, which is
+how mmu.library's fault handler locates the shared descriptor slot to
+materialize.
 
 68030 faults push the long bus-cycle fault frame (format $B, 46 words):
 SSW (DF/RW/SIZ/FC for data faults, FB|RB with the stage B address for
@@ -942,9 +1249,9 @@ fixed the mapping RTEs with DF set and the instruction restarts; a handler
 that *completed* the data cycle itself clears DF, supplying a faulted
 read's result in the data input buffer (mmu.library emulates lazily-zeroed
 pages this way) or absorbing a faulted write, honoured as a one-shot
-substitution on the re-executed instruction's matching access. Remaining:
-the used/modified/limit MMUSR bits and descriptor write-back, CRP limit
-checks, and the DT=1 page-descriptor root.
+substitution on the re-executed instruction's matching access. Remaining
+68030 MMU gaps: `DT=1` page-descriptor roots, the cache-inhibit (CI) bit, and
+invalid-entry ATC (`B`-bit) caching.
 
 ### The MMU-less EC parts
 
@@ -996,14 +1303,116 @@ Paula's INTENA/INTREQ levels are delivered as M68K autovectors through the
 modelled IPL pipe and boundary sampling described in [](timing). When the CPU
 executes `STOP`, the frame loop fast-forwards device time to the next
 event that can raise an interrupt instead of spinning -- behaviour the
-debugger's Step control inherits. One event source is invisible to that
-horizon: a serial sink with a live host input side (TCP, pty, the browser
-channel) can start a reception at any wall-clock moment. While such a sink
-is attached, the blind fast-forward span is capped to a fraction of a
-serial character time, so a byte landing mid-nap raises RBF and wakes the
-CPU before a second byte can complete and overrun Paula's one-word receive
-buffer -- matching a real machine, which wakes from `STOP` within
-microseconds of the interrupt.
+debugger's Step control inherits. It naps to the CPU's event horizon
+(`Bus::cpu_event_horizon`, shared with `[cpu] jit` batches), then to the
+frame wrap and the frame's display-start line. The horizon is the earliest
+moment any device can raise an interrupt, write guest memory by DMA or
+request the bus without the CPU touching it. Each device reports its own;
+an expansion board through `ZorroDevice::next_deadline`, the CD32's Akiko
+from its command, DMA and CD-frame countdowns.
+
+Some sources cannot be predicted, and the horizon fails safe for them
+rather than treating them as idle:
+
+- a board that declares no deadline (`DeviceDeadline::Unknown`: the
+  A2065 while its LANCE runs with a network backend, an MHI board while
+  playing, the CD32 FMV cartridge, WebAssembly plugin boards) caps the
+  horizon at 64 colour clocks;
+- a serial sink with a live host input side (TCP, pty, the browser
+  channel) can start a reception at any wall-clock moment, so while one
+  is attached the horizon is capped to a fraction of a serial character
+  time: a byte landing mid-nap raises RBF and wakes the CPU before a
+  second byte can complete and overrun Paula's one-word receive buffer --
+  matching a real machine, which wakes from `STOP` within microseconds of
+  the interrupt.
+
+The horizon records whether every source predicted its event
+(`EventHorizon::exact`), for optimisations that must not rely on a
+fail-safe cap.
+
+## Skipping wait loops
+
+A guest that polls a flag in fast RAM until an interrupt handler sets it
+spends most of its time in a two- or three-instruction loop whose turns
+change nothing. The precise core retires such turns in bulk, the running
+counterpart of the `STOP` fast-forward (`src/emulator/wait_skip.rs`,
+`src/cpu/wait_loop.rs`). It is exact: the machine ends in the state
+executing every turn would have left it in, so it is on by default, and
+`COPPERLINE_WAIT_SKIP=0` turns it off.
+
+A loop is proven at run time, never recognised by its opcodes:
+
+- After a backward branch of at most 64 bytes, the turns from its target
+  are executed while the CPU bus counts every access a proof cannot rely
+  on: any write, any chip-bus, slow-RAM or device access, any cycle that
+  Buster or Ramsey times (their cost follows the clock and the other bus
+  masters), and with them every exception and interrupt, which write the
+  stack. A *pure* turn makes none: it hits the cache models or reads ROM or
+  fast RAM whose cost depends only on the CPU's own clock carries.
+- At each head the CPU-side state is compared: registers, status, the
+  core's full serialized state, the cache models, the interrupt-sample
+  latches, and the bus's CPU carries and phases (`Bus::cpu_side_state`).
+  A turn's CPU clocks need not be a whole number of colour clocks, so the
+  sub-colour-clock phase can take several turns to come back round; a
+  cheap key finds the period and the full state confirms it. A turn that
+  changes a register after the first is not a wait loop (a counting or
+  searching loop), and the candidate is dropped until the CPU leaves it.
+- A pure period that starts and ends in the same state, reading the same
+  bytes, repeats exactly from that state: the same instructions, cycle
+  charges and reads, until something outside the CPU acts.
+
+At the loop's head the skip retires the periods that fit before the CPU's
+event horizon, the frame wrap and the display-start line, one full period
+short of the earliest, and never past the end of the run loop's real-time
+quantum. It first checks that the state and the uncached bytes the loop
+reads are still those it proved from, and that no interrupt the CPU would
+take is already asserted. The chipset and the timed devices then advance
+through the periods' colour clocks in one span, and the instruction count,
+the reverse-debugging position and the pacing budget advance by what the
+periods would have added; the CPU is left as it was, which is where those
+periods leave it.
+
+Stopping at the quantum's end is what keeps the run identical: the
+quantum's boundaries are where the `STOP` fast-forward partitions its naps,
+so a skipped run must reach them at the same instructions an executed one
+does. The quantum is a deterministic function of the run so far, kept
+across control stops ([](architecture.md)).
+
+It stays off whenever it could not be exact or could be seen: under `[cpu]
+jit`, with any debugger, trace, profiling or coverage hook armed, with a
+frame analyzer, bus observer, beam trap, waveform capture, heat map or
+freezer cartridge, while a device without an exact deadline is fitted
+(`EventHorizon::exact`), and for debugger-driven stepping and reverse
+replay.
+
+One long device tick has to leave every device where a run of short ones
+would, for everything a save state carries, and three things are not
+linear that way (`Bus::device_batch_limit_cck`). The skip waits while one
+of them is in play, or stops short of it:
+
+- a device streaming host audio (an ATAPI or SCSI CD drive, the CDTV or
+  CD32 drive playing CD-DA, a Toccata or MHI board playing,
+  `ZorroDevice::streams_audio`) fills its mixer ring before Paula drains
+  the ring for the same span, and checks how full the ring is before it
+  adds a sector;
+- with drive sounds on, the synthesizer takes a winding or coasting floppy
+  platter's spin level at each tick, so the ramp it plays would depend on
+  how the time was cut up;
+- the floppy controller tests whether it is idle before each tick, so a
+  tick across the moment its coast and settle timers run out keeps
+  counting the drives' clocks; the skip ends before that moment
+  (`FloppyController::cck_until_idle`). Polls of a custom register (VPOSR, DMACONR) are never skipped:
+each turn is a chip-bus access whose cost depends on DMA contention.
+
+`src/emulator/wait_skip.rs` runs a guest (`tests/data/wait_skip/guest.asm`)
+that polls a fast-RAM flag set from VBL, blitter and CIA timer interrupts,
+on a 68000, 68020, 68030 and 68040, with the skip on and off, and requires
+the same machine state after every quantum and after every single skip.
+On that guest, five emulated seconds take a fifth of the host time on a
+14 MHz 68020 polling fast RAM, and a seventeenth on a 25 MHz 68040 polling
+from its caches (`wait_skip_host_cost`, an ignored test). Software that
+waits less, like a demo that polls between its effects, gains little and
+pays nothing measurable for the proofs.
 
 ## Exceptions
 

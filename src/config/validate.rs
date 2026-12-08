@@ -77,10 +77,11 @@ impl TryFrom<RawConfig> for Config {
                         UnimplementedPolicy::Trap
                     }
                 };
-                if !cpu.is_68060() {
+                if !cpu.is_68060() && !cpu.is_68040() {
                     errors.push(anyhow!(
-                        "[cpu] unimplemented applies only to the 68060/68EC060 \
-                         (other models implement their full instruction sets)"
+                        "[cpu] unimplemented applies only to the 68040 and 68060 \
+                         families (other models implement their full instruction \
+                         sets)"
                     ));
                 }
                 policy
@@ -171,6 +172,10 @@ impl TryFrom<RawConfig> for Config {
                 None => defaults.emulation.warp_speed,
                 Some(s) => parse_warp_speed(s)?,
             },
+            warp_input_yield: raw
+                .emulation
+                .warp_input_yield
+                .unwrap_or(defaults.emulation.warp_input_yield),
             warp_boot,
             warp_boot_idle: match raw.emulation.warp_boot_idle {
                 None => defaults.emulation.warp_boot_idle,
@@ -362,6 +367,23 @@ impl TryFrom<RawConfig> for Config {
                     }
                 },
             },
+            live_lead_ms: match raw.audio.live_lead_ms {
+                None => defaults.audio.live_lead_ms,
+                Some(v)
+                    if (crate::audio::MIN_LIVE_LEAD_MS..=crate::audio::MAX_LIVE_LEAD_MS)
+                        .contains(&v) =>
+                {
+                    v
+                }
+                Some(v) => {
+                    errors.push(anyhow!(
+                        "[audio] live_lead_ms must be {}-{}, got {v}",
+                        crate::audio::MIN_LIVE_LEAD_MS,
+                        crate::audio::MAX_LIVE_LEAD_MS
+                    ));
+                    defaults.audio.live_lead_ms
+                }
+            },
         };
         let (floppy, floppy_connected, floppy_playlists) =
             parse_floppy(raw.floppy, defaults.floppy_connected)?;
@@ -531,6 +553,49 @@ impl TryFrom<RawConfig> for Config {
         ];
         let adapter_named = raw.parallel.device.is_some();
         let parallel = resolve_parallel(raw.parallel, &raw.input)?;
+        let video_slot = match raw.video_slot.card.as_deref().map(str::to_ascii_lowercase) {
+            None => VideoSlotCard::None,
+            Some(card) => match card.as_str() {
+                "none" | "" => VideoSlotCard::None,
+                "toaster" => VideoSlotCard::Toaster,
+                other => {
+                    return Err(anyhow!(
+                        "unknown [video_slot] card {other:?}: expected none or toaster"
+                    ))
+                }
+            },
+        };
+        let video_slot_media = raw
+            .video_slot
+            .media
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(PathBuf::from);
+        let video_slot_monitors = raw.video_slot.monitors.unwrap_or(true);
+        let video_slot_preview_overlay = raw.video_slot.preview_overlay.unwrap_or(false);
+        // `[video_slot] flyer`: the Flyer works only beside a Toaster (its
+        // video goes to the Toaster's inputs, its software is the Toaster's).
+        let video_slot_flyer = raw.video_slot.flyer.unwrap_or(false);
+        if video_slot_flyer && video_slot != VideoSlotCard::Toaster {
+            return Err(anyhow!("[video_slot] flyer needs card = \"toaster\""));
+        }
+        // `[video_slot] volume`: the card's host folder as an Amiga volume
+        // too, mounted after the `[[filesys]]` entries.
+        let video_slot_mount = match raw.video_slot.volume.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(_) if video_slot == VideoSlotCard::None => {
+                return Err(anyhow!("[video_slot] volume needs a card"))
+            }
+            Some(volume) => Some(crate::filesys::MountSpec {
+                path: video_slot_media
+                    .clone()
+                    .unwrap_or_else(crate::paths::toaster_files_dir),
+                volume: volume.trim_end_matches(':').to_string(),
+                boot_pri: -128,
+                readonly: false,
+            }),
+        };
         let parallel_joysticks = [
             parse_parallel_socket(
                 raw.input.port3.as_deref(),
@@ -760,7 +825,9 @@ impl TryFrom<RawConfig> for Config {
             ],
             timing: parse_section_timing(raw.scsi.timing.as_deref(), "scsi", &mut errors),
             spin_up: raw.scsi.spin_up.unwrap_or(false),
+            tapes: Default::default(),
         };
+        scsi.tapes = parse_tapes(&raw.tape, &scsi.units)?;
         // Explicit A2091/A4091 boards, and a non-empty SCSI bus on machines
         // which default to one, use their bundled open ROMs (resolved to real
         // paths later). A completely absent [scsi] section must remain
@@ -769,7 +836,8 @@ impl TryFrom<RawConfig> for Config {
         let scsi_requested = scsi_controller_named
             || scsi.rom.is_some()
             || scsi.rom_odd.is_some()
-            || scsi.units.iter().any(Option::is_some);
+            || scsi.units.iter().any(Option::is_some)
+            || scsi.tapes.iter().any(Option::is_some);
         if scsi_requested
             && scsi.controller == ScsiController::A2091
             && scsi.rom.is_none()
@@ -1000,13 +1068,28 @@ impl TryFrom<RawConfig> for Config {
                 .map(|p| locate_media(p, Media::Rom));
             if rom.is_some() && model.is_none() {
                 return Err(anyhow!(
-                    "[cartridge] rom applies only to a fitted cartridge (model = \"hrtmon\")"
+                    "[cartridge] rom applies only to a fitted cartridge"
                 ));
             }
-            CartridgeConfig {
-                model,
-                rom: model.and(rom.or_else(|| Some(PathBuf::from(BUNDLED_HRTMON_ROM)))),
-            }
+            use crate::cartridge::CartridgeModel::{Demon2, Hrtmon};
+            let rom = match model {
+                Some(Hrtmon) => rom.or_else(|| Some(PathBuf::from(BUNDLED_HRTMON_ROM))),
+                Some(Demon2) => {
+                    if !matches!(
+                        machine,
+                        None | Some(
+                            MachineModel::A500 | MachineModel::A500Ocs | MachineModel::A500Plus
+                        )
+                    ) {
+                        bail!("DeMoN II fits the side expansion port on the A500 and A500+");
+                    }
+                    Some(rom.ok_or_else(|| anyhow!(
+                        "DeMoN II requires a 256 KiB EPROM image in [cartridge] rom or --cartridge-rom"
+                    ))?)
+                }
+                None => None,
+            };
+            CartridgeConfig { model, rom }
         };
         let mhi = raw.mhi.enabled.unwrap_or(defaults.mhi);
         let c3d = C3dConfig::from_raw(&raw.c3d, &defaults.c3d)?;
@@ -1036,9 +1119,42 @@ impl TryFrom<RawConfig> for Config {
                     defaults.recording.clip_fps
                 }
             };
+            let clip_format = match raw.recording.clip_format.as_deref() {
+                None => defaults.recording.clip_format,
+                Some(s) => match crate::gifclip::ClipFormat::parse(s) {
+                    Some(format) => format,
+                    None => {
+                        errors.push(anyhow!(
+                            "[recording] clip_format must be \"gif\" or \"apng\", got {:?}",
+                            s.trim()
+                        ));
+                        defaults.recording.clip_format
+                    }
+                },
+            };
+            let video_format = match raw.recording.video_format.as_deref() {
+                None => defaults.recording.video_format,
+                Some(s) => match parse_video_format(s) {
+                    Ok(format) => format,
+                    Err(e) => {
+                        errors.push(e);
+                        defaults.recording.video_format
+                    }
+                },
+            };
+            let ffmpeg = raw
+                .recording
+                .ffmpeg
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
             RecordingConfig {
                 clip_seconds,
                 clip_fps,
+                clip_format,
+                video_format,
+                ffmpeg,
             }
         };
 
@@ -1238,18 +1354,23 @@ impl TryFrom<RawConfig> for Config {
         // the generic preset instead -- e.g. revision = "OCS" forces a plain
         // 8371/8362 machine even under profile = "A500". cfg.machine, the gate
         // array, and the descriptor machine id are unaffected.
-        let a500_default =
-            raw.chipset.revision.is_none() && matches!(machine, None | Some(MachineModel::A500));
+        // The A2000 Rev 6.x board carries the same pair, so its profile is
+        // pinned the same way.
+        let rev6_chip_pair = raw.chipset.revision.is_none()
+            && matches!(
+                machine,
+                None | Some(MachineModel::A500 | MachineModel::A2000)
+            );
         let agnus_revision = match raw.chipset.agnus.as_deref() {
             None => match machine {
                 // The A500+ (Rev 8A) and A600 boards have the 2 MB "Super Fat"
                 // 8375 soldered on, regardless of preset or fitted chip RAM.
                 Some(MachineModel::A500Plus | MachineModel::A600) => AgnusRevision::Ecs8375,
-                // The A500 Rev 6A / default machine has the 1 MB 8372A. Pinning
-                // it keeps the authentic 1 MiB chip-RAM ceiling, so fitting
-                // more is rejected by validate_chip_ram rather than silently
-                // promoted to an 8375.
-                _ if a500_default => AgnusRevision::Ecs8372Rev4,
+                // The A500 Rev 6A / default machine and the A2000 Rev 6.x have
+                // the 1 MB 8372A. Pinning it keeps the authentic 1 MiB chip-RAM
+                // ceiling, so fitting more is rejected by validate_chip_ram
+                // rather than silently promoted to an 8375.
+                _ if rev6_chip_pair => AgnusRevision::Ecs8372Rev4,
                 // Everything else -- the A1200's AGA preset (Alice) or an
                 // explicit revision preset -- picks by preset + fitted chip RAM.
                 _ => default_agnus_revision(chipset, chip_ram_bytes),
@@ -1257,23 +1378,31 @@ impl TryFrom<RawConfig> for Config {
             Some(s) => parse_agnus_revision(s)?,
         };
         let denise_revision = match raw.chipset.denise.as_deref() {
-            // The A500 Rev 6A / default machine pairs its ECS Agnus with the
-            // original 8362 OCS Denise (no superhires/BRDRBLNK). Every other
-            // machine, and any explicit revision preset, takes the Denise that
-            // matches its preset.
-            None if a500_default => DeniseRevision::Ocs,
+            // The A500 Rev 6A / default machine and the A2000 Rev 6.x pair
+            // their ECS Agnus with the original 8362 OCS Denise (no
+            // superhires/BRDRBLNK). Every other machine, and any explicit
+            // revision preset, takes the Denise that matches its preset.
+            None if rev6_chip_pair => DeniseRevision::Ocs,
             None => default_denise_revision(chipset),
             Some(s) => parse_denise_revision(s)?,
         };
 
-        let mem_controller = match raw.machine.mem_controller.as_deref() {
+        // Trimmed and case-folded like the section's other named values.
+        let mem_controller = match raw
+            .machine
+            .mem_controller
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
             None => defaults.mem_controller,
             Some("none") => MemController::None,
             Some("ramsey-04") => MemController::Ramsey4,
             Some("ramsey-07") => MemController::Ramsey7,
-            Some(other) => anyhow::bail!(
-                "[machine] mem_controller {other:?} is not one of \
-                 none, ramsey-04, ramsey-07"
+            Some(_) => anyhow::bail!(
+                "[machine] mem_controller {:?} is not one of \
+                 none, ramsey-04, ramsey-07",
+                raw.machine.mem_controller.as_deref().unwrap_or_default()
             ),
         };
 
@@ -1424,7 +1553,7 @@ impl TryFrom<RawConfig> for Config {
             (Some(true), None) => Some(PathBuf::from(BUNDLED_FMV_ROM)),
             (Some(false) | None, None) => defaults.fmv_rom_path,
         };
-        Ok(Config {
+        let cfg = Config {
             host_disks,
             pcmcia,
             rom_path: raw
@@ -1466,12 +1595,23 @@ impl TryFrom<RawConfig> for Config {
                     boot_pri: m.bootpri.unwrap_or(-128),
                     readonly: m.readonly.unwrap_or(false),
                 })
+                .chain(video_slot_mount)
                 .collect(),
             run_program_dir: raw.run_program_dir,
             chipset,
             agnus_revision,
             denise_revision,
             machine,
+            buster: match (raw.machine.buster_revision, machine) {
+                (None, _) => defaults.buster,
+                (Some(rev), Some(MachineModel::A3000 | MachineModel::A4000)) => match rev {
+                    7 => crate::buster::Revision::Rev7,
+                    9 => crate::buster::Revision::Rev9,
+                    11 => crate::buster::Revision::Rev11,
+                    _ => anyhow::bail!("[machine] buster_revision must be 7, 9 or 11"),
+                },
+                _ => anyhow::bail!("[machine] buster_revision needs an A3000 or A4000"),
+            },
             gate_array: defaults.gate_array,
             ide_a4000: defaults.ide_a4000,
             sdmac: defaults.sdmac,
@@ -1485,7 +1625,9 @@ impl TryFrom<RawConfig> for Config {
                     && (ide.master.is_some() || ide.slave.is_some() || host_disk_on_ide))
                     || (defaults.sdmac
                         && scsi.controller == ScsiController::A3000
-                        && (scsi.units.iter().any(Option::is_some) || host_disk_on_scsi));
+                        && (scsi.units.iter().any(Option::is_some)
+                            || scsi.tapes.iter().any(Option::is_some)
+                            || host_disk_on_scsi));
                 (has_ide_port || defaults.sdmac) && !builtin_drives
             }),
             akiko: defaults.akiko,
@@ -1497,6 +1639,16 @@ impl TryFrom<RawConfig> for Config {
             fmv_rom_path,
             cd_image_path: raw.cd.image.map(|p| locate_media(p, Media::Cd)),
             cd_insert_delay_secs,
+            cdtv_bookmark_path: match raw.cd.nvram.as_deref() {
+                _ if !defaults.cdtv_cd => None,
+                // An empty path keeps the bookmark RAM session-only.
+                Some("") => None,
+                Some(path) => Some(PathBuf::from(path)),
+                // The default file is the running frontend's to ask for:
+                // not under `--factory`, in tests or in a library, where a
+                // file left by an earlier run would make this one differ.
+                None => crate::cdtv::default_bookmark_file().then(crate::paths::cdtv_bookmark_file),
+            },
             cd32_nvram_path: raw
                 .cd
                 .nvram
@@ -1572,8 +1724,70 @@ impl TryFrom<RawConfig> for Config {
             parallel_joysticks,
             serial,
             parallel,
+            video_slot,
+            video_slot_media,
+            video_slot_monitors,
+            video_slot_preview_overlay,
+            video_slot_flyer,
             paths: raw.paths,
-        })
+        };
+        cfg.validate_buster_boards()?;
+        Ok(cfg)
+    }
+}
+
+impl Config {
+    pub(crate) fn validate_buster_boards(&self) -> Result<()> {
+        use crate::buster::Revision;
+        if self.buster == Revision::Absent {
+            return Ok(());
+        }
+        let a4091 = self.scsi.enabled() && self.scsi.controller == ScsiController::A4091;
+        let boards = self
+            .zorro_boards
+            .iter()
+            .chain(self.wasm_boards.iter().map(|w| &w.spec));
+        if self.buster == Revision::A2000
+            && (a4091
+                || self.z3_ram_bytes != 0
+                || matches!(self.rtg, RtgCard::Z3660 | RtgCard::GraffityZ3)
+                || boards.clone().any(|b| b.version == ZorroVersion::III))
+        {
+            bail!("the A2000 backplane accepts Zorro II cards only; select an A3000 or A4000 for Zorro III RAM, RTG or expansion boards");
+        }
+        if self.buster == Revision::Rev7 {
+            let master = if a4091 {
+                Some("A4091")
+            } else {
+                self.wasm_boards
+                    .iter()
+                    .find(|w| w.spec.version == ZorroVersion::III && w.manifest.caps.dma)
+                    .map(|w| w.spec.name.as_str())
+            };
+            if let Some(name) = master {
+                bail!(
+                    "{name} needs Zorro III bus mastering; set [machine] buster_revision = 9 or 11"
+                );
+            }
+        }
+        let builtin_cards = [
+            self.scsi.enabled() && self.scsi.controller.is_zorro_board(),
+            self.lide.enabled(),
+            self.a2065_net.is_some(),
+            self.toccata,
+            self.video_slot_flyer,
+            !matches!(self.rtg, RtgCard::None | RtgCard::Z3660),
+            self.fmv_rom_path.is_some(),
+        ];
+        let slots = builtin_cards.into_iter().filter(|fitted| *fitted).count()
+            + boards
+                .filter(|spec| spec.uses_connector() && !spec.chained)
+                .count();
+        let capacity = if self.buster == Revision::A2000 { 5 } else { 4 };
+        if slots > capacity {
+            bail!("configuration fits {slots} physical Zorro cards in {capacity} expansion slots; remove a card");
+        }
+        Ok(())
     }
 }
 
@@ -1704,10 +1918,11 @@ pub(crate) fn parse_shader(s: &str) -> Result<ShaderMode> {
         "scanlines" => Ok(ShaderMode::Scanlines),
         "mask" => Ok(ShaderMode::Mask),
         "crt" => Ok(ShaderMode::Crt),
+        "tv" => Ok(ShaderMode::Tv),
         lower if lower.ends_with(".wgsl") => Ok(ShaderMode::Custom(PathBuf::from(s))),
         _ => Err(anyhow!(
             "[display] shader must be \"none\", \"scanlines\", \"mask\", \"crt\", \
-             or a \".wgsl\" file path, got {:?}",
+             \"tv\", or a \".wgsl\" file path, got {:?}",
             s
         )),
     }
@@ -1769,6 +1984,15 @@ pub(crate) fn parse_track_display(s: &str) -> Result<TrackDisplay> {
         other => {
             bail!("[display] track_display must be \"track\" or \"cylinder\", got \"{other}\"")
         }
+    }
+}
+
+/// Parse a `[recording] video_format` value.
+pub(crate) fn parse_video_format(s: &str) -> Result<VideoFormat> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "avi" => Ok(VideoFormat::Avi),
+        "mp4" => Ok(VideoFormat::Mp4),
+        other => bail!("[recording] video_format must be \"avi\" or \"mp4\", got \"{other}\""),
     }
 }
 
@@ -1950,6 +2174,7 @@ pub fn parse_machine_model(s: &str) -> Result<MachineModel> {
         "A500" => Ok(MachineModel::A500),
         "A500OCS" => Ok(MachineModel::A500Ocs),
         "A500PLUS" | "A500+" => Ok(MachineModel::A500Plus),
+        "A2000" => Ok(MachineModel::A2000),
         "A600" => Ok(MachineModel::A600),
         "A1200" => Ok(MachineModel::A1200),
         "A3000" => Ok(MachineModel::A3000),
@@ -1957,7 +2182,7 @@ pub fn parse_machine_model(s: &str) -> Result<MachineModel> {
         "CDTV" => Ok(MachineModel::Cdtv),
         "CD32" => Ok(MachineModel::Cd32),
         _ => Err(anyhow!(
-            "unknown machine model {:?}: expected A1000 / A500 / A500OCS / A500Plus / A600 / A1200 / A3000 / A4000 / CDTV / CD32",
+            "unknown machine model {:?}: expected A1000 / A500 / A500OCS / A500Plus / A2000 / A600 / A1200 / A3000 / A4000 / CDTV / CD32",
             s
         )),
     }
@@ -1970,6 +2195,12 @@ pub fn parse_machine_model(s: &str) -> Result<MachineModel> {
 pub fn machine_profile_defaults(model: MachineModel) -> Config {
     let mut d = Config {
         machine: Some(model),
+        buster: match model {
+            MachineModel::A2000 => crate::buster::Revision::A2000,
+            MachineModel::A3000 => crate::buster::Revision::Rev7,
+            MachineModel::A4000 => crate::buster::Revision::Rev11,
+            _ => crate::buster::Revision::Absent,
+        },
         ..Config::default()
     };
     match model {
@@ -1994,10 +2225,13 @@ pub fn machine_profile_defaults(model: MachineModel) -> Config {
             d.slow_ram_bytes = 0;
             // No RTC (inherits the default-off).
         }
-        // The early A500 (Rev 3/5) / A2000: the 512 KiB OCS "Fat Agnus"
+        // The early A500 (Rev 3/5): the 512 KiB OCS "Fat Agnus"
         // (8370/8371) and OCS 8362 Denise, with the same 512 KiB chip +
         // 512 KiB trapdoor slow RAM. This is the pre-Rev-6A machine the
-        // default used to be; `revision = "OCS"` gives the same chips.
+        // default used to be; `revision = "OCS"` gives the same chips. An
+        // early (Rev 4.x) A2000 has these chips and this memory split too,
+        // with a clock: the A2000 profile with `revision = "OCS"`, 512 KiB
+        // chip and 512 KiB slow RAM is that board.
         MachineModel::A500Ocs => {
             d.chipset = Chipset::Ocs;
         }
@@ -2024,6 +2258,20 @@ pub fn machine_profile_defaults(model: MachineModel) -> Config {
             d.cpu = CpuModel::M68EC020;
             d.cpu_clock_mhz = 14.18;
             d.gate_array = GateArray::GayleA1200;
+        }
+        // The A2000, as the B2000 Rev 6.x board most of them are: the A500
+        // Rev 6A chips (8372A Agnus + OCS 8362 Denise, pinned in the
+        // agnus/denise derivation below) with the board's 1 MiB of soldered
+        // RAM all chip RAM, so nothing at $C00000, and the OKI MSM6242
+        // clock on the motherboard. Its Gary is the A500's part and decodes
+        // the same map (GateArray::None is that decode), and its Zorro II
+        // slots are the autoconfig chain every profile already has, so the
+        // profile is the board's fitted parts and nothing else.
+        MachineModel::A2000 => {
+            d.chipset = Chipset::Ecs;
+            d.chip_ram_bytes = 1024 * 1024;
+            d.slow_ram_bytes = 0;
+            d.rtc_present = true;
         }
         // The A3000: ECS on a big-box board, a 25 MHz 68030 with a real MMU,
         // and Ramsey-04 in front of the motherboard DRAM. Gary, not Gayle, so
@@ -2104,12 +2352,13 @@ pub fn machine_profile_defaults(model: MachineModel) -> Config {
         // regardless of fitted chip RAM.
         MachineModel::A500Plus | MachineModel::A600 => AgnusRevision::Ecs8375,
         // The A500 Rev 6A keeps its pinned 8372A/OCS-Denise pairing (also
-        // the no-profile default machine's chips).
-        MachineModel::A500 => AgnusRevision::Ecs8372Rev4,
+        // the no-profile default machine's chips), and the A2000 Rev 6.x
+        // board carries the same two parts.
+        MachineModel::A500 | MachineModel::A2000 => AgnusRevision::Ecs8372Rev4,
         _ => default_agnus_revision(d.chipset, d.chip_ram_bytes),
     };
     d.denise_revision = match model {
-        MachineModel::A500 => DeniseRevision::Ocs,
+        MachineModel::A500 | MachineModel::A2000 => DeniseRevision::Ocs,
         _ => default_denise_revision(d.chipset),
     };
     // The FPU and on-chip caches are silicon: present whenever the CPU has
@@ -2173,7 +2422,7 @@ fn parse_agnus_revision(s: &str) -> Result<AgnusRevision> {
         "8375" | "8372B" => Ok(AgnusRevision::Ecs8375),
         "8374" | "ALICE" => Ok(AgnusRevision::AgaAlice),
         _ => Err(anyhow!(
-            "unknown chipset agnus {:?}: expected OCS / 8370 / 8371 / 8372 / 8372A / 8375 / 8374 / ALICE",
+            "unknown chipset agnus {:?}: expected OCS / 8370 / 8371 / 8372 / 8372A / 8372B / 8375 / 8374 / ALICE",
             s
         )),
     }
@@ -2302,13 +2551,18 @@ pub(crate) fn parse_size(s: &str, what: &str) -> Result<usize> {
         .parse()
         .with_context(|| format!("{} size {:?}: bad number", what, s))?;
     let unit = unit_str.trim().to_ascii_uppercase().replace("IB", "B");
-    let bytes = match unit.as_str() {
-        "" | "B" => n,
-        "K" | "KB" => n * 1024,
-        "M" | "MB" => n * 1024 * 1024,
-        "G" | "GB" => n * 1024 * 1024 * 1024,
+    let shift = match unit.as_str() {
+        "" | "B" => 0,
+        "K" | "KB" => 10,
+        "M" | "MB" => 20,
+        "G" | "GB" => 30,
         _ => bail!("{} size {:?}: unknown unit {:?}", what, s, unit_str),
     };
+    // A product that wrapped would pass every later check as a small size.
+    let bytes = n
+        .checked_mul(1 << shift)
+        .filter(|&bytes| usize::try_from(bytes).is_ok())
+        .with_context(|| format!("{} size {:?} is too large", what, s))?;
     if bytes % 4096 != 0 {
         bail!("{} size {} bytes must be a multiple of 4 KiB", what, bytes);
     }
@@ -2745,6 +2999,68 @@ fn parse_floppy_bridge(idx: usize, spec: &str, raw: &RawFloppyDrive) -> Result<F
     })
 }
 
+/// `[[tape]]` entries, by SCSI ID. A tape drive takes a whole ID: one that
+/// a `[scsi] unitN` image already holds, or that another `[[tape]]` names,
+/// is refused rather than left to whichever attaches last.
+pub(super) fn parse_tapes(
+    raw: &[RawTape],
+    units: &[Option<DriveImage>; 7],
+) -> Result<[Option<TapeCartridge>; 7]> {
+    let mut tapes: [Option<TapeCartridge>; 7] = Default::default();
+    for (index, entry) in raw.iter().enumerate() {
+        let unit = usize::from(entry.unit);
+        if unit >= tapes.len() {
+            bail!(
+                "tape[{index}] unit = {} is not a SCSI ID a drive can have (0-6; 7 is the \
+                 controller)",
+                entry.unit
+            );
+        }
+        let path = entry.path.trim();
+        if path.is_empty() {
+            bail!("tape[{index}] has no path; name the cartridge's directory or file");
+        }
+        if units[unit].is_some() {
+            bail!(
+                "tape[{index}] and [scsi] unit{unit} are both on SCSI ID {unit}; an ID holds \
+                 one device"
+            );
+        }
+        if tapes[unit].is_some() {
+            bail!("tape[{index}]: SCSI ID {unit} already has a tape drive");
+        }
+        let kind = match entry.kind.as_deref().map(str::trim) {
+            None => None,
+            Some(kind) if kind.eq_ignore_ascii_case("directory") => {
+                Some(crate::scsi::tape::Cartridge::Directory)
+            }
+            Some(kind) if kind.eq_ignore_ascii_case("file") => {
+                Some(crate::scsi::tape::Cartridge::File)
+            }
+            Some(other) => bail!(
+                "tape[{index}] kind = \"{other}\" is not a kind of cartridge (\"directory\" \
+                 or \"file\")"
+            ),
+        };
+        let capacity = match entry.capacity.as_deref() {
+            None => None,
+            Some(text) => match parse_size(text, "tape capacity")
+                .with_context(|| format!("tape[{index}]"))?
+            {
+                0 => bail!("tape[{index}] capacity is zero; leave it out for a tape with no end"),
+                bytes => Some(bytes as u64),
+            },
+        };
+        tapes[unit] = Some(TapeCartridge {
+            path: PathBuf::from(path),
+            write_protect: entry.write_protect.unwrap_or(false),
+            kind,
+            capacity,
+        });
+    }
+    Ok(tapes)
+}
+
 /// Parse `[[host_disk]]` entries and check they can all be honoured.
 ///
 /// Two things are refused here rather than at the point of use. A slot holds
@@ -2829,10 +3145,11 @@ pub(super) fn parse_host_disks(
         let taken = match attach {
             HostDiskAttach::IdeMaster => ide.master.is_some(),
             HostDiskAttach::IdeSlave => ide.slave.is_some(),
-            HostDiskAttach::Scsi(unit) => scsi
-                .units
-                .get(usize::from(unit))
-                .is_some_and(Option::is_some),
+            HostDiskAttach::Scsi(unit) => {
+                let unit = usize::from(unit);
+                scsi.units.get(unit).is_some_and(Option::is_some)
+                    || scsi.tapes.get(unit).is_some_and(Option::is_some)
+            }
             HostDiskAttach::LideMaster(ch) => lide.drives[usize::from(ch) * 2].is_some(),
             HostDiskAttach::LideSlave(ch) => lide.drives[usize::from(ch) * 2 + 1].is_some(),
             // Checked against `[pcmcia]` by `check_pcmcia_host_disks`.

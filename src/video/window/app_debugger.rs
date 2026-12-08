@@ -262,17 +262,11 @@ impl App {
             // neighbourhood; it is usually what you came to look at.
             panel.mem_addr = self.emu.machine.pc() & self.emu.machine.ui_addr_mask() & !0xF;
             self.debugger_panel = Some(panel);
-            self.emu.machine.ui_set_pc_history_enabled(true);
-            // Arm reverse debugging so the < Step / < Run controls work. A
-            // conservative interval keeps the per-snapshot serialize off the
-            // critical path; captures only accrue while the machine advances
-            // (Run / Step Frame inside the debugger), not while paused.
-            if !self.emu.time_travel_enabled() {
-                self.emu.enable_time_travel(
-                    crate::debugger::RR_DEFAULT_BUDGET_MB,
-                    DEBUGGER_REVERSE_INTERVAL_FRAMES,
-                );
-            }
+            // Hold the PC history for Recent PCs and the reverse ring so the
+            // < Step / < Run controls work. Captures only accrue while the
+            // machine advances (Run / Step Frame inside the debugger), not
+            // while paused.
+            self.sync_inspector_capture_holds();
         }
         self.egui_did_open_tool(ToolPanelKind::Debugger, shared_pause);
     }
@@ -302,15 +296,9 @@ impl App {
                 panel.push_output(line.clone());
             }
             self.console_panel = Some(panel);
-            self.emu.machine.ui_set_pc_history_enabled(true);
-            // Arm reverse debugging so the reverse commands work, exactly
+            // Hold the reverse ring so the reverse commands work, exactly
             // like opening the debugger window does.
-            if !self.emu.time_travel_enabled() {
-                self.emu.enable_time_travel(
-                    crate::debugger::RR_DEFAULT_BUDGET_MB,
-                    DEBUGGER_REVERSE_INTERVAL_FRAMES,
-                );
-            }
+            self.sync_inspector_capture_holds();
         }
         self.egui_did_open_tool(ToolPanelKind::Console, shared_pause);
     }
@@ -683,7 +671,7 @@ impl App {
                 ResourceKind::Copperlist => {
                     let bus = self.emu.bus();
                     let lines =
-                        crate::disasm::dump_copper_list(|a| bus.peek_word_any(a), r.address, 12)
+                        crate::disasm::dump_copper_list(|a| bus.peek_copper_word(a), r.address, 12)
                             .into_iter()
                             .map(|(addr, text)| format!("{addr:06X}: {text}"))
                             .collect();
@@ -1201,6 +1189,13 @@ impl App {
     /// the normal frame path nothing feeds back into the machine: toggling
     /// a layer while paused cannot perturb the emulation.
     pub(super) fn rerender_after_debug_view_change(&mut self) {
+        self.drain_recording_renders();
+        // Layer isolation affects the chipset picture only. Keep the native
+        // board's screen and its capture geometry while it drives the display.
+        if self.rtg_present_dims.is_some() {
+            self.request_redraw();
+            return;
+        }
         let visible_start_vpos = self.emu.bus().frame_visible_start_vpos();
         let h_shift = if self.hcenter {
             // Re-resolving the same frame through the latch is idempotent:
@@ -1213,6 +1208,10 @@ impl App {
         bitplane::render_display_only(self.emu.bus(), &mut self.fb);
         let geometry = self.emu.bus().frame_geometry();
         let canvas_scale = self.emu.bus().frame_canvas_scale();
+        // The integer window's native glass shows the isolated layers too.
+        let mut next_native_fb = std::mem::take(&mut self.native_recycle_fb);
+        let native = self.build_native_glass(h_shift, None, &mut next_native_fb);
+        self.take_native_glass(native, next_native_fb);
         let field_rows = post_process_rendered_field(
             &mut self.fb,
             geometry,
@@ -1934,7 +1933,6 @@ impl App {
                 value: event.value,
                 source: match event.source {
                     BeamWriteSource::Cpu => "cpu",
-                    BeamWriteSource::CpuCopperIrq => "irq",
                     BeamWriteSource::Copper => unreachable!("filtered above"),
                 },
                 copper_addr: None,
@@ -2413,8 +2411,9 @@ impl App {
                     .map(|sprite| {
                         let pos = base.sprpos[sprite];
                         let ctl = base.sprctl[sprite];
-                        let vstart = (pos >> 8) | ((ctl & 0x04) << 6);
-                        let vstop = (ctl >> 8) | ((ctl & 0x02) << 7);
+                        let v9 = bus.agnus.revision().sprite_v9();
+                        let vstart = crate::chipset::agnus::sprite_vstart_from_words(pos, ctl, v9);
+                        let vstop = crate::chipset::agnus::sprite_vstop_from_ctl(ctl, v9);
                         let hstart = ((pos & 0xFF) << 1) | (ctl & 0x01);
                         let attached = ctl & 0x80 != 0;
                         let mut dma_lines: Vec<&crate::bus::CapturedSpriteLine> = captured
@@ -2520,7 +2519,9 @@ impl App {
                     )));
                 }
                 let cbreaks = bus.ui_copper_breaks();
-                for (addr, text) in crate::disasm::dump_copper_list(read, start, 30) {
+                for (addr, text) in
+                    crate::disasm::dump_copper_list(|a| bus.peek_copper_word(a), start, 30)
+                {
                     let marker = if cbreaks.contains(&addr) { "*" } else { " " };
                     let line = format!("{marker}{addr:06X}  {text}");
                     lines.push(if !stopped && addr == anchor {

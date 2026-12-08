@@ -1,7 +1,7 @@
 // Video-slot tap: completed-field delivery, the live in-progress view, and
 // the card's drive of the parallel data pins.
 use super::*;
-use crate::videoslot::{BeamPos, FieldPixels, LiveField, VideoSlotDevice};
+use crate::videoslot::{BeamPos, FieldPixels, LiveField, RenderInputPool, VideoSlotDevice};
 use std::sync::{Arc, Mutex};
 
 const RED: u16 = 0x0F00;
@@ -43,6 +43,25 @@ struct Probe {
     /// Lines whose border colour a completed field is sampled at.
     sample_lines: Vec<u32>,
     wants_fields: bool,
+    /// Take the frame's render input and paint the field itself, as the
+    /// Toaster does on its own thread.
+    paints_itself: bool,
+    spent: RenderInputPool,
+}
+
+impl Probe {
+    fn note_field(&mut self, field: &FieldPixels<'_>) {
+        let samples = self
+            .sample_lines
+            .iter()
+            .map(|&v| field.rgb12_at_beam(v, PROBE_HPOS, 0))
+            .collect();
+        self.seen
+            .lock()
+            .unwrap()
+            .fields
+            .push((field.rows, field.visible_start_vpos, samples));
+    }
 }
 
 impl VideoSlotDevice for Probe {
@@ -55,16 +74,49 @@ impl VideoSlotDevice for Probe {
     }
 
     fn field_complete(&mut self, field: &FieldPixels<'_>, _at: BeamPos) {
-        let samples = self
-            .sample_lines
-            .iter()
-            .map(|&v| field.rgb12_at_beam(v, PROBE_HPOS, 0))
-            .collect();
-        self.seen
-            .lock()
-            .unwrap()
-            .fields
-            .push((field.rows, field.visible_start_vpos, samples));
+        self.note_field(field);
+    }
+
+    fn takes_render_input(&self) -> bool {
+        self.paints_itself
+    }
+
+    fn field_render_input(
+        &mut self,
+        mut input: Box<crate::video::bitplane::RenderInput>,
+        at: BeamPos,
+    ) {
+        let mut fb = Vec::new();
+        let mut scratch = Vec::new();
+        let wide = crate::video::bitplane::render_wide(
+            &mut input,
+            crate::videoslot::SLOT_FIRST_CCK,
+            crate::videoslot::SLOT_LINE_CCK,
+            usize::MAX,
+            &mut fb,
+            &mut scratch,
+        );
+        let field = FieldPixels {
+            pixels: &fb,
+            width: wide.stride,
+            rows: wide.rows,
+            visible_start_vpos: wide.visible_start_vpos,
+            first_cck: crate::videoslot::SLOT_FIRST_CCK,
+            canvas_scale: wide.canvas_scale,
+            long_frame: at.long_frame,
+            interlaced: wide.interlaced,
+            valid_rows: wide.rows,
+        };
+        self.note_field(&field);
+        input.release_shared_buffers();
+        self.spent.push(input);
+    }
+
+    fn take_spent_render_inputs(
+        &mut self,
+        pool: &mut Vec<Box<crate::video::bitplane::RenderInput>>,
+    ) {
+        pool.append(&mut self.spent);
     }
 
     fn parallel_read(&mut self, live: &mut LiveField<'_>, _ddrb: u8) -> Option<u8> {
@@ -83,11 +135,22 @@ impl VideoSlotDevice for Probe {
 }
 
 fn probe(bus: &mut Bus, sample_lines: Vec<u32>, wants_fields: bool) -> Arc<Mutex<Seen>> {
+    probe_with(bus, sample_lines, wants_fields, false)
+}
+
+fn probe_with(
+    bus: &mut Bus,
+    sample_lines: Vec<u32>,
+    wants_fields: bool,
+    paints_itself: bool,
+) -> Arc<Mutex<Seen>> {
     let seen = Arc::new(Mutex::new(Seen::default()));
     bus.attach_video_slot(Box::new(Probe {
         seen: Arc::clone(&seen),
         sample_lines,
         wants_fields,
+        paints_itself,
+        spent: Vec::new(),
     }));
     seen
 }
@@ -113,6 +176,41 @@ fn completed_fields_show_beam_timed_border_colours() {
     assert!(*rows > 0x100, "a full field was rendered: {rows} rows");
     assert!(*start < 0x50);
     assert_eq!(samples, &vec![Some(0), Some(RED), Some(GREEN)]);
+}
+
+#[test]
+fn a_card_painting_its_own_fields_sees_what_a_painted_field_shows() {
+    // The same beam-timed border colours, through the render input the
+    // bus hands a card that paints its fields itself, frame after frame
+    // (the second frame refills a bundle the card gave back).
+    let mut bus = empty_bus();
+    let seen = probe_with(&mut bus, vec![0x50, 0x70, 0xA0], true, true);
+    advance_to_next_frame(&mut bus);
+    seen.lock().unwrap().fields.clear();
+    for (first, second) in [(RED, GREEN), (GREEN, RED)] {
+        set_color0(&mut bus, 0);
+        advance_to(&mut bus, 0x60, 0x10);
+        set_color0(&mut bus, first);
+        advance_to(&mut bus, 0x90, 0x10);
+        set_color0(&mut bus, second);
+        advance_to_next_frame(&mut bus);
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.fields.len(), 2, "one field per wrap");
+    for (k, (first, second)) in [(RED, GREEN), (GREEN, RED)].into_iter().enumerate() {
+        let (rows, start, samples) = &seen.fields[k];
+        assert!(*rows > 0x100, "a full field was rendered: {rows} rows");
+        assert!(*start < 0x50);
+        assert_eq!(samples, &vec![Some(0), Some(first), Some(second)]);
+    }
+    // One bundle went round: the card gives it back, the bus refills it.
+    drop(seen);
+    assert!(bus.video_slot_inputs.is_empty());
+    let mut pool = Vec::new();
+    bus.video_slot_mut()
+        .unwrap()
+        .take_spent_render_inputs(&mut pool);
+    assert_eq!(pool.len(), 1);
 }
 
 #[test]
@@ -278,7 +376,58 @@ fn red_columns(row: &[u32]) -> Vec<usize> {
 /// starts further left and shows it.
 #[test]
 fn slot_canvas_shows_a_sprite_left_of_the_display_capture() {
+    sprite_left_of_the_display_capture(false);
+}
+
+/// The debugger's layer toggles hide layers on the host's display only:
+/// the card still sees the sprite.
+#[test]
+fn debugger_layer_toggles_do_not_reach_the_card() {
+    sprite_left_of_the_display_capture(true);
+
+    // A card that takes the render input gets it with every layer on,
+    // a reused bundle included.
+    struct Takes(Arc<Mutex<Vec<(u8, u8)>>>, RenderInputPool);
+    impl VideoSlotDevice for Takes {
+        fn name(&self) -> &'static str {
+            "takes"
+        }
+        fn takes_render_input(&self) -> bool {
+            true
+        }
+        fn field_render_input(
+            &mut self,
+            input: Box<crate::video::bitplane::RenderInput>,
+            _at: BeamPos,
+        ) {
+            self.0.lock().unwrap().push(input.debug_masks());
+            self.1.push(input);
+        }
+        fn take_spent_render_inputs(
+            &mut self,
+            into: &mut Vec<Box<crate::video::bitplane::RenderInput>>,
+        ) {
+            into.append(&mut self.1);
+        }
+    }
     let mut bus = empty_bus();
+    let masks = Arc::new(Mutex::new(Vec::new()));
+    bus.attach_video_slot(Box::new(Takes(Arc::clone(&masks), Vec::new())));
+    bus.ui_toggle_layer_sprite(0);
+    bus.ui_toggle_layer_plane(1);
+    for _ in 0..3 {
+        advance_to_next_frame(&mut bus);
+    }
+    let masks = masks.lock().unwrap();
+    assert!(masks.len() >= 2);
+    assert!(masks.iter().all(|&m| m == (0xFF, 0xFF)), "{masks:?}");
+}
+
+fn sprite_left_of_the_display_capture(sprite_hidden_in_debugger: bool) {
+    let mut bus = empty_bus();
+    if sprite_hidden_in_debugger {
+        bus.ui_toggle_layer_sprite(0);
+    }
     let rows = Arc::new(Mutex::new(Vec::new()));
     bus.attach_video_slot(Box::new(RowGrab {
         rows: Arc::clone(&rows),
@@ -409,6 +558,39 @@ fn fitting_a_card_captures_from_the_first_sprite_line() {
     assert_eq!(bus.frame_visible_start_vpos(), 0x1C);
 }
 
+/// The display start the beam advance works from clamps a display window
+/// opened above the capture at the capture's first line: the fixed
+/// deep-overscan line with the slot empty, the first sprite DMA line of the
+/// video standard with a card fitted.
+#[test]
+fn display_start_clamps_at_the_capture_start_with_and_without_a_card() {
+    let mut bus = empty_bus();
+    // A display window opening at line $10, above every capture start.
+    assert!(!bus.custom_write(0x08E, 2, 0x1081));
+    assert!(!bus.custom_write(0x090, 2, 0x2CC1));
+    assert_eq!(bus.display_start_vpos_for_current_control(), 0x1C);
+
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    bus.attach_video_slot(Box::new(RowGrab {
+        rows: Arc::clone(&rows),
+        vpos: 0x1A,
+    }));
+    bus.set_video_standard(crate::chipset::agnus::VideoStandard::Pal);
+    assert_eq!(bus.display_start_vpos_for_current_control(), 0x19);
+    bus.set_video_standard(crate::chipset::agnus::VideoStandard::Ntsc);
+    assert_eq!(bus.display_start_vpos_for_current_control(), 0x14);
+
+    // A window opening inside the capture starts the display on its own
+    // line either way.
+    assert!(!bus.custom_write(0x08E, 2, 0x2481));
+    assert_eq!(bus.display_start_vpos_for_current_control(), 0x24);
+    bus.detach_video_slot();
+    assert_eq!(bus.display_start_vpos_for_current_control(), 0x24);
+
+    assert!(!bus.custom_write(0x08E, 2, 0x1081));
+    assert_eq!(bus.display_start_vpos_for_current_control(), 0x1C);
+}
+
 /// A card answering a parallel read sees the beam's own line of the field
 /// in progress, rendered on its own: the line header sprite and a colour
 /// written earlier on that line are there, as in a completed field.
@@ -527,6 +709,67 @@ fn a_loaded_state_takes_its_sync_from_the_live_card() {
     assert_eq!(vhposr(&mut restored), a, "ERSY set, no sync: frozen");
 }
 
+/// A card with one byte of emulated state, which it drives onto the
+/// parallel pins.
+struct StatefulCard(u8);
+
+impl VideoSlotDevice for StatefulCard {
+    fn name(&self) -> &'static str {
+        "stateful"
+    }
+    fn wants_completed_fields(&self) -> bool {
+        false
+    }
+    fn parallel_read(&mut self, _live: &mut LiveField<'_>, _ddrb: u8) -> Option<u8> {
+        Some(self.0)
+    }
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(vec![self.0])
+    }
+    fn load_state(&mut self, state: Option<&[u8]>) {
+        self.0 = state.map_or(0, |s| s[0]);
+    }
+}
+
+/// A save state carries the fitted card's emulated state, in both of the
+/// encodings a machine is written in, and a load hands it to the
+/// session's own card: what the guest reads from the card after a load
+/// is what it read when the state was saved.
+#[test]
+fn a_cards_state_is_saved_and_handed_to_the_live_card_on_load() {
+    let mut saved = empty_bus();
+    saved.attach_video_slot(Box::new(StatefulCard(0x5A)));
+    saved.cia_a.write(REG_DDRB, 0x00);
+    assert_eq!(saved.cia_a_read(0xBFE101, 1) as u8, 0x5A);
+    let file = rmp_serde::to_vec_named(&saved).unwrap();
+    let snapshot = bincode::serialize(&saved).unwrap();
+    let loads: [Box<dyn Fn() -> Bus>; 2] = [
+        Box::new(|| rmp_serde::from_slice(&file).unwrap()),
+        Box::new(|| bincode::deserialize(&snapshot).unwrap()),
+    ];
+    for load in loads {
+        // The session's card has moved on since.
+        let mut live = empty_bus();
+        live.attach_video_slot(Box::new(StatefulCard(0xC3)));
+        let mut restored = load();
+        restored.adopt_host_resources(&mut live).unwrap();
+        assert_eq!(restored.cia_a_read(0xBFE101, 1) as u8, 0x5A);
+        // And a session without a card stays without one.
+        let mut restored = load();
+        restored.adopt_host_resources(&mut empty_bus()).unwrap();
+        assert!(restored.video_slot().is_none());
+    }
+
+    // A state saved without a card puts a fitted one back as at power-on.
+    let bare = rmp_serde::to_vec_named(&empty_bus()).unwrap();
+    let mut live = empty_bus();
+    live.attach_video_slot(Box::new(StatefulCard(0xC3)));
+    let mut restored: Bus = rmp_serde::from_slice(&bare).unwrap();
+    restored.adopt_host_resources(&mut live).unwrap();
+    restored.cia_a.write(REG_DDRB, 0x00);
+    assert_eq!(restored.cia_a_read(0xBFE101, 1) as u8, 0x00);
+}
+
 /// Reads one sample per parallel read: the beam line at `hpos`, or with
 /// `line` set, that line the beam has passed.
 struct LineProbe {
@@ -598,6 +841,21 @@ fn a_passed_line_is_not_repainted_by_later_writes() {
     advance_to(&mut bus, 0x80, 0xA0);
     let _ = bus.cia_a_read(0xBFE101, 1);
     assert_eq!(seen.lock().unwrap()[0], Some(RED), "line $60 finished red");
+}
+
+/// Below the last captured line there is no picture to render. A card
+/// read there gets none, whatever the guest wrote on that line.
+#[test]
+fn a_read_below_the_capture_has_no_picture() {
+    let mut bus = empty_bus();
+    let seen = line_probe(&mut bus, None, 0x80);
+    advance_to_next_frame(&mut bus);
+    let last = bus.agnus.current_frame_lines() - 1;
+    advance_to(&mut bus, last, 0x40);
+    assert!(!bus.custom_write(0x100, 2, 0x1200));
+    advance_to(&mut bus, last, 0x90);
+    let _ = bus.cia_a_read(0xBFE101, 1);
+    assert_eq!(*seen.lock().unwrap(), vec![None]);
 }
 
 /// After a reset the frame count starts again, so a read can land on the

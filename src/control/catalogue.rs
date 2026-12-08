@@ -239,7 +239,7 @@ fn build() -> Vec<ToolDef> {
             "status",
             "Report the emulation state: `state` (paused/running), `pc`, `frame`, `vpos`, \
              `hpos`, `cck` (colour clocks), `seconds` (emulated), `retired_instructions`, \
-             `cpu`, `paced`/`warp`, `tt_armed` (reverse execution available), \
+             `cpu`, `paced`/`warp`, `tt_armed` (reverse history recording), \
              `double_faulted`, host counters (`host_busy_ms`, `pacer_slips`, audio lead \
              and underruns), and `jit_mhz` (measured throughput in equivalent MHz, including CPU bursts, under `[cpu] speed = \
              \"fastest\"`, null at a fixed clock). Cheap and side-effect free; call it to \
@@ -415,16 +415,19 @@ fn build() -> Vec<ToolDef> {
         entry(
             "reverse_step",
             "Step backward `n` instructions (default 1) through the recorded timeline. \
-             Needs time travel armed (`tt_armed` in status). Returns a stop event with \
-             reason `reverse` at the new position, or fails with error -32006 when the \
-             step runs past the retained history.",
+             History records from the session's first reverse, step, break.add or \
+             pc_history call (reverse_anchor starts it without moving the machine). \
+             Returns a stop event with reason `reverse` at the new position, or fails \
+             with error -32006 when the step runs past the retained history, as it does \
+             when nothing was recorded before this call.",
             object(vec![("n", int("Instructions to step back", Some(1), None))], &[]),
             json!({"n": 1}),
         ),
         entry(
             "reverse_frame",
-            "Step backward one video frame through the recorded timeline (time travel \
-             must be armed).",
+            "Step backward one video frame through the recorded timeline (history \
+             records from the session's first reverse, step, break.add or pc_history \
+             call).",
             no_params(),
             json!({}),
         ),
@@ -454,7 +457,8 @@ fn build() -> Vec<ToolDef> {
              the recorded history. Returns `outcome` (found, never_written or \
              beyond_history), the write as `record` (addr, old, new, pc, pos, cck, frame) \
              when found, and `position`, where the machine was left: at the write when \
-             found. Time travel must be armed.",
+             found. History records from the session's first reverse, step, break.add or \
+             pc_history call.",
             object(vec![("addr", addr("Memory address to trace"))], &["addr"]),
             json!({"addr": "0x20000"}),
         ),
@@ -754,12 +758,16 @@ fn build() -> Vec<ToolDef> {
         entry(
             "copper.list",
             "Disassemble up to `max` Copper instructions (default 32, at most 256) from \
-             `addr` (default: the Copper's current program counter): MOVE, WAIT, SKIP, \
-             with register names and beam positions decoded. `trace` annotates instructions \
+             `addr` (default: four instructions before the Copper's current program \
+             counter, whose entry has `cursor` set): MOVE, WAIT, SKIP, with register \
+             names and beam positions decoded. `trace` annotates instructions \
              with the exact execution slot in the last full Frame Analyzer trace.",
             object(
                 vec![
-                    ("addr", addr("Copper list address (default: current Copper PC)")),
+                    (
+                        "addr",
+                        addr("Copper list address (default: four instructions before the Copper PC)"),
+                    ),
                     ("resource", string("Registered Copperlist resource name")),
                     ("max", uint("Instructions to list", Some(1), Some(256))),
                     ("trace", boolean("Include last-frame execution positions")),
@@ -771,7 +779,10 @@ fn build() -> Vec<ToolDef> {
         entry(
             "pc_history",
             "Return the most recently executed instruction addresses (newest last), the \
-             trail that led to the current PC.",
+             trail that led to the current PC. The history records from the session's \
+             first reverse, step, break.add or pc_history call (or from when the \
+             window's debugger or console started it), so a first call before any of \
+             those returns an empty list.",
             no_params(),
             json!({}),
         ),
@@ -1789,6 +1800,65 @@ fn build() -> Vec<ToolDef> {
             ),
             json!({"x": 0, "y": 0, "w": 64, "h": 32}),
         ),
+        entry(
+            "toaster.status",
+            "Report the Video Toaster card in the video slot: the sources on the Program \
+             bus (`program.a`, `program.b`), the fader between them (`program.fader`, 0 \
+             all A to 255 all B, moved by the T-bar and AUTO) and how it mixes \
+             (`program.mode`), the `preview` source, the framestore's input, the matte, \
+             each video input (its host folder, files, pinned file and what is playing), \
+             the card's host folder (`media_root`) and any recording. Sources read Input \
+             1-4, DV1/DV2 (the framestores), Matte, Amiga. Fails without a card.",
+            no_params(),
+            json!({}),
+        ),
+        entry(
+            "toaster.capture",
+            "Save the Toaster's Program and/or Preview output as PNG, in square pixels \
+             (640 x 480). `output` is program, preview or both (default both); with both, \
+             `-program` and `-preview` are added to the file name. Without `path` the \
+             files go to the screenshots folder. Fails before the switcher has started.",
+            object(
+                vec![
+                    ("output", enumeration("Which output", &["program", "preview", "both"])),
+                    ("path", string("Host path for the PNG")),
+                ],
+                &[],
+            ),
+            json!({"output": "program"}),
+        ),
+        entry(
+            "toaster.record",
+            "Start or stop recording a Toaster output to an AVI, or report whether one \
+             is recording (`action` start|stop|status, default status). `output` is \
+             program (default) or preview. Without `path` a start records to a new, \
+             time-stamped file in the card's Output folder. Recording keeps every frame \
+             the card produces, whatever the host's speed.",
+            object(
+                vec![
+                    ("action", enumeration("What to do", &["start", "stop", "status"])),
+                    ("output", enumeration("Which output", &["program", "preview"])),
+                    ("path", string("Host path of the .avi to record (start only)")),
+                ],
+                &[],
+            ),
+            json!({"action": "start"}),
+        ),
+        entry(
+            "toaster.input",
+            "Hold Toaster video input `input` (1-4) to one host file (`file`: a still or \
+             a video ffmpeg can play), instead of the files in its Input folder; `file` \
+             null or absent goes back to the folder. Takes effect within about 1.5 s. \
+             Returns every input's state.",
+            object(
+                vec![
+                    ("input", int("Video input, 1-4", Some(1), Some(4))),
+                    ("file", string("Host path of a picture or video; omit for the folder")),
+                ],
+                &["input"],
+            ),
+            json!({"input": 1, "file": "/tmp/bars.png"}),
+        ),
     ];
     entries
         .into_iter()
@@ -1900,6 +1970,20 @@ mod tests {
             .filter(|m| find_method(m).is_none())
             .collect();
         assert!(missing.is_empty(), "methods without a tool: {missing:?}");
+    }
+
+    #[test]
+    fn copper_list_describes_where_the_default_listing_starts() {
+        // The listing backs up four instructions from the Copper PC and
+        // flags the current one; a client told it starts at the PC would
+        // take the first entry for the instruction about to run.
+        let def = find_method("copper.list").expect("copper.list is catalogued");
+        assert!(def.description.contains("four instructions before"));
+        assert!(def.description.contains("`cursor`"));
+        let addr = def.schema["properties"]["addr"]["description"]
+            .as_str()
+            .expect("addr has a description");
+        assert!(addr.contains("four instructions before"), "{addr}");
     }
 
     #[test]

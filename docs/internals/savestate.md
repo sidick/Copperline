@@ -30,8 +30,8 @@ What is captured:
 
 | Component | Contents |
 |---|---|
-| `CpuCore` | registers, SR flags, prefetch queue, pending interrupt/stop state, MMU/CACR state, cycle-timing configuration, `cpu_type` and address mask |
-| `MachineRuntimeState` | the `M68kMachine` fields outside the core: `last_cacr`, `sync_cck_on`, `cpu_clocks_per_cck`, `cpu_clock_carry`, and `jit_window_bank` (the fast-RAM bank the JIT fastmem window covers while code runs outside fast RAM; it decides which fast-RAM accesses allocate cache lines, and saves without it read `None`) |
+| `CpuCore` | registers, SR flags, prefetch queue, pending interrupt/stop state, MMU/CACR state including resident 68030 and 68040/68060 ATC entries, cycle-timing configuration, `cpu_type` and address mask |
+| `MachineRuntimeState` | the `M68kMachine` fields outside the core: `last_cacr`, `sync_cck_on`, `cpu_clocks_per_cck`, `cpu_clock_carry`, `stop_poll_phase`, `jit_window_bank` (the fast-RAM bank the JIT fastmem window covers while code runs outside fast RAM; it decides which fast-RAM accesses allocate cache lines, and saves without it read `None`), and the live CPU interrupt-sampling latches (`sampled_irq_level`, `ipl_sample_held`, `ipl_latched_level`) |
 | `icache` / `dcache` | the CPU cache models (`Option<Box<CpuCache>>`, `None` when absent or opted out). When the state carries `None`, load keeps the running machine's cache model, if it has one, and re-derives its enable and freeze bits from the restored CACR |
 | `Bus` | chip, slow, motherboard, and accelerator RAM, ROM and extended ROM, Zorro boards (including their RAM), both CIAs, RTC, Agnus/Copper/Denise/Paula/blitter state, floppy controller with in-memory disk images, Gayle IDE and its PCMCIA card (an SRAM card's contents included), A2091 SCSI, Akiko/CDTV with NVRAM, beam-event capture buffers, DMA pointers, interrupt latches, and the bus-arbitration counters |
 
@@ -45,15 +45,24 @@ Deliberately excluded, with the mechanism in parentheses:
   uninterrupted. A sink with a live connection (a host serial port) is
   told of the timeline jump, drops what it had queued from the abandoned
   one, and is handed the restored CIA-B `/DTR`/`/RTS` and SERPER rate. The
-  same call carries over the parallel-port device, Paula's capture and
-  scope taps, the CCP bus-event queue and CD command trace, and the floppy
-  drive-speed setting. It first reattaches any A2065 network backend and
-  reacquires saved host disks, so a failure there leaves the running
-  machine untouched.
-- **Host preferences**: Paula's output volume, channel mode, stereo
-  separation, and filter override (`#[serde(skip)]`; volume and
-  separation default to full scale, so a Paula decoded on its own is
-  neither muted nor mono). `Bus::adopt_host_resources` copies them from
+  same call carries over the parallel-port device, the Video Flyer board's
+  `FlyerLink` to the Toaster card, the CDTV bookmark RAM's backing file
+  (`adopt_bookmark_file_from`), Paula's capture and scope taps, the CCP
+  bus-event queue and CD command trace, the floppy drive-speed setting, and
+  the `keep_ram_addresses` allocation-preservation policy used by libretro
+  memory maps. It first reattaches any A2065 network backend and reacquires
+  saved host disks, so a failure there leaves the running machine untouched.
+- **The video-slot card as an object**: the session's card (its compose
+  thread, outputs and input files) stays with the session, like the
+  parallel peripheral. What the card holds is not excluded: the bus
+  writes `VideoSlotDevice::save_state` in the card's place and the same
+  call hands a loaded state's bytes to the live card (`load_state`), or
+  resets it to power-on when the state carries none. See
+  [the video-slot tap](video.md).
+- **Host preferences**: Paula's output volume, video-slot audio volume
+  (`video_slot_volume`), channel mode, stereo separation, and filter override
+  (`#[serde(skip)]`; volume, video-slot gain, and separation default to full
+  scale, so a Paula decoded on its own is neither muted nor mono). `Bus::adopt_host_resources` copies them from
   the live Paula onto the restored one, so no restore changes them: not a
   state load, a rewind, a run-ahead rewind, or a netplay rollback. Being
   outside the payload also keeps them out of netplay's checkpoint
@@ -155,6 +164,45 @@ deliberately *not* fingerprinted, but missing storage is still caught on
 load: HDF/CD images reopen by path and fail the load cleanly if absent
 (see below).
 
+(built-in-board-firmware)=
+### Built-in board firmware
+
+Most board ROMs travel in the state with their board, because the board
+keeps the bytes in a serialized field: the A2091, A4091, LIDE and SF2000
+boot ROMs, the CD32 FMV cartridge ROM, the HRTMon cartridge bank, the
+services board's window image (which holds the `[[filesys]]` handler), and
+the uaelib trap page. A few boards instead serve firmware compiled into the
+binary, listed by `zorro_device::BuiltinRom`: the copperhf boot ROM that
+`copperhf.device` runs from in place, and, for the bundled plugin boards,
+the HostSocket boot ROM and the HostSocket and zz9k plugin modules (whose
+linear memory the state replays). The state carries the board's registers
+and the guest memory initialised from that code, but a load maps whatever
+bytes the loading build embeds, so a state is only sound against the
+firmware it was saved with: a Kickstart 3.1 A1200 state saved while
+booting from a copperhf drive under 1.1.0 hangs at an empty Workbench
+screen in 1.2.0, whose copperhf ROM is 5,416 bytes instead of 5,260.
+
+`M68kMachine::write_chunks` therefore writes a `BROM` chunk
+(`savestate/board_rom.rs`) recording the id, length and SHA-256 of each
+piece of built-in firmware the machine's boards map
+(`BoardDevice::builtin_roms`). The writer puts the chunk before the `Bus`
+chunks, and a load compares each record with this build's bytes as soon as
+it is read: any difference refuses the load, naming the firmware and its
+board and saying to boot afresh, with the live machine untouched. In the
+order Copperline writes, that happens before any board is rebuilt. The
+reader accepts chunks in any order, though, so a rewritten file that puts
+`ZORR` ahead of `BROM` has its boards rebuilt first (a bundled plugin board
+instantiates this build's module and restores its linear memory into it).
+A mismatch there is still refused before the machine is touched, but a
+board whose restore fails outright reports its own error rather than the
+firmware diagnostic. A record for firmware this build does not embed is
+logged and left to the board's own chunk. A state without the chunk
+(written by 1.2.0 or earlier) loads unchecked, as it always did, and the
+load logs a warning naming the built-in firmware its boards map. A board
+added later that serves embedded bytes must be listed in `BuiltinRom` and
+returned by `BoardDevice::builtin_roms`, whose match names every board for
+that reason.
+
 ### File-backed images
 
 Hard-drive and CD backends store enough metadata to reopen their backing
@@ -162,11 +210,12 @@ files during deserialization. Missing or moved images cause a load-time error:
 
 - `HardDriveImage` (shared by IDE, SCSI, and copperhf) serializes as
   `HardDriveImageState { path, memory, total_sectors, rdb_overlay,
-  overlay_write_warned, scsi_bus, host_device, session, chd_overlay }`. A
-  file-backed image stores `memory: None` and reopens `path` read/write on
-  load; an in-memory directory-built volume stores the whole image in
-  `memory`, so writes it holds only in memory survive the round trip. The
-  synthesized-RDB overlay for bare hardfiles is embedded either way.
+  overlay_write_warned, scsi_bus, host_device, session, chd_overlay,
+  fault }`. A file-backed image stores `memory: None` and reopens `path`
+  read/write on load; an in-memory directory-built volume stores the whole
+  image in `memory`, so writes it holds only in memory survive the round trip.
+  The synthesized-RDB overlay for bare hardfiles and any installed
+  `disk.fault.*` policy state (`fault`) are embedded either way.
   Consequence: HDF *file contents* are not part of the state -- guest
   writes made after the snapshot are still visible after restoring.
 - A CHD hard-disk image (`harddrive/chd.rs`) is the exception: it reopens
@@ -183,10 +232,25 @@ files during deserialization. Missing or moved images cause a load-time error:
   sectors and a digest of its base image in `session`. The base itself is
   not in the state and must already be loaded in the same process, so such
   a state restores only there.
-- `CdImageState::Bin { sources, tracks, extents, total_sectors }` stores
-  the source descriptions needed to reopen BIN/WAVE/MP3, ISO, and NRG data.
-  `CdImageState::Chd { path }` stores the CHD path and rebuilds the CHD
-  backend on load. Both reopen media read-only.
+- `CdImageState::Bin { sources, tracks, extents, total_sectors, fault,
+  subcode }` stores the source descriptions and optional `.sub` subcode path
+  needed to reopen BIN/WAVE/MP3, ISO, and NRG data, plus any installed
+  `disk.fault.*` state. `CdImageState::Chd { path, fault }` stores the CHD
+  path and fault state and rebuilds the CHD backend on load.
+  `CdImageState::Host { drive, toc, fingerprint, released, tracks,
+  total_sectors, fault }` names a host optical drive (`src/cdrom/host.rs`);
+  on load it reopens the drive and fails unless the disc in it has the
+  recorded table of contents and volume-descriptor fingerprint, except for
+  a drive the machine had let go (`released`: its emulated tray open),
+  which is opened and checked only when the guest reads it again. All three
+  reopen media read-only.
+- A SCSI tape drive (`src/scsi/tape.rs`) serializes as `TapeState { path,
+  cartridge, names, write_protected, capacity, loaded, block_len,
+  last_block_len, file, offset, buffered_mode, sense }`. On load it reopens
+  the cartridge at `path` (single file or directory) as currently present on
+  the host and reconciles the saved head position against the cartridge's
+  files, warning and clamping to the nearest valid position if the cartridge
+  changed externally.
 - A physical disk stores its identifier, fingerprint, and write-access
   setting in `host_device`. Deserialization creates a pending device;
   the host-disk reopen path then checks its identity and access rules.
@@ -197,6 +261,30 @@ Floppy images need no special handling: `FloppyImage` keeps its data
 in memory (`FloppyImageData::StandardAdf(Vec<u8>)` or per-track
 structures), so inserted disks travel inside the state, unsaved track
 writes included.
+
+### Host bindings a state carries
+
+Reopening by path means a state file names host resources, and a load opens
+what it names: hard-drive, CD, SCSI tape cartridge, and file-backed floppy
+image paths (a file-backed floppy writes the guest's changes back to its
+path), each `[[filesys]]` mount's `MountSpec` (path and `readonly`), a
+WebAssembly board's module path and manifest (capabilities, network backend,
+resource files), and an A2065's `NetConfig`. Only the `uaelib` host file root
+is carried over from the running session instead. State files are therefore
+trusted like configuration files (`SECURITY.md`).
+
+`hostbind` keeps a process-wide set of the host resources the configuration,
+command line or UI opened, recorded where each is opened
+(`HardDriveImage::open_inner` and `open_device`, `cdrom::Source::open` and
+`CdImage::load_chd`, `ScsiTape` via `hostbind::Kind::Tape`, `FloppyImage`
+with a file backing, `FilesysBoard::set_mounts`, `WasmBoard::from_file`,
+`A2065::new`). The
+restore paths ask it about each resource a state names -- during
+deserialization for images and plugins, in `Bus::adopt_host_resources` for
+floppies and mounts -- and log one warning per resource the session had not
+opened. The kind of access is part of the identity, so a directory the
+session mounted read-only does not cover a state that mounts it writable.
+The check does not refuse the load.
 
 ## File format
 
@@ -263,7 +351,9 @@ the chunk directory of a file without restoring anything; it inflates the
 body to walk it, checking the framing and end marker as a load does.
 `savestate::machine_body_offset` gives the offset of the zlib stream in a
 file's bytes, for comparing the machine of two files regardless of their
-metadata.
+metadata. `tools/compare-states.py` makes that comparison from the command
+line, and compares the clear-text chunks as well, apart from the time the
+state was saved.
 
 The zlib stream holds the chunks `M68kMachine::write_chunks` produces, in
 this order (the `Bus` chunks follow the order of their fields in `Bus`,
@@ -281,6 +371,7 @@ before it arrived complete.
 | `CPU ` | value | `CpuCore` |
 | `MACH` | value | `MachineRuntimeState` |
 | `ICAC`, `DCAC` | value | `Option<Box<CpuCache>>`, `nil` when absent |
+| `BROM` | value, optional | `board_rom::BoardRoms`: the id, length and SHA-256 of each piece of [built-in board firmware](#built-in-board-firmware) the machine maps; absent from states written before it existed, which load unchecked |
 | `MEM ` | bus fields | `mem` (chip/slow/motherboard/accelerator RAM, ROMs, WCS, and the Zorro autoconfig chain with its RAM boards), `ram_init` |
 | `CIAA`, `CIAB` | bus fields | `cia_a`, `cia_b` |
 | `PAUL` | bus fields | `paula` |
@@ -297,15 +388,15 @@ before it arrived complete.
 | `CART` | bus fields | `cartridge` |
 | `AKIK` | bus fields | `akiko` |
 | `CDTV` | bus fields | `cdtv` |
-| `ZORR` | bus fields | `devices` (every `BoardDevice`) |
+| `ZORR` | bus fields | `devices` (including in-flight A4091 SCRIPTS transfers and the queued buffers and byte offset of WebAssembly DMA) and `buster` (revision, owner, registrations, fairness and outstanding waits) |
 | `KEYB` | bus fields | `keyboard` (the 6500/1 MCU model) |
 | `INPT` | bus fields | `input` (controller ports) |
 | `BUS ` | bus rest | every other `Bus` field: DMA arbitration, interrupt latches, beam-event capture, presentation windows, diagnostics |
 
 The chunks for optional hardware (`GAYL`, `PCMC`, `MOBO`, `UAEL`, `CART`,
 `AKIK`, `CDTV`) hold only `Option` fields and are not required: a state
-without one loads with that hardware absent. Apart from `META`, a state
-missing any other chunk is refused with a message naming it.
+without one loads with that hardware absent. Apart from `META` and `BROM`,
+a state missing any other chunk is refused with a message naming it.
 
 `Bus` keeps a single derived `Serialize`/`Deserialize`; the split is done
 by two serde adapters in `savestate/split.rs`. `BusSplitter` is a
@@ -375,11 +466,37 @@ current build; there is no reader for them.
 In-process snapshots do not use this container. `M68kMachine::write_state`
 writes the same five components as unframed positional bincode for the
 reverse-debugging ring and run-ahead (`emulator.rs`), where speed matters
-and only the build that wrote a blob ever reads it. Netplay rollback
+and only the build that wrote a blob ever reads it. Memory buffers (chip,
+slow, motherboard and accelerator RAM, the ROMs, Zorro board RAM, the
+frame's chip RAM copies, the RTG boards' VRAM, the A2065's and CD32 FMV
+cartridge's RAM, the Flyer's SRAM and DRAM) are serialized with
+`bytes_serde`, which writes them with `serialize_bytes`: bincode then
+copies each in one go instead of a call per byte. That matters for the
+ring a control client arms (a snapshot every five frames): an A4000 with
+its 64 MB Z3660 VRAM, 18 MB of RAM and a Flyer spent most of its host
+time serializing byte by byte. The snapshot buffer is allocated at the
+last snapshot's size, so a capture is one pass of copying rather than a
+chain of reallocations. The encoding is the one
+serde's `Vec<u8>` had (bincode: a length and the bytes; the file dialect:
+`bin`, or an empty array when empty), so blobs and files read back
+either way. Netplay rollback
 checkpoints use `write_rollback_state`, which prefixes the same blob with
-the rollback latches file states omit (the Bus rollback state and the
-CPU's sampled interrupt level). `write_chunks` is the file-format twin;
-all of them go through the same `adopt_state` tail on restore.
+the rollback latches (the Bus rollback state and the CPU's sampled
+interrupt level). `write_chunks` is the file-format twin; all of them go
+through the same `adopt_state` tail on restore.
+
+A file state carries the CPU's interrupt sample too (`sampled_irq_level`,
+`ipl_sample_held`, and `ipl_latched_level` in `MachineRuntimeState`) and the
+last value driven on the chip data bus (`Bus::data_bus`): both are live at the
+instruction boundary a state is taken on, where the next boundary compares the
+live interrupt level against the sample and an open-bus read returns the bus
+value. A JIT machine keeps no sample of its own (the batch path takes the
+live level), so it writes the level a sample taken at the save would latch,
+which is what a precise core resuming the state needs. States written
+before these fields existed resume with the reset values. The Bus rollback state's presentation fields stay out of file
+states, which block rendering of the partly reconstructed field instead.
+`DeviceClock::realtime_enabled` is host policy and is never read from a
+state.
 
 (versioning)=
 ## Versioning
@@ -402,14 +519,36 @@ Three things are versioned, at three rates:
   reordered fields, and widened integers. Unknown chunks are skipped, so a
   build may add a chunk without invalidating its states for older builds.
 
-CIA-A and CIA-B chunks are version 2; other chunks remain version 1.
+The CIA-A and CIA-B chunks are version 3, and the ZORR and FLOP chunks are
+version 2.
+Loading a version 1
+ZORR chunk selects the earlier machine without expansion arbitration.
+An older CPU chunk without a 68040/68060 ATC field starts with an empty
+translation cache.
 The CIA migration replaces the old active-low PB pulse fields with explicit
 active-high pulse fields. In pulse mode it preserves the saved physical pin
 level on load, then lets an inherited high expire on the next E edge under
 the corrected output model. Toggle output latches retain their saved values.
 States saved by intermediate, unreleased timing prototypes at CIA version 1
 cannot be distinguished from released version-1 states; recreate those
-investigation checkpoints. `chunk::MIGRATIONS` registers both CIA upgrades.
+investigation checkpoints.
+The version 3 CIA migration splits the serial input shift register out of
+SDR. Version 2 shifted input bits straight into SDR, so a state saved
+mid-byte holds the bits received so far under the low bits of the previous
+byte, whose high bits are lost. The migration moves the saved value into
+the shift register, so the byte completes as it would have, and leaves SDR
+showing the saved value until the eighth edge loads the whole byte. A guest
+polling SDR therefore sees nothing it could not already read at the save
+point. `chunk::MIGRATIONS` registers the CIA upgrades from both earlier
+versions.
+
+The FLOP chunk is version 2. Version 1 cached a track with no recording,
+such as a cylinder past the end of a short image or an unformatted slot of
+an extended ADF, as no revolutions at all, where version 2 turns noise
+under the head. The migration drops the cached track of any drive that has
+an image and an empty cache, so the next tick fetches the track again and
+builds the noise; the cache is derived from the inserted image, so nothing
+is lost.
 
 The rule for a change to a serialized struct is therefore:
 
@@ -627,10 +766,10 @@ The same host boundary as save states applies, plus the requirement that
   when `--rtc-time` already makes the clock deterministic.
 - Directory-backed (host-folder) filesystems stamp guest-visible host
   datestamps with no fixed-time override -- avoid for reverse replay.
-- HDF and CD images reopen by path and are externally mutable, so a guest
-  write to an HDF after a snapshot is not rolled back by restoring it.
-  Floppy contents and a CHD hard disk's write overlay are in the state and
-  safe.
+- HDF, CD, and SCSI tape cartridge paths reopen from the host and are
+  externally mutable, so a guest write to an HDF or tape cartridge after a
+  snapshot is not rolled back by restoring it. Floppy contents and a CHD
+  hard disk's write overlay are in the state and safe.
 - Physical media and live network, serial, MIDI, or sampler input cannot
   be reproduced from the snapshot alone.
 - Host clipboard sharing (`[clipboard] share`) injects host text when a

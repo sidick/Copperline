@@ -28,7 +28,7 @@
 //! transfer windows in [`crate::clipboard`].
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -71,6 +71,18 @@ const MOUNT_KIND_OFFSET: usize = MOUNT_ENTRY_SIZE - 1;
 /// Maximum host mounts (units), and the divisor for each unit's fixed
 /// board-window lock-pool slice.
 pub const MOUNT_MAX_COUNT: usize = 8;
+
+/// Most files one mount keeps open at once. Each is a host descriptor, and
+/// those are a process-wide resource the emulator also needs for its own
+/// images, save states and sockets; a guest that leaks handles must run out
+/// of its own allowance first. Far above what AmigaDOS software holds open
+/// (a handle costs the guest a FileHandle and a buffer of its own RAM).
+const MAX_OPEN_FILES: usize = 96;
+
+/// Most unfinished ExAll() scans one mount remembers. A scan the caller
+/// abandons without ExAllEnd() (which only exists from V39) is never
+/// finished, so the oldest is forgotten when a new one would exceed this.
+const MAX_EXALL_SCANS: usize = 32;
 /// Longest AmigaDOS volume label: a DosList BSTR holds 30 bytes.
 pub const VOLUME_NAME_MAX: usize = 30;
 
@@ -147,10 +159,15 @@ const REG_ARG: u32 = 0x30;
 /// so it cannot race.
 const DIAG_DOORBELL: u32 = 0x7E00;
 
-/// 'CLFS' -- our own id_DiskType, honest about not being an FFS at all.
-/// (The UAE filesys reports 'DOS\1' here instead; if some tool turns out to
-/// insist on a DOS\x dostype, reconsider.)
-const ID_CLFS_DISK: u32 = 0x434C_4653;
+/// The id_DiskType (and volume node dol_DiskType) a host directory reports:
+/// 'DOS\1', a plain FFS hard disk, as the UAE filesys does. Software asks
+/// for a DOS\x type before it will use a volume: the Video Toaster's file
+/// browser (the project editor's Grazer, which is also its load and save
+/// requester) drops every volume whose Info() type is not DOS\0-DOS\5,
+/// FLY\0 or MSD\0, and its framestore free-space count gives up on any
+/// other; C:Info calls anything else an unreadable disk. (An earlier
+/// 'CLFS' type hid every host volume from the Toaster.)
+const ID_HOSTFS_DISK: u32 = 0x444F_5301;
 
 /// One `[[filesys]]` entry: a host directory exported as an AmigaDOS
 /// device `HOSTFS<n>:` with the given volume name.
@@ -164,6 +181,16 @@ pub struct MountSpec {
     /// Refuse every write, answering like a write-protected disk. Off by
     /// default: the mount is the host directory, and the guest can change it.
     pub readonly: bool,
+}
+
+impl MountSpec {
+    fn host_binding(&self) -> crate::hostbind::Kind {
+        if self.readonly {
+            crate::hostbind::Kind::DirectoryReadOnly
+        } else {
+            crate::hostbind::Kind::DirectoryReadWrite
+        }
+    }
 }
 
 /// DOS device name of mount `unit` (`HOSTFS0`, `HOSTFS1`, ...).
@@ -312,6 +339,28 @@ fn with_ascii_lower<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
 struct DirCache {
     exact: HashMap<String, Option<std::sync::Arc<std::ffi::OsString>>>,
     folded: HashMap<String, Option<std::sync::Arc<std::ffi::OsString>>>,
+    /// The directory's modification time when the misses in `exact` were
+    /// recorded. They hold only while it still reads the same: the host
+    /// can add a file at any time, and that moves it.
+    misses_as_of: Option<std::time::SystemTime>,
+}
+
+/// How long a directory must have been left alone before a miss in it is
+/// remembered. A change shows as a new modification time only if it lands
+/// in a later tick of the filesystem's clock than the last one, and the
+/// coarsest in use (FAT) ticks every two seconds.
+const MISS_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn dir_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir).ok()?.modified().ok()
+}
+
+/// The directory's modification time, when it is far enough in the past
+/// that any later change is certain to move it.
+fn settled_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mtime = dir_mtime(dir)?;
+    let age = std::time::SystemTime::now().duration_since(mtime).ok()?;
+    (age >= MISS_SETTLE).then_some(mtime)
 }
 
 #[derive(Default)]
@@ -371,6 +420,31 @@ impl LruPathCache {
         }
     }
 
+    /// Remember that `comp` is not in `dir`, as of the modification time
+    /// `as_of` the directory had before it was scanned. Misses recorded
+    /// under another time are from a directory that has changed since.
+    fn insert_miss(&mut self, dir: &Path, comp: &str, as_of: std::time::SystemTime) {
+        self.insert(dir, comp, None);
+        if let Some(dir_cache) = self.dirs.get_mut(dir) {
+            if dir_cache.misses_as_of != Some(as_of) {
+                dir_cache
+                    .exact
+                    .retain(|name, hit| hit.is_some() || name == comp);
+                dir_cache.misses_as_of = Some(as_of);
+            }
+        }
+    }
+
+    /// Whether the misses remembered for `dir` are still good: the
+    /// directory reads the same modification time as when they were
+    /// recorded.
+    fn misses_hold(&self, dir: &Path) -> bool {
+        self.dirs
+            .get(dir)
+            .and_then(|dir_cache| dir_cache.misses_as_of)
+            .is_some_and(|as_of| dir_mtime(dir) == Some(as_of))
+    }
+
     fn invalidate_dir(&mut self, dir: &Path) {
         if self.dirs.remove(dir).is_some() {
             if let Some(pos) = self.dir_order.iter().position(|d| d == dir) {
@@ -407,8 +481,11 @@ struct FilesysUnit {
     files: HashMap<u32, (std::fs::File, LockRec)>,
     /// Cookie counter for this unit's open files (unique within the unit).
     next_file_key: u32,
-    /// Guest FileLock address -> what it locks.
-    locks: HashMap<u32, LockRec>,
+    /// Guest FileLock address -> what it locks. Ordered, so a save state
+    /// writes the locks in the same order on every run: a `HashMap` would
+    /// write them in its per-process hash order, and two identical runs
+    /// would leave different state files.
+    locks: BTreeMap<u32, LockRec>,
     /// EXAMINE_NEXT cursor per directory lock: the last child name handed out.
     /// Positioning by name (not a list index) keeps enumeration stable when the
     /// caller deletes entries as it goes, as `Delete ALL` does.
@@ -442,7 +519,7 @@ impl FilesysUnit {
             volume: None,
             files: HashMap::new(),
             next_file_key: 0,
-            locks: HashMap::new(),
+            locks: BTreeMap::new(),
             examine: HashMap::new(),
             exalls: HashMap::new(),
             next_exall_id: 0,
@@ -456,11 +533,26 @@ impl FilesysUnit {
             return None;
         }
         let mut cache = self.path_cache.borrow_mut();
-        if let Some(cached) = cache.get(dir, comp) {
-            return cached.map(|arc| (*arc).clone());
+        match cache.get(dir, comp) {
+            Some(Some(name)) => return Some((*name).clone()),
+            // The cache is dropped when the guest changes a directory, but
+            // the host can add a file at any time, and a remembered miss
+            // would hide it from then on. So a miss is believed only while
+            // the directory's modification time stands.
+            Some(None) if cache.misses_hold(dir) => return None,
+            Some(None) => cache.invalidate_dir(dir),
+            None => {}
         }
+        // Read before the scan: a file added during it then moves the time
+        // away from the one the miss is recorded under.
+        let settled = settled_mtime(dir);
         let res = match_component_uncached(dir, comp);
-        cache.insert(dir, comp, res.clone());
+        match (&res, settled) {
+            (Some(_), _) => cache.insert(dir, comp, res.clone()),
+            (None, Some(as_of)) => cache.insert_miss(dir, comp, as_of),
+            // Changed too recently for a later change to be told apart.
+            (None, None) => {}
+        }
         res
     }
 
@@ -536,6 +628,13 @@ impl FilesysBoard {
     /// Rebuild to power-on state keeping only configuration: the mounts,
     /// the scsi.device cull, the clipboard unit and its host-side sharing
     /// switch (and what the host last saw on its clipboard).
+    ///
+    /// The window image keeps its storage. `plain_rom` hands the batch CPU
+    /// path a slice of it, and that path holds the address until its batch
+    /// returns: across this rebuild, when the DiagPoint's doorbell or a
+    /// RESET inside the batch is what asked for it. The fresh contents are
+    /// therefore copied into the old allocation, never swapped in. Every
+    /// image is the same 64K (`board_image`), so the copy does not grow it.
     fn rebuild_from_config(&mut self) {
         let mounts: Vec<MountSpec> = std::mem::take(&mut self.units)
             .into_iter()
@@ -543,7 +642,11 @@ impl FilesysBoard {
             .collect();
         let cull = self.cull_rom_scsi_device;
         let mut clipboard = std::mem::take(&mut self.clipboard);
+        let mut image = std::mem::take(&mut self.image);
         *self = FilesysBoard::new_with_clipboard(mounts, self.clipboard_fitted);
+        image.clear();
+        image.extend_from_slice(&self.image);
+        self.image = image;
         self.cull_rom_scsi_device = cull;
         clipboard.reset(&mut self.image);
         self.clipboard = clipboard;
@@ -603,6 +706,15 @@ impl FilesysBoard {
         self.cull_rom_scsi_device = cull;
     }
 
+    /// A save state was restored into this board: its mounts name host
+    /// directories the state chose, so check each against what the running
+    /// session had opened.
+    pub(crate) fn note_restored_mounts(&self) {
+        for unit in &self.units {
+            crate::hostbind::restored(unit.mount.host_binding(), &unit.mount.path);
+        }
+    }
+
     pub fn set_mounts(&mut self, mounts: Vec<MountSpec>) {
         // Give each unit a fixed, non-overlapping slice of the board-window
         // lock pool. Size the slices by the board's *maximum* unit count, not
@@ -610,6 +722,9 @@ impl FilesysBoard {
         // no matter how many are active -- outstanding lock addresses must not
         // move when units are added or removed at runtime (the eventual
         // mount/eject-on-the-fly goal).
+        for mount in &mounts {
+            crate::hostbind::opened(mount.host_binding(), &mount.path);
+        }
         let chunk = (POOL_END - POOL_OFFSET) / MOUNT_MAX_COUNT as u32;
         self.units = mounts
             .into_iter()
@@ -652,6 +767,31 @@ impl FilesysUnit {
     /// write-protected disk.
     fn write_refusal(&self) -> Option<u32> {
         self.mount.readonly.then_some(ERROR_DISK_WRITE_PROTECTED)
+    }
+
+    /// The error for a packet that would open another file, when the unit
+    /// already holds [`MAX_OPEN_FILES`].
+    fn open_refusal(&self) -> Option<u32> {
+        (self.files.len() >= MAX_OPEN_FILES).then_some(ERROR_NO_FREE_STORE)
+    }
+
+    /// Remember an unfinished ExAll() scan, forgetting the oldest ones
+    /// beyond [`MAX_EXALL_SCANS`]. Scan ids only grow (they wrap after 2^32
+    /// scans), so the smallest id is the oldest.
+    fn keep_exall_scan(&mut self, id: u32, scan: ExAllScan) {
+        self.exalls.insert(id, scan);
+        while self.exalls.len() > MAX_EXALL_SCANS {
+            let Some(&oldest) = self.exalls.keys().filter(|&&k| k != id).min() else {
+                break;
+            };
+            self.exalls.remove(&oldest);
+        }
+    }
+
+    /// The error for a packet that would create or change `rec`, when `rec`
+    /// names a file the host loads by itself (see [`IMPLICIT_CONFIG_NAME`]).
+    fn host_config_refusal(rec: &LockRec) -> Option<u32> {
+        names_implicit_config(&rec.rel).then_some(ERROR_WRITE_PROTECTED)
     }
 
     /// Allocate a FileLock in this unit's board-window sub-pool and register
@@ -851,8 +991,8 @@ impl FilesysBoard {
             // before it starts the handler, and a degenerate volume (1
             // block, unknown DosType) is rejected up front -- the boot
             // then dies composing the "is not validated" requester. The
-            // handler never reads this geometry; the volume node keeps
-            // ID_CLFS_DISK as its honest runtime identity.
+            // handler never reads this geometry; the volume node and Info()
+            // report ID_HOSTFS_DISK.
             let envec = DosEnvec {
                 table_size: long(16),  // entries after this one, through dos_type
                 size_block: long(128), // longwords = 512-byte blocks
@@ -921,7 +1061,7 @@ impl FilesysUnit {
             lock: long(0),
             volume_date: [long(days), long(mins), long(ticks)],
             lock_list: long(0),
-            disk_type: long(ID_CLFS_DISK),
+            disk_type: long(ID_HOSTFS_DISK),
             unused: long(0),
             name: long((vol + fixed) >> 2), // BSTR right after the struct
         };
@@ -1002,7 +1142,7 @@ impl FilesysUnit {
                     num_blocks: long(numblocks),
                     num_blocks_used: long(inuse),
                     bytes_per_block: long(blocksize),
-                    disk_type: long(ID_CLFS_DISK),
+                    disk_type: long(ID_HOSTFS_DISK),
                     volume_node: long(self.volume.unwrap_or(0) >> 2),
                     in_use: long(if locks_open { DOSTRUE } else { 0 }),
                 };
@@ -1195,7 +1335,7 @@ impl FilesysUnit {
                         // Not even one entry fits the caller's buffer.
                         return (DOSFALSE, ERROR_NO_FREE_STORE);
                     }
-                    self.exalls.insert(scan_id, scan);
+                    self.keep_exall_scan(scan_id, scan);
                     (DOSTRUE, 0)
                 } else {
                     // Done. The final batch is delivered on this failing
@@ -1292,6 +1432,9 @@ impl FilesysUnit {
                 if path.is_dir() {
                     return (DOSFALSE, ERROR_OBJECT_WRONG_TYPE);
                 }
+                if let Some(err) = self.open_refusal() {
+                    return (DOSFALSE, err);
+                }
                 match open_existing(&path) {
                     Ok(f) => {
                         self.next_file_key += 1;
@@ -1339,6 +1482,9 @@ impl FilesysUnit {
                 let path = self.lock_path(&rec);
                 if path.is_dir() {
                     return (DOSFALSE, ERROR_OBJECT_WRONG_TYPE);
+                }
+                if let Some(err) = self.open_refusal() {
+                    return (DOSFALSE, err);
                 }
                 match open_existing(&path) {
                     Ok(f) => {
@@ -1390,7 +1536,11 @@ impl FilesysUnit {
                 use std::io::Read;
                 let key = arg(bus, 1);
                 let buf = arg(bus, 2);
-                let len = arg(bus, 3) as usize;
+                // The length is a LONG: a negative one is an error, not a
+                // request for up to 4 GiB.
+                let Ok(len) = usize::try_from(arg(bus, 3) as i32) else {
+                    return (DOSTRUE, ERROR_BAD_NUMBER); // res1 = -1
+                };
                 let Some((f, _)) = self.files.get_mut(&key) else {
                     return (DOSTRUE, ERROR_INVALID_LOCK); // res1 = -1
                 };
@@ -1494,6 +1644,13 @@ impl FilesysUnit {
                 if path.is_dir() {
                     return (DOSFALSE, ERROR_OBJECT_WRONG_TYPE);
                 }
+                if let Some(err) = Self::host_config_refusal(&rec) {
+                    return (DOSFALSE, err);
+                }
+                // Checked before the open: MODE_NEWFILE truncates.
+                if let Some(err) = self.open_refusal() {
+                    return (DOSFALSE, err);
+                }
                 let mut opts = std::fs::OpenOptions::new();
                 opts.read(true).write(true).create(true);
                 if dp_type == ACTION_FINDOUTPUT {
@@ -1520,13 +1677,19 @@ impl FilesysUnit {
                 note_host_write();
                 let key = arg(bus, 1);
                 let buf = arg(bus, 2);
-                let len = arg(bus, 3) as usize;
+                let Ok(len) = usize::try_from(arg(bus, 3) as i32) else {
+                    return (DOSTRUE, ERROR_BAD_NUMBER); // res1 = -1
+                };
                 if let Some(err) = self.write_refusal() {
                     return (DOSTRUE, err); // res1 = -1
                 }
-                let Some((f, _)) = self.files.get_mut(&key) else {
+                let Some((f, rec)) = self.files.get_mut(&key) else {
                     return (DOSTRUE, ERROR_INVALID_LOCK);
                 };
+                // Open(MODE_OLDFILE) hands out a writable handle too.
+                if let Some(err) = Self::host_config_refusal(rec) {
+                    return (DOSTRUE, err); // res1 = -1
+                }
                 // Chunked for the same reason as ACTION_READ: the length comes
                 // from the guest, so a bogus one must not size a host buffer.
                 const WRITE_CHUNK: usize = 64 * 1024;
@@ -1554,9 +1717,12 @@ impl FilesysUnit {
                 if let Some(err) = self.write_refusal() {
                     return (DOSTRUE, err); // res1 = -1
                 }
-                let Some((f, _)) = self.files.get_mut(&key) else {
+                let Some((f, rec)) = self.files.get_mut(&key) else {
                     return (DOSTRUE, ERROR_INVALID_LOCK);
                 };
+                if let Some(err) = Self::host_config_refusal(rec) {
+                    return (DOSTRUE, err); // res1 = -1
+                }
                 let (pos, end) = match (f.stream_position(), f.metadata()) {
                     (Ok(p), Ok(m)) => (p as i64, m.len() as i64),
                     _ => return (DOSTRUE, ERROR_SEEK_ERROR),
@@ -1591,6 +1757,9 @@ impl FilesysUnit {
                 let Some(rec) = self.resolve_for_create(arg(bus, 1), &name) else {
                     return (DOSFALSE, ERROR_OBJECT_NOT_FOUND);
                 };
+                if let Some(err) = Self::host_config_refusal(&rec) {
+                    return (DOSFALSE, err);
+                }
                 let path = self.lock_path(&rec);
                 if path.exists() {
                     return (DOSFALSE, ERROR_OBJECT_EXISTS);
@@ -1616,6 +1785,13 @@ impl FilesysUnit {
                 let Some(rec) = self.resolve(arg(bus, 1), &name) else {
                     return (DOSFALSE, ERROR_OBJECT_NOT_FOUND);
                 };
+                // An empty name on the root lock (or "Volume:") is the
+                // volume's own root directory. It is the mount, not an
+                // entry in it: the guest cannot remove the host directory
+                // it was given, empty or not.
+                if rec.rel.as_os_str().is_empty() {
+                    return (DOSFALSE, ERROR_OBJECT_IN_USE);
+                }
                 let path = self.lock_path(&rec);
                 let meta = match std::fs::symlink_metadata(&path) {
                     Ok(m) => m,
@@ -1665,6 +1841,9 @@ impl FilesysUnit {
                 let Some(to) = self.resolve_for_create(arg(bus, 3), &to_name) else {
                     return (DOSFALSE, ERROR_DIRECTORY_NOT_FOUND);
                 };
+                if let Some(err) = Self::host_config_refusal(&to) {
+                    return (DOSFALSE, err);
+                }
                 let (from_path, to_path) = (self.lock_path(&from), self.lock_path(&to));
                 // A rename that only changes case is not an overwrite: on a
                 // case-insensitive host the two paths are the same file.
@@ -1774,6 +1953,39 @@ struct GuestBus<'a> {
     base: u32,
     image: Vec<u8>,
     mem: &'a mut Memory,
+    /// Accesses outside guest memory so far. A packet with a bogus buffer
+    /// makes one per byte, so only the first is logged as it happens; the
+    /// rest are summarized when the bus is dropped.
+    faults: u64,
+}
+
+impl GuestBus<'_> {
+    fn new(base: u32, image: Vec<u8>, mem: &mut Memory) -> GuestBus<'_> {
+        GuestBus {
+            base,
+            image,
+            mem,
+            faults: 0,
+        }
+    }
+
+    fn fault(&mut self, what: &str, addr: u32) {
+        if self.faults == 0 {
+            log::warn!("filesys: guest {what} at {addr:#010X}");
+        }
+        self.faults += 1;
+    }
+}
+
+impl Drop for GuestBus<'_> {
+    fn drop(&mut self) {
+        if self.faults > 1 {
+            log::warn!(
+                "filesys: {} more guest accesses outside its memory in the same request",
+                self.faults - 1
+            );
+        }
+    }
 }
 
 impl GuestBus<'_> {
@@ -1818,14 +2030,14 @@ impl GuestBus<'_> {
         if a >= self.mem.extended_rom_base && ext < self.mem.extended_rom.len() {
             return self.mem.extended_rom[ext];
         }
-        log::warn!("filesys: guest read outside RAM/ROM at {addr:#010X}");
+        self.fault("read outside RAM/ROM", addr);
         0
     }
 
     fn put(&mut self, addr: u32, value: u8) {
         match self.byte_mut(addr) {
             Some(b) => *b = value,
-            None => log::warn!("filesys: guest write outside RAM at {addr:#010X}"),
+            None => self.fault("write outside RAM", addr),
         }
     }
 }
@@ -1907,13 +2119,9 @@ impl FilesysBoard {
         base: u32,
         f: impl FnOnce(&mut Self, &mut GuestBus) -> R,
     ) -> R {
-        let mut bus = GuestBus {
-            base,
-            image: std::mem::take(&mut self.image),
-            mem: host.memory_mut(),
-        };
+        let mut bus = GuestBus::new(base, std::mem::take(&mut self.image), host.memory_mut());
         let r = f(self, &mut bus);
-        self.image = bus.image;
+        self.image = std::mem::take(&mut bus.image);
         r
     }
 
@@ -2016,6 +2224,17 @@ impl ZorroDevice for FilesysBoard {
             .fold(0, |acc, &b| (acc << 8) | u32::from(b))
     }
 
+    /// The handler ROM: every HOSTFS handler process runs in place from
+    /// it (`dn_SegList` points into the window). Only the code is offered;
+    /// the mount table, register banks and lock pool above it stay on the
+    /// device path.
+    fn plain_rom(&self) -> Option<(u32, &[u8])> {
+        let rom = self
+            .image
+            .get(ROM_OFFSET..ROM_OFFSET + FILESYS_HANDLER.len())?;
+        Some((ROM_OFFSET as u32, rom))
+    }
+
     fn write(&mut self, off: u32, size: usize, value: u32, host: &mut DeviceHost) {
         // Latch first: the window behaves as RAM apart from the doorbells.
         let at = off as usize;
@@ -2062,6 +2281,12 @@ impl ZorroDevice for FilesysBoard {
     }
 
     fn tick(&mut self, _cck: u32, _host: &mut DeviceHost) {}
+
+    fn next_deadline(&self) -> crate::zorro_device::DeviceDeadline {
+        // Nothing runs on the clock. The clipboard doorbell rises when the
+        // host stages text, which the frontend does between CPU slices.
+        crate::zorro_device::DeviceDeadline::Idle
+    }
 
     /// The clipboard unit's doorbell: held while host text is waiting and
     /// the guest bridge has a server to answer it.
@@ -2363,6 +2588,24 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 /// When the host denies write only because the file or its filesystem is
 /// read-only, fall back to a read-only handle, so a later write fails as it
 /// would on a protected Amiga file. Any other error propagates unchanged.
+/// The configuration file a later run loads from its working directory
+/// without being asked (`implicit_config_file` in main.rs). A guest that
+/// could write one into a mounted directory would choose the host paths,
+/// plugins and network access of the next machine started there, which is
+/// more than the directory it was given. So a guest may read a file of this
+/// name but not create, overwrite, extend, truncate or rename onto one, in
+/// any directory of any mount.
+const IMPLICIT_CONFIG_NAME: &str = "copperline.toml";
+
+pub(crate) fn names_implicit_config(rel: &Path) -> bool {
+    rel.file_name()
+        .and_then(|name| name.to_str())
+        // Windows drops trailing dots and spaces from a name, so those
+        // spellings reach the same file.
+        .map(|name| name.trim_end_matches(['.', ' ']))
+        .is_some_and(|name| name.eq_ignore_ascii_case(IMPLICIT_CONFIG_NAME))
+}
+
 fn open_existing(path: &Path) -> std::io::Result<std::fs::File> {
     use std::io::ErrorKind as K;
     std::fs::OpenOptions::new()
@@ -2455,7 +2698,11 @@ fn parse_uaem(data: &[u8]) -> Option<UaemInfo> {
 /// Converted directly from the civil date (no timezone round trip): the
 /// sidecar records the guest's original DateStamp rendered as text.
 fn parse_uaem_date(s: &[u8]) -> Option<(DateStamp, &[u8])> {
-    let t = std::str::from_utf8(s.get(..22)?).ok()?;
+    // The fields are sliced by byte position, so every byte has to be a
+    // whole character.
+    let t = std::str::from_utf8(s.get(..22)?)
+        .ok()
+        .filter(|t| t.is_ascii())?;
     let b = t.as_bytes();
     if !(b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':') {
         return None;
@@ -2532,9 +2779,59 @@ fn is_creatable_name(comp: &str) -> bool {
         && !comp.contains('/')
         && !comp.contains('\\')
         && !comp.contains('\0')
+        // ':' ends a device or volume name on AmigaDOS and is never part of a
+        // file name there. A Windows host reads one as a drive-relative path
+        // ("D:x", which replaces the whole path it is joined to instead of
+        // extending it) or as an alternate data stream ("file:stream").
+        && !comp.contains(':')
         // The .uaem sidecars are ours: a guest file by that name would shadow
         // another file's attributes and vanish from directory listings.
         && !comp.to_ascii_lowercase().ends_with(".uaem")
+        && is_single_host_component(comp)
+        && !(cfg!(windows) && is_windows_alias_name(comp))
+}
+
+/// Whether the host's own path parser reads `comp` as exactly one ordinary
+/// name. The character checks in `is_creatable_name` are the rules we know
+/// about; this asks the host, so a spelling it treats as a root, a drive
+/// prefix, or a "here"/"up" step is refused even where no rule names it.
+pub(crate) fn is_single_host_component(comp: &str) -> bool {
+    let mut parts = Path::new(comp).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == std::ffi::OsStr::new(comp)
+    )
+}
+
+/// Whether Win32 would open something other than a file called `comp`. A DOS
+/// device name (CON, NUL, COM1, ...) names the device in every directory, with
+/// or without an extension, and trailing dots and spaces are dropped, so
+/// "x.uaem." is "x.uaem". Only a Windows host applies this (other hosts store
+/// these names as written); the predicate itself is host-independent so every
+/// platform's tests cover it.
+pub(crate) fn is_windows_alias_name(comp: &str) -> bool {
+    if comp.ends_with('.') || comp.ends_with(' ') {
+        return true;
+    }
+    let stem = comp.split('.').next().unwrap_or(comp).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    // COM0-COM9 and LPT0-LPT9. Win32 also accepts the Latin-1 superscript
+    // digits 1-3 as the unit, which an Amiga file name can carry.
+    ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port).is_some_and(|unit| {
+            let mut unit = unit.chars();
+            matches!(
+                (unit.next(), unit.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        })
+    })
 }
 
 fn match_component_uncached(dir: &Path, comp: &str) -> Option<std::ffi::OsString> {
@@ -2636,6 +2933,25 @@ mod tests {
             boot_pri: -128,
             readonly: false,
         }]
+    }
+
+    /// A save state writes a unit's lock table in the same order however
+    /// the guest took the locks, so two identical runs leave identical
+    /// state files.
+    #[test]
+    fn lock_table_serializes_in_a_fixed_order() {
+        fn state(keys: impl Iterator<Item = u32>) -> Vec<u8> {
+            let mut unit = FilesysUnit::new(0, test_mounts().remove(0), 0x8000, 0x10000);
+            for key in keys {
+                let rel = PathBuf::from(format!("dir{key:x}"));
+                unit.locks.insert(key, LockRec { rel });
+            }
+            let mut bytes = Vec::new();
+            crate::savestate::chunk::encode(&unit, &mut bytes).unwrap();
+            bytes
+        }
+        let keys = (0..64u32).map(|i| 0x00EA_8000 + i * LOCK_SLOT_SIZE);
+        assert_eq!(state(keys.clone()), state(keys.rev()));
     }
 
     /// A flat big-endian RAM for driving handle_packet without a machine.
@@ -2747,6 +3063,56 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// The handler ROM stays where it is for as long as the board exists.
+    /// The batch CPU path maps it into the core by address and keeps that
+    /// address until its batch returns, and the batch can hold the very
+    /// access that makes the board rebuild itself: the DiagPoint's doorbell,
+    /// or a RESET. Both put the power-on contents back, in the same storage.
+    #[test]
+    fn the_handler_rom_keeps_its_storage_across_expansion_init_and_reset() {
+        fn rom(board: &FilesysBoard) -> (*const u8, Vec<u8>) {
+            let (off, rom) = board.plain_rom().expect("handler ROM");
+            assert_eq!(off, ROM_OFFSET as u32);
+            (rom.as_ptr(), rom.to_vec())
+        }
+        let mut board = FilesysBoard::new_with_clipboard(Vec::new(), true);
+        let mut mem = Memory {
+            chip_ram: vec![0u8; 0x1_0000],
+            slow_ram: Vec::new(),
+            mb_ram: Vec::new(),
+            accel_ram: Vec::new(),
+            rom: Vec::new(),
+            overlay: false,
+            zorro: crate::zorro::ZorroChain::default(),
+            extended_rom: Vec::new(),
+            extended_rom_base: 0,
+            wcs: Vec::new(),
+            wcs_write_protected: false,
+        };
+        let (at, power_on) = rom(&board);
+        assert!(power_on == FILESYS_HANDLER);
+
+        // The window latches guest writes, the ROM's bytes included; each
+        // rebuild takes them back out.
+        let scribble = |board: &mut FilesysBoard, mem: &mut Memory| {
+            board.write(ROM_OFFSET as u32 + 0x10, 4, !0, &mut DeviceHost::new(mem));
+            assert!(rom(board).1 != FILESYS_HANDLER);
+        };
+        let check = |board: &FilesysBoard, when: &str| {
+            let (now_at, now) = rom(board);
+            assert_eq!(now_at, at, "{when}: the storage moved");
+            assert!(now == power_on, "{when}: not the power-on ROM");
+        };
+        scribble(&mut board, &mut mem);
+        let base = 0x00E9_0000;
+        board.write(DIAG_DOORBELL, 4, base, &mut DeviceHost::new(&mut mem));
+        check(&board, "expansion init");
+
+        scribble(&mut board, &mut mem);
+        ZorroDevice::reset(&mut board);
+        check(&board, "reset");
     }
 
     /// The whole MMIO surface, end to end through [`ZorroDevice`]: the
@@ -3118,12 +3484,9 @@ mod tests {
         mem.mb_ram[0x10..0x14].copy_from_slice(&tag.to_be_bytes());
         mem.mb_ram[0x14..0x18].copy_from_slice(&0u32.to_be_bytes());
 
-        let mut bus = GuestBus {
-            base: 0x00E9_0000,
-            image: Vec::new(),
-            mem: &mut mem,
-        };
+        let mut bus = GuestBus::new(0x00E9_0000, Vec::new(), &mut mem);
         assert_eq!(crate::romtags::cull_rom_device(&mut bus, "scsi.device"), 1);
+        drop(bus);
         // The slot in motherboard RAM was rewritten into a jump entry
         // (bit 31 | next slot), unlinking the tag.
         assert_eq!(
@@ -3133,13 +3496,10 @@ mod tests {
 
         // CPU-slot accelerator RAM is reachable the same way.
         let accel = crate::memory::ACCEL_RAM_BASE as u32;
-        let mut bus = GuestBus {
-            base: 0x00E9_0000,
-            image: Vec::new(),
-            mem: &mut mem,
-        };
+        let mut bus = GuestBus::new(0x00E9_0000, Vec::new(), &mut mem);
         bus.write_long(accel + 8, 0xDEAD_BEEF);
         assert_eq!(bus.read_long(accel + 8), 0xDEAD_BEEF);
+        drop(bus);
         assert_eq!(&mem.accel_ram[8..12], &0xDEAD_BEEFu32.to_be_bytes());
     }
 
@@ -3284,6 +3644,13 @@ mod tests {
             b"Sub/../../outside.txt",
             b".",
             b"ReadMe.txt.uaem",
+            // A second ':' is not a volume prefix, so it stays in the leaf. A
+            // Windows host would read that leaf as a path on another drive or
+            // as an alternate data stream.
+            b"Test:D:outside.txt",
+            b"Sub/D:outside.txt",
+            b"Test:Sub/D:outside.txt",
+            b"Test:ReadMe.txt:stream",
         ] {
             assert!(
                 unit.resolve_for_create(0, escape).is_none(),
@@ -3292,7 +3659,317 @@ mod tests {
             );
         }
 
+        // The first ':' is still only the volume or assign prefix.
+        let rec = unit.resolve_for_create(0, b"Test:Sub/new.txt").unwrap();
+        assert!(rec.rel.file_name().unwrap() == "new.txt");
+
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The three packets that create a host name -- open for output, create
+    /// directory, and rename -- all refuse a leaf containing ':'. On a
+    /// Windows host "D:tmp" joined to the mount path replaces it, so the
+    /// object would land on another drive, and ParentDir() on the returned
+    /// lock would then hand the guest that drive's root.
+    #[test]
+    fn create_packets_refuse_a_drive_relative_leaf() {
+        let mut fs = FsTester::mounted("drive-leaf");
+        std::fs::write(fs.root.join("source.txt"), b"data").unwrap();
+        let listing = |root: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        fs.set_name(b"Test:D:tmp");
+        let (res1, _) = fs.send(ACTION_CREATE_DIR, [0, FsTester::NAME >> 2, 0]);
+        assert_eq!(res1, DOSFALSE, "CreateDir");
+
+        fs.set_name(b"Test:C:copperline.toml");
+        let (res1, _) = fs.send(
+            ACTION_FINDOUTPUT,
+            [FsTester::FH >> 2, 0, FsTester::NAME >> 2],
+        );
+        assert_eq!(res1, DOSFALSE, "Open(MODE_NEWFILE)");
+
+        // Rename takes a fourth argument: the target name, laid at BUF.
+        fs.set_name(b"source.txt");
+        let target = b"Test:D:moved.txt";
+        let mut bstr = vec![target.len() as u8];
+        bstr.extend_from_slice(target);
+        fs.set_buf(&bstr);
+        fs.bus
+            .write_long(FsTester::PKT + 20 + 4 * 3, FsTester::BUF >> 2);
+        let (res1, _) = fs.send(ACTION_RENAME_OBJECT, [0, FsTester::NAME >> 2, 0]);
+        assert_eq!(res1, DOSFALSE, "Rename");
+
+        // Nothing was created under any spelling, and the source is intact.
+        assert_eq!(listing(&fs.root), ["source.txt"]);
+        assert_eq!(std::fs::read(fs.root.join("source.txt")).unwrap(), b"data");
+    }
+
+    /// A directory of the implicitly loaded name is no configuration, but
+    /// the next run started there finds the name and fails to load it.
+    #[test]
+    fn the_implicitly_loaded_config_name_cannot_be_made_as_a_directory() {
+        let mut fs = FsTester::mounted("implicit-config-dir");
+        fs.set_name(b"Copperline.TOML");
+        assert_eq!(
+            fs.send(ACTION_CREATE_DIR, [0, FsTester::NAME >> 2, 0]),
+            (DOSFALSE, ERROR_WRITE_PROTECTED)
+        );
+        assert_eq!(std::fs::read_dir(&fs.root).unwrap().count(), 0);
+        fs.set_name(b"other.toml");
+        assert_ne!(
+            fs.send(ACTION_CREATE_DIR, [0, FsTester::NAME >> 2, 0]).0,
+            DOSFALSE
+        );
+    }
+
+    /// A later run loads `copperline.toml` from its working directory without
+    /// being asked, so a guest that could write one into a mount would pick
+    /// the next machine's host access. It may read the file, nothing else.
+    #[test]
+    fn the_implicitly_loaded_config_name_is_read_only_to_the_guest() {
+        let mut fs = FsTester::mounted("implicit-config");
+        let config = fs.root.join("Copperline.toml");
+        std::fs::write(&config, b"# mine\n").unwrap();
+        std::fs::write(fs.root.join("payload.txt"), b"[[filesys]]").unwrap();
+        std::fs::create_dir(fs.root.join("Sub")).unwrap();
+        fs.set_buf(b"evil");
+
+        // Open(MODE_NEWFILE) and Open(MODE_READWRITE) on the existing file,
+        // under a different case than the host's.
+        for action in [ACTION_FINDOUTPUT, ACTION_FINDUPDATE] {
+            fs.set_name(b"copperline.toml");
+            assert_eq!(
+                fs.send(action, [FsTester::FH >> 2, 0, FsTester::NAME >> 2]),
+                (DOSFALSE, ERROR_WRITE_PROTECTED),
+                "open for writing"
+            );
+        }
+        // Creating one where none exists, in a subdirectory.
+        fs.set_name(b"Sub/COPPERLINE.TOML");
+        assert_eq!(
+            fs.send(
+                ACTION_FINDOUTPUT,
+                [FsTester::FH >> 2, 0, FsTester::NAME >> 2]
+            ),
+            (DOSFALSE, ERROR_WRITE_PROTECTED),
+            "create"
+        );
+        assert!(!fs.root.join("Sub/COPPERLINE.TOML").exists());
+
+        // Open(MODE_OLDFILE) succeeds and reads, but its handle cannot write
+        // or resize the file.
+        fs.set_name(b"copperline.toml");
+        assert_eq!(
+            fs.send(
+                ACTION_FINDINPUT,
+                [FsTester::FH >> 2, 0, FsTester::NAME >> 2]
+            ),
+            (DOSTRUE, 0),
+            "open for reading"
+        );
+        let cookie = fs.bus.read_long(FsTester::FH + FILEHANDLE_ARG1);
+        assert_eq!(
+            fs.send(ACTION_WRITE, [cookie, FsTester::BUF, 4]),
+            (DOSTRUE, ERROR_WRITE_PROTECTED),
+            "write through a read handle"
+        );
+        assert_eq!(
+            fs.send(ACTION_SET_FILE_SIZE, [cookie, 0, OFFSET_BEGINNING as u32]),
+            (DOSTRUE, ERROR_WRITE_PROTECTED),
+            "truncate through a read handle"
+        );
+        assert_eq!(fs.send(ACTION_READ, [cookie, FsTester::BUF, 6]).0, 6);
+        fs.send(ACTION_END, [cookie, 0, 0]);
+
+        // Renaming another file onto the name.
+        fs.set_name(b"payload.txt");
+        let target = b"Sub/copperline.toml";
+        let mut bstr = vec![target.len() as u8];
+        bstr.extend_from_slice(target);
+        fs.set_buf(&bstr);
+        fs.bus
+            .write_long(FsTester::PKT + 20 + 4 * 3, FsTester::BUF >> 2);
+        assert_eq!(
+            fs.send(ACTION_RENAME_OBJECT, [0, FsTester::NAME >> 2, 0]),
+            (DOSFALSE, ERROR_WRITE_PROTECTED),
+            "rename onto the name"
+        );
+
+        assert_eq!(std::fs::read(&config).unwrap(), b"# mine\n");
+        assert!(fs.root.join("payload.txt").exists());
+        assert_eq!(std::fs::read_dir(fs.root.join("Sub")).unwrap().count(), 0);
+
+        // An ordinary TOML file is not affected.
+        fs.set_name(b"other.toml");
+        assert_eq!(
+            fs.send(
+                ACTION_FINDOUTPUT,
+                [FsTester::FH >> 2, 0, FsTester::NAME >> 2]
+            )
+            .0,
+            DOSTRUE
+        );
+    }
+
+    /// Host descriptors are shared with the rest of the emulator, so one
+    /// mount's open files are capped; closing one makes room again.
+    #[test]
+    fn open_files_per_mount_are_capped() {
+        let mut fs = FsTester::mounted("handle-cap");
+        std::fs::write(fs.root.join("file"), b"x").unwrap();
+        fs.set_name(b"file");
+        let open = |fs: &mut FsTester, action| {
+            fs.send(action, [FsTester::FH >> 2, 0, FsTester::NAME >> 2])
+        };
+        let mut cookies = Vec::new();
+        for _ in 0..MAX_OPEN_FILES {
+            assert_eq!(open(&mut fs, ACTION_FINDINPUT), (DOSTRUE, 0));
+            cookies.push(fs.bus.read_long(FsTester::FH + FILEHANDLE_ARG1));
+        }
+        for action in [ACTION_FINDINPUT, ACTION_FINDUPDATE, ACTION_FINDOUTPUT] {
+            assert_eq!(open(&mut fs, action), (DOSFALSE, ERROR_NO_FREE_STORE));
+        }
+        // The refused MODE_NEWFILE did not truncate the file.
+        assert_eq!(std::fs::read(fs.root.join("file")).unwrap(), b"x");
+        fs.send(ACTION_END, [cookies.pop().unwrap(), 0, 0]);
+        assert_eq!(open(&mut fs, ACTION_FINDINPUT), (DOSTRUE, 0));
+    }
+
+    /// A scan abandoned without ExAllEnd() is never finished; the oldest
+    /// are forgotten instead of accumulating directory snapshots.
+    #[test]
+    fn abandoned_exall_scans_are_bounded() {
+        let mut fs = FsTester::mounted("exall-cap");
+        let unit = &mut fs.board.units[0];
+        let total = MAX_EXALL_SCANS as u32 + 5;
+        for id in 1..=total {
+            unit.keep_exall_scan(
+                id,
+                ExAllScan {
+                    rel: PathBuf::new(),
+                    names: Vec::new(),
+                    next: 0,
+                },
+            );
+        }
+        assert_eq!(unit.exalls.len(), MAX_EXALL_SCANS);
+        assert!(!unit.exalls.contains_key(&5));
+        assert!(unit.exalls.contains_key(&6));
+        assert!(unit.exalls.contains_key(&total));
+    }
+
+    /// Read() and Write() take a LONG length; a negative one fails instead
+    /// of being read as a transfer of up to 4 GiB.
+    #[test]
+    fn a_negative_transfer_length_is_an_error() {
+        let mut fs = FsTester::mounted("negative-length");
+        std::fs::write(fs.root.join("file"), b"data").unwrap();
+        fs.set_name(b"file");
+        assert_eq!(
+            fs.send(
+                ACTION_FINDINPUT,
+                [FsTester::FH >> 2, 0, FsTester::NAME >> 2]
+            ),
+            (DOSTRUE, 0)
+        );
+        let cookie = fs.bus.read_long(FsTester::FH + FILEHANDLE_ARG1);
+        for action in [ACTION_READ, ACTION_WRITE] {
+            assert_eq!(
+                fs.send(action, [cookie, FsTester::BUF, 0xFFFF_FFFF]),
+                (DOSTRUE, ERROR_BAD_NUMBER)
+            );
+            assert_eq!(
+                fs.send(action, [cookie, FsTester::BUF, 0x8000_0000]),
+                (DOSTRUE, ERROR_BAD_NUMBER)
+            );
+        }
+        fs.send(ACTION_END, [cookie, 0, 0]);
+        assert_eq!(std::fs::read(fs.root.join("file")).unwrap(), b"data");
+    }
+
+    /// The volume root is the host directory the mount was given, not an
+    /// entry in it: Delete("Volume:") fails even when the directory is empty.
+    #[test]
+    fn the_mount_root_cannot_be_deleted() {
+        let mut fs = FsTester::mounted("delete-root");
+        for name in [&b""[..], b"Test:"] {
+            fs.set_name(name);
+            assert_eq!(
+                fs.send(ACTION_DELETE_OBJECT, [0, FsTester::NAME >> 2, 0]),
+                (DOSFALSE, ERROR_OBJECT_IN_USE)
+            );
+        }
+        assert!(fs.root.is_dir());
+    }
+
+    #[test]
+    fn a_creatable_name_is_one_ordinary_host_component() {
+        for name in ["ReadMe.txt", "Shell-Startup", ".info", "a b", "caf\u{e9}"] {
+            assert!(is_creatable_name(name), "{name:?}");
+        }
+        for name in ["D:tmp", "C:", "file:stream", ":", "a/b", "a\\b", "..", "."] {
+            assert!(!is_creatable_name(name), "{name:?}");
+        }
+        assert!(is_single_host_component("plain"));
+        for name in ["", ".", "..", "a/b", "/abs"] {
+            assert!(!is_single_host_component(name), "{name:?}");
+        }
+    }
+
+    /// The names Win32 resolves to something other than the file asked for.
+    /// The predicate is host-independent; `is_creatable_name` applies it on a
+    /// Windows host only, where it keeps a guest away from the DOS devices
+    /// and from another file's `.uaem` sidecar.
+    #[test]
+    fn windows_alias_names_are_recognised() {
+        for name in [
+            "NUL",
+            "nul",
+            "CON",
+            "PRN",
+            "AUX",
+            "aux.txt",
+            "NUL.tar.gz",
+            "NUL .txt",
+            "COM1",
+            "com9.log",
+            "LPT0",
+            "COM\u{b9}",
+            "LPT\u{b3}",
+            "CONIN$",
+            "conout$",
+            "trailing.",
+            "trailing ",
+            "ReadMe.txt.uaem.",
+        ] {
+            assert!(is_windows_alias_name(name), "{name:?}");
+        }
+        for name in [
+            "NULL",
+            "CONSOLE",
+            "COM",
+            "COM10",
+            "COMA",
+            "LPT",
+            "auxiliary.txt",
+            "my.nul",
+            "ReadMe.txt",
+            ".info",
+            " leading",
+        ] {
+            assert!(!is_windows_alias_name(name), "{name:?}");
+        }
+        // Every host refuses what its own parser would misread; only Windows
+        // refuses the aliases, since other hosts store those names as written.
+        assert_eq!(is_creatable_name("NUL"), !cfg!(windows));
+        assert_eq!(is_creatable_name("trailing."), !cfg!(windows));
     }
 
     /// A handle on an existing file is writable, whichever way it was opened.
@@ -3466,6 +4143,36 @@ mod tests {
             Some(ERROR_DISK_WRITE_PROTECTED)
         );
         assert_eq!(hle.units[1].write_refusal(), None);
+    }
+
+    /// Info() and the volume node give a validated DOS\x disk: the Video
+    /// Toaster's file browser (its load and save requester) lists only
+    /// volumes whose Info() type is one it knows, and C:Info calls anything
+    /// else an unreadable disk.
+    #[test]
+    fn a_host_volume_is_a_validated_dos_disk() {
+        let mut fs = FsTester::mounted("dostype");
+        let Some(GuestOp::AddVolume(vol)) = fs.guest_op else {
+            panic!("the startup packet hands over a volume node");
+        };
+        let long = |bus: &RamBus, at: u32| {
+            u32::from_be_bytes(bus.0[at as usize..at as usize + 4].try_into().unwrap())
+        };
+        // dol_DiskType.
+        assert_eq!(long(&fs.bus, vol + 32) & 0xFFFF_FF00, 0x444F_5300);
+        const ID: u32 = 0x8000;
+        for (ty, args) in [
+            (ACTION_DISK_INFO, [ID >> 2, 0, 0]),
+            (ACTION_INFO, [0, ID >> 2, 0]),
+        ] {
+            fs.bus.0[ID as usize..ID as usize + 36].fill(0);
+            assert_eq!(fs.send(ty, args).0, DOSTRUE);
+            // id_DiskState, id_DiskType.
+            assert_eq!(long(&fs.bus, ID + 8), ID_VALIDATED);
+            assert_eq!(long(&fs.bus, ID + 24), ID_HOSTFS_DISK);
+            // The Toaster's VolType(): DOS\0-DOS\5 are disks it shows.
+            assert!((0x444F_5300..=0x444F_5305).contains(&long(&fs.bus, ID + 24)));
+        }
     }
 
     /// SetProtection with only `w` denied lands in the host read-only flag,
@@ -3703,6 +4410,16 @@ mod tests {
         assert_eq!(info.date, None);
     }
 
+    /// The date is picked apart by byte position. A sidecar is host data
+    /// (and a guest can write one), so a multi-byte character straddling a
+    /// field boundary must read as "no date", not split a character.
+    #[test]
+    fn uaem_sidecar_with_a_multibyte_character_in_the_date_has_no_date() {
+        let info = parse_uaem(b"----rwed 2020-01-01 00:0\xC3\xA9:00.00").unwrap();
+        assert_eq!(info.protection, 0);
+        assert_eq!(info.date, None);
+    }
+
     /// write_uaem produces exactly the byte format amiberry reads, round-trips
     /// through parse_uaem, and deletes the sidecar when attributes go default.
     #[test]
@@ -3802,6 +4519,104 @@ mod tests {
         assert_eq!(rec4.rel, Path::new("SubDir").join("File.txt"));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A mount is live: a name the guest looked up before the host created
+    /// it has to be found afterwards. A remembered miss is only dropped
+    /// when the guest itself changes the directory, so it must not be
+    /// remembered at all.
+    #[test]
+    fn a_file_the_host_creates_after_a_failed_lookup_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let unit = FilesysUnit::new(
+            0,
+            MountSpec {
+                path: root.clone(),
+                volume: "Test".into(),
+                boot_pri: -128,
+                readonly: false,
+            },
+            0x3000,
+            0x4000,
+        );
+        assert!(unit.resolve(0, b"late").is_none());
+        std::fs::write(root.join("late"), b"built").unwrap();
+        let found = unit.resolve(0, b"late").expect("the new file is visible");
+        assert_eq!(found.rel, Path::new("late"));
+        // The same for a different spelling of a name that then appears.
+        assert!(unit.resolve(0, b"LATER").is_none());
+        std::fs::write(root.join("later"), b"built").unwrap();
+        assert!(unit.resolve(0, b"LATER").is_some());
+    }
+
+    /// A miss is remembered against the directory's modification time: it
+    /// is served from memory while that stands, and looked up afresh once
+    /// it moves. A directory changed moments ago is not remembered at all,
+    /// since a second change within the clock's resolution would not show.
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_miss_lasts_only_while_the_directory_is_unchanged() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mtime = || std::fs::metadata(&root).unwrap().modified().unwrap();
+        let set_mtime = |time| {
+            std::fs::File::open(&root)
+                .unwrap()
+                .set_modified(time)
+                .unwrap()
+        };
+        let unit = FilesysUnit::new(
+            0,
+            MountSpec {
+                path: root.clone(),
+                volume: "Test".into(),
+                boot_pri: -128,
+                readonly: false,
+            },
+            0x3000,
+            0x4000,
+        );
+
+        // Changed just now: the miss is not kept, whatever the time says
+        // afterwards.
+        let fresh = mtime();
+        assert!(unit.resolve(0, b"early").is_none());
+        std::fs::write(root.join("early"), b"x").unwrap();
+        set_mtime(fresh);
+        assert!(unit.resolve(0, b"early").is_some());
+
+        // Settled: the miss is kept, and holds for as long as the
+        // directory looks unchanged ...
+        let settled = SystemTime::now() - Duration::from_secs(3600);
+        set_mtime(settled);
+        assert!(unit.resolve(0, b"late").is_none());
+        std::fs::write(root.join("late"), b"x").unwrap();
+        set_mtime(settled);
+        assert!(
+            unit.resolve(0, b"late").is_none(),
+            "an unchanged directory was scanned again"
+        );
+        // ... and no longer.
+        set_mtime(settled + Duration::from_secs(60));
+        assert!(unit.resolve(0, b"late").is_some());
+    }
+
+    /// Windows drops trailing dots and spaces from a name, so those
+    /// spellings reach the same file.
+    #[test]
+    fn the_implicit_config_name_is_recognised_with_trailing_dots_and_spaces() {
+        for name in ["copperline.toml", "Copperline.TOML.", "copperline.toml . ."] {
+            assert!(names_implicit_config(Path::new(name)), "{name:?}");
+            assert!(
+                names_implicit_config(&Path::new("Sub").join(name)),
+                "{name:?}"
+            );
+        }
+        for name in ["copperline.toml.bak", "other.toml", "copperline"] {
+            assert!(!names_implicit_config(Path::new(name)), "{name:?}");
+        }
     }
 
     #[test]

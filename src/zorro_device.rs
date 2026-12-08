@@ -20,76 +20,18 @@
 use crate::chipset::paula::{CdAudioRing, MhiAudioRing, ToccataAudioRing};
 use crate::memory::{Memory, ACCEL_RAM_BASE, SLOW_RAM_BASE};
 
-/// DMA bus-master word read: the chip / slow / motherboard / accelerator /
-/// Zorro-board RAM decode a Zorro DMA controller sees. Returns `None` when the
-/// (word-aligned) address is
-/// not backed by RAM, leaving the unmapped sentinel and warn policy to the
-/// caller. Word reads require both bytes in range, matching the hardware word
-/// access; the last odd byte of a region therefore does not satisfy a word.
+/// Read a big-endian word when both lanes select the same bank.
 pub(crate) fn dma_read_word(mem: &Memory, addr: u32) -> Option<u16> {
-    let a = addr as usize;
-    if a + 1 < mem.chip_ram.len() {
-        return Some((u16::from(mem.chip_ram[a]) << 8) | u16::from(mem.chip_ram[a + 1]));
-    }
-    let slow = SLOW_RAM_BASE as usize;
-    if a >= slow && a + 1 < slow + mem.slow_ram.len() {
-        let o = a - slow;
-        return Some((u16::from(mem.slow_ram[o]) << 8) | u16::from(mem.slow_ram[o + 1]));
-    }
-    let mb = mem.mb_ram_base() as usize;
-    if a >= mb && a - mb + 1 < mem.mb_ram.len() {
-        let o = a - mb;
-        return Some((u16::from(mem.mb_ram[o]) << 8) | u16::from(mem.mb_ram[o + 1]));
-    }
-    let accel = ACCEL_RAM_BASE as usize;
-    if a >= accel && a - accel + 1 < mem.accel_ram.len() {
-        let o = a - accel;
-        return Some((u16::from(mem.accel_ram[o]) << 8) | u16::from(mem.accel_ram[o + 1]));
-    }
-    if let Some((board, off)) = mem.zorro.region_at(addr, 2) {
-        let ram = mem.zorro.board_ram(board);
-        return Some((u16::from(ram[off]) << 8) | u16::from(ram[off + 1]));
-    }
-    None
+    let word = dma_ram_bytes(mem, addr, 2)?;
+    Some(u16::from_be_bytes([word[0], word[1]]))
 }
 
-/// 24-bit DMA bus-master word write. Returns `false` when the target is not
-/// backed by RAM (so the caller can warn and drop, as the hardware does).
 pub(crate) fn dma_write_word(mem: &mut Memory, addr: u32, w: u16) -> bool {
-    let a = addr as usize;
-    if a + 1 < mem.chip_ram.len() {
-        mem.chip_ram[a] = (w >> 8) as u8;
-        mem.chip_ram[a + 1] = w as u8;
-        return true;
-    }
-    let slow = SLOW_RAM_BASE as usize;
-    if a >= slow && a + 1 < slow + mem.slow_ram.len() {
-        let o = a - slow;
-        mem.slow_ram[o] = (w >> 8) as u8;
-        mem.slow_ram[o + 1] = w as u8;
-        return true;
-    }
-    let mb = mem.mb_ram_base() as usize;
-    if a >= mb && a - mb + 1 < mem.mb_ram.len() {
-        let o = a - mb;
-        mem.mb_ram[o] = (w >> 8) as u8;
-        mem.mb_ram[o + 1] = w as u8;
-        return true;
-    }
-    let accel = ACCEL_RAM_BASE as usize;
-    if a >= accel && a - accel + 1 < mem.accel_ram.len() {
-        let o = a - accel;
-        mem.accel_ram[o] = (w >> 8) as u8;
-        mem.accel_ram[o + 1] = w as u8;
-        return true;
-    }
-    if let Some((board, off)) = mem.zorro.region_at(addr, 2) {
-        let ram = mem.zorro.board_ram_mut(board);
-        ram[off] = (w >> 8) as u8;
-        ram[off + 1] = w as u8;
-        return true;
-    }
-    false
+    let Some(word) = dma_ram_bytes_mut(mem, addr, 2) else {
+        return false;
+    };
+    word.copy_from_slice(&w.to_be_bytes());
+    true
 }
 
 /// Which RAM bank a DMA range resolved to (see [`dma_ram_range`]).
@@ -104,9 +46,7 @@ enum DmaBank {
 
 /// The bank and offset holding the whole DMA range `[addr, addr + len)`, or
 /// `None` when no single RAM bank holds all of it (it straddles two banks,
-/// or touches unmapped space). Banks are tried in [`dma_write_word`]'s order
-/// and never overlap, so a range that resolves here is exactly the bytes
-/// word-by-word accesses would reach.
+/// or touches unmapped space). All DMA access sizes share this decode.
 ///
 /// Those accesses wrap at the top of the 32-bit address space, so a range
 /// that runs past it is no single bank's either, even where a board's
@@ -117,6 +57,9 @@ fn dma_ram_range(mem: &Memory, addr: u32, len: usize) -> Option<(DmaBank, usize)
     let end = a.checked_add(u64::try_from(len).ok()?)?;
     if end > 1 << 32 {
         return None;
+    }
+    if let Some((idx, off)) = mem.zorro.override_ram(addr, len) {
+        return Some((DmaBank::Zorro(idx), off));
     }
     let fits = |base: u64, bank_len: usize| a >= base && end - base <= bank_len as u64;
     if fits(0, mem.chip_ram.len()) {
@@ -137,60 +80,90 @@ fn dma_ram_range(mem: &Memory, addr: u32, len: usize) -> Option<(DmaBank, usize)
         .map(|(board, off)| (DmaBank::Zorro(board), off))
 }
 
-/// 24-bit DMA bus-master byte read (the CDTV diagnostic peek uses this).
-/// Returns `None` when the address is not backed by RAM. Byte reads only need
-/// the single byte in range, so the bounds differ from the word read above.
-pub(crate) fn dma_read_byte(mem: &Memory, addr: u32) -> Option<u8> {
-    let a = addr as usize;
-    if a < mem.chip_ram.len() {
-        return Some(mem.chip_ram[a]);
-    }
-    let slow = SLOW_RAM_BASE as usize;
-    if a >= slow && a < slow + mem.slow_ram.len() {
-        return Some(mem.slow_ram[a - slow]);
-    }
-    let mb = mem.mb_ram_base() as usize;
-    if a >= mb && a - mb < mem.mb_ram.len() {
-        return Some(mem.mb_ram[a - mb]);
-    }
-    let accel = ACCEL_RAM_BASE as usize;
-    if a >= accel && a - accel < mem.accel_ram.len() {
-        return Some(mem.accel_ram[a - accel]);
-    }
-    if let Some((board, off)) = mem.zorro.region_at(addr, 1) {
-        return Some(mem.zorro.board_ram(board)[off]);
-    }
-    None
+fn dma_ram_bytes(mem: &Memory, addr: u32, len: usize) -> Option<&[u8]> {
+    let (bank, off) = dma_ram_range(mem, addr, len)?;
+    let ram: &[u8] = match bank {
+        DmaBank::Chip => &mem.chip_ram,
+        DmaBank::Slow => &mem.slow_ram,
+        DmaBank::Motherboard => &mem.mb_ram,
+        DmaBank::Accelerator => &mem.accel_ram,
+        DmaBank::Zorro(board) => mem.zorro.board_ram(board),
+    };
+    Some(&ram[off..off + len])
 }
 
-/// 24-bit DMA bus-master byte write. Returns `false` when the target is not
-/// backed by RAM.
+fn dma_ram_bytes_mut(mem: &mut Memory, addr: u32, len: usize) -> Option<&mut [u8]> {
+    let (bank, off) = dma_ram_range(mem, addr, len)?;
+    let ram: &mut [u8] = match bank {
+        DmaBank::Chip => &mut mem.chip_ram,
+        DmaBank::Slow => &mut mem.slow_ram,
+        DmaBank::Motherboard => &mut mem.mb_ram,
+        DmaBank::Accelerator => &mut mem.accel_ram,
+        DmaBank::Zorro(board) => mem.zorro.board_ram_mut(board),
+    };
+    Some(&mut ram[off..off + len])
+}
+
+pub(crate) fn dma_read_byte(mem: &Memory, addr: u32) -> Option<u8> {
+    Some(dma_ram_bytes(mem, addr, 1)?[0])
+}
+
 pub(crate) fn dma_write_byte(mem: &mut Memory, addr: u32, b: u8) -> bool {
-    let a = addr as usize;
-    if a < mem.chip_ram.len() {
-        mem.chip_ram[a] = b;
-        return true;
+    let Some(byte) = dma_ram_bytes_mut(mem, addr, 1) else {
+        return false;
+    };
+    byte[0] = b;
+    true
+}
+
+/// When a timed device next changes, on its own, something the CPU or another
+/// bus master can observe without accessing the device: an interrupt line it
+/// drives, guest memory it writes by DMA, or a request for the bus.
+///
+/// Everything else a device does between accesses -- a status bit settling,
+/// a counter advancing -- needs no deadline: every CPU access to a device
+/// first brings it up to date, and a device tick is linear in the colour
+/// clocks it is handed, so one long tick up to the deadline leaves the
+/// device exactly where a run of short ticks would.
+///
+/// The CPU's event horizon (`Bus::cpu_event_horizon`) is the earliest of
+/// these across every device. A halted CPU's `STOP` fast-forward naps to it,
+/// and a `[cpu] jit` batch runs up to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceDeadline {
+    /// Nothing is scheduled: the device changes none of those until the CPU
+    /// accesses it.
+    Idle,
+    /// The earliest such change is this many colour clocks from now (at
+    /// least 1). It is a lower bound: nothing may happen before it, and it
+    /// may pass with nothing happening.
+    In(u32),
+    /// The device cannot say: it has no deadline model, or what it does is
+    /// driven by the host (a network frame, a plugin's own code). The
+    /// horizon then treats it as due within a short fail-safe cap, and an
+    /// optimisation that must be exact may not rely on the horizon at all.
+    Unknown,
+}
+
+impl DeviceDeadline {
+    /// A deadline from a device-internal "colour clocks until the next
+    /// event, `None` when nothing is scheduled" answer.
+    pub fn from_cck(cck: Option<u32>) -> Self {
+        cck.map_or(Self::Idle, |cck| Self::In(cck.max(1)))
     }
-    let slow = SLOW_RAM_BASE as usize;
-    if a >= slow && a < slow + mem.slow_ram.len() {
-        mem.slow_ram[a - slow] = b;
-        return true;
-    }
-    let mb = mem.mb_ram_base() as usize;
-    if a >= mb && a - mb < mem.mb_ram.len() {
-        mem.mb_ram[a - mb] = b;
-        return true;
-    }
-    let accel = ACCEL_RAM_BASE as usize;
-    if a >= accel && a - accel < mem.accel_ram.len() {
-        mem.accel_ram[a - accel] = b;
-        return true;
-    }
-    if let Some((board, off)) = mem.zorro.region_at(addr, 1) {
-        mem.zorro.board_ram_mut(board)[off] = b;
-        return true;
-    }
-    false
+}
+
+/// Where the video beam is, for a board that keeps time by the field (the
+/// Video Flyer's field clock). Only the bus's device tick knows it; a host
+/// built for a CPU access carries none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostBeam {
+    /// The line the beam is on.
+    pub vpos: u32,
+    /// Long-frame flag of the field the beam is in (LOF).
+    pub long_frame: bool,
+    /// Emulated field counter: it steps when the beam wraps to line 0.
+    pub frame: u64,
 }
 
 /// Which RAM bank a whole DMA span resolved to, plus the byte offset of
@@ -308,6 +281,8 @@ pub struct DeviceHost<'a> {
     /// ticks `memory_mut` unconditionally; latching on that would disable
     /// the data cache outright on such machines).
     wrote_memory: bool,
+    /// The beam position, on the bus's device tick (see [`HostBeam`]).
+    beam: Option<HostBeam>,
 }
 
 impl<'a> DeviceHost<'a> {
@@ -320,6 +295,7 @@ impl<'a> DeviceHost<'a> {
             self_slot: None,
             touched_memory: false,
             wrote_memory: false,
+            beam: None,
         }
     }
 
@@ -333,6 +309,7 @@ impl<'a> DeviceHost<'a> {
             self_slot: Some(slot),
             touched_memory: false,
             wrote_memory: false,
+            beam: None,
         }
     }
 
@@ -358,6 +335,7 @@ impl<'a> DeviceHost<'a> {
             self_slot: None,
             touched_memory: false,
             wrote_memory: false,
+            beam: None,
         }
     }
 
@@ -382,7 +360,19 @@ impl<'a> DeviceHost<'a> {
             self_slot: Some(slot),
             touched_memory: false,
             wrote_memory: false,
+            beam: None,
         }
+    }
+
+    /// The same host, carrying the beam position (the bus's device tick).
+    pub fn with_beam(mut self, beam: HostBeam) -> Self {
+        self.beam = Some(beam);
+        self
+    }
+
+    /// Where the beam is, when the host was built with it.
+    pub fn beam(&self) -> Option<HostBeam> {
+        self.beam
     }
 
     /// The guest memory the board DMAs into.
@@ -472,31 +462,16 @@ impl<'a> DeviceHost<'a> {
     /// one copy, with word or byte accesses left for a range that straddles
     /// banks or touches unmapped space.
     pub fn dma_ram(&self, addr: u32, len: usize) -> Option<&[u8]> {
-        let (bank, off) = dma_ram_range(self.mem, addr, len)?;
-        let ram: &[u8] = match bank {
-            DmaBank::Chip => &self.mem.chip_ram,
-            DmaBank::Slow => &self.mem.slow_ram,
-            DmaBank::Motherboard => &self.mem.mb_ram,
-            DmaBank::Accelerator => &self.mem.accel_ram,
-            DmaBank::Zorro(board) => self.mem.zorro.board_ram(board),
-        };
-        Some(&ram[off..off + len])
+        dma_ram_bytes(self.mem, addr, len)
     }
 
     /// Writable [`Self::dma_ram`]. A range that resolves counts as a DMA
     /// write for the CPU data-cache invalidation (`wrote_memory`).
     pub fn dma_ram_mut(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
-        let (bank, off) = dma_ram_range(self.mem, addr, len)?;
+        let data = dma_ram_bytes_mut(self.mem, addr, len)?;
         self.touched_memory = true;
         self.wrote_memory = true;
-        let ram: &mut [u8] = match bank {
-            DmaBank::Chip => &mut self.mem.chip_ram,
-            DmaBank::Slow => &mut self.mem.slow_ram,
-            DmaBank::Motherboard => &mut self.mem.mb_ram,
-            DmaBank::Accelerator => &mut self.mem.accel_ram,
-            DmaBank::Zorro(board) => self.mem.zorro.board_ram_mut(board),
-        };
-        Some(&mut ram[off..off + len])
+        Some(data)
     }
 
     /// Bulk DMA read into `buf` starting at Amiga `addr` (byte-granular 24-bit
@@ -584,16 +559,45 @@ pub trait ZorroDevice {
         None
     }
 
+    /// The board's boot ROM as (window offset, bytes), when the CPU may read
+    /// it as plain memory: reads there have no side effects and observe no
+    /// device state, and the bytes change only through a guest write to the
+    /// window. The batch CPU path (`[cpu] jit`) maps such a ROM directly,
+    /// the way it maps Kickstart, so a driver that executes in place from
+    /// the board window stops paying a device access for every opcode word.
+    /// `None` (the default) keeps every access on the device path.
+    ///
+    /// The bytes must stay at one address for as long as the board exists.
+    /// The batch path hands the core that address and the core keeps it
+    /// until its batch returns, and a batch can hold the access that makes
+    /// the board reset or rebuild itself. A board that renews its ROM
+    /// writes the new bytes into the same storage; it never swaps the
+    /// storage for another.
+    fn plain_rom(&self) -> Option<(u32, &[u8])> {
+        None
+    }
+
     /// Advance the device by the elapsed `cck` colour clocks. The bus calls
     /// every installed board at each timed-device boundary, then samples its
     /// interrupt lines. Boards own their internal idle fast paths.
     fn tick(&mut self, cck: u32, host: &mut DeviceHost);
 
-    /// Colour clocks until the board next needs a tick to change state on
-    /// its own (a timed drive's step coming due), for the emulator's idle
-    /// fast-forward; `None` when nothing is scheduled.
-    fn next_event_cck(&self) -> Option<u32> {
-        None
+    /// When the board next asserts an interrupt line, writes guest memory or
+    /// requests the bus on its own (see [`DeviceDeadline`]). The default is
+    /// [`DeviceDeadline::Unknown`]: a board that declares no deadline fails
+    /// safe, bounding the CPU's event horizon instead of being taken as idle.
+    fn next_deadline(&self) -> DeviceDeadline {
+        DeviceDeadline::Unknown
+    }
+
+    /// Whether the board is feeding host audio (a CD drive playing CD-DA,
+    /// a sound card playing) into one of Paula's mixer rings. Its tick
+    /// fills the ring before Paula drains it for the same span, so how the
+    /// time is cut into ticks changes what the mixer plays; the wait-loop
+    /// skip, which batches device time, waits while a board streams. A
+    /// board that streams audio must say so.
+    fn streams_audio(&self) -> bool {
+        false
     }
 
     /// INT2 (PORTS) line state. Level-sensitive: held true while asserted.
@@ -644,7 +648,9 @@ pub trait ZorroDevice {
     fn kind(&self) -> &'static str;
 }
 
+mod builtin_rom;
 mod state;
+pub use builtin_rom::BuiltinRom;
 pub use state::BoardDevice;
 
 impl ZorroDevice for BoardDevice {
@@ -670,6 +676,7 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::read(d, off, size, host),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::read(d.as_mut(), off, size, host),
+            BoardDevice::Flyer(d) => ZorroDevice::read(d.as_mut(), off, size, host),
         }
     }
 
@@ -695,6 +702,15 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::write(d, off, size, value, host),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::write(d.as_mut(), off, size, value, host),
+            BoardDevice::Flyer(d) => ZorroDevice::write(d.as_mut(), off, size, value, host),
+        }
+    }
+
+    fn plain_rom(&self) -> Option<(u32, &[u8])> {
+        match self {
+            BoardDevice::Filesys(d) => ZorroDevice::plain_rom(d),
+            BoardDevice::Copperhf(d) => ZorroDevice::plain_rom(d),
+            _ => None,
         }
     }
 
@@ -720,6 +736,7 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::peek_word(d, off),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::peek_word(d.as_ref(), off),
+            BoardDevice::Flyer(d) => ZorroDevice::peek_word(d.as_ref(), off),
         }
     }
 
@@ -745,15 +762,49 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::tick(d, cck, host),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::tick(d.as_mut(), cck, host),
+            BoardDevice::Flyer(d) => ZorroDevice::tick(d.as_mut(), cck, host),
         }
     }
 
-    fn next_event_cck(&self) -> Option<u32> {
+    fn next_deadline(&self) -> DeviceDeadline {
         match self {
-            BoardDevice::A2091(d) => ZorroDevice::next_event_cck(d),
-            BoardDevice::A4091(d) => ZorroDevice::next_event_cck(d),
-            BoardDevice::IdeZorro(d) => ZorroDevice::next_event_cck(d),
-            _ => None,
+            BoardDevice::A2091(d) => ZorroDevice::next_deadline(d),
+            BoardDevice::A4091(d) => ZorroDevice::next_deadline(d),
+            BoardDevice::A2065(d) => ZorroDevice::next_deadline(d),
+            #[cfg(feature = "wasm-boards")]
+            BoardDevice::Wasm(d) => ZorroDevice::next_deadline(d),
+            BoardDevice::Filesys(d) => ZorroDevice::next_deadline(d),
+            BoardDevice::Z3660(d) => ZorroDevice::next_deadline(d),
+            BoardDevice::Picasso2(d) => ZorroDevice::next_deadline(d.as_ref()),
+            BoardDevice::IdeZorro(d) => ZorroDevice::next_deadline(d),
+            BoardDevice::GraffityZ2(d) => ZorroDevice::next_deadline(d.as_ref()),
+            BoardDevice::GraffityZ3(d) => ZorroDevice::next_deadline(d.as_ref()),
+            BoardDevice::Toccata(d) => ZorroDevice::next_deadline(d.as_ref()),
+            #[cfg(feature = "mhi")]
+            BoardDevice::Mhi(d) => ZorroDevice::next_deadline(d.as_ref()),
+            #[cfg(feature = "cd32-fmv")]
+            BoardDevice::Cd32Fmv(d) => ZorroDevice::next_deadline(d.as_ref()),
+            BoardDevice::Copperhf(d) => ZorroDevice::next_deadline(d),
+            BoardDevice::Sf2000Sd(d) => ZorroDevice::next_deadline(d),
+            #[cfg(feature = "c3d")]
+            BoardDevice::C3d(d) => ZorroDevice::next_deadline(d.as_ref()),
+            BoardDevice::Flyer(d) => ZorroDevice::next_deadline(d.as_ref()),
+        }
+    }
+
+    fn streams_audio(&self) -> bool {
+        match self {
+            BoardDevice::A2091(d) => ZorroDevice::streams_audio(d),
+            BoardDevice::A4091(d) => ZorroDevice::streams_audio(d),
+            BoardDevice::IdeZorro(d) => ZorroDevice::streams_audio(d),
+            BoardDevice::Toccata(d) => ZorroDevice::streams_audio(d.as_ref()),
+            #[cfg(feature = "mhi")]
+            BoardDevice::Mhi(d) => ZorroDevice::streams_audio(d.as_ref()),
+            #[cfg(feature = "cd32-fmv")]
+            BoardDevice::Cd32Fmv(d) => ZorroDevice::streams_audio(d.as_ref()),
+            #[cfg(feature = "wasm-boards")]
+            BoardDevice::Wasm(d) => ZorroDevice::streams_audio(d),
+            _ => false,
         }
     }
 
@@ -779,6 +830,7 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::int2_line(d),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::int2_line(d.as_ref()),
+            BoardDevice::Flyer(d) => ZorroDevice::int2_line(d.as_ref()),
         }
     }
 
@@ -804,6 +856,7 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::int6_line(d),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::int6_line(d.as_ref()),
+            BoardDevice::Flyer(d) => ZorroDevice::int6_line(d.as_ref()),
         }
     }
 
@@ -829,6 +882,7 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::take_activity(d),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::take_activity(d.as_mut()),
+            BoardDevice::Flyer(d) => ZorroDevice::take_activity(d.as_mut()),
         }
     }
 
@@ -854,6 +908,7 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::take_pending_dma_writes(d),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::take_pending_dma_writes(d.as_mut()),
+            BoardDevice::Flyer(d) => ZorroDevice::take_pending_dma_writes(d.as_mut()),
         }
     }
 
@@ -879,6 +934,7 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::reset(d),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::reset(d.as_mut()),
+            BoardDevice::Flyer(d) => ZorroDevice::reset(d.as_mut()),
         }
     }
 
@@ -904,6 +960,39 @@ impl ZorroDevice for BoardDevice {
             BoardDevice::Sf2000Sd(d) => ZorroDevice::kind(d),
             #[cfg(feature = "c3d")]
             BoardDevice::C3d(d) => ZorroDevice::kind(d.as_ref()),
+            BoardDevice::Flyer(d) => ZorroDevice::kind(d.as_ref()),
+        }
+    }
+}
+
+impl BoardDevice {
+    /// The firmware this board serves from the binary rather than from its
+    /// own serialized state ([`BuiltinRom`]). Every board is listed so a new
+    /// one has to decide: a board that keeps its ROM bytes in a serialized
+    /// field (or maps none) has nothing here.
+    pub fn builtin_roms(&self) -> Vec<BuiltinRom> {
+        match self {
+            BoardDevice::Copperhf(_) => vec![BuiltinRom::Copperhf],
+            #[cfg(feature = "wasm-boards")]
+            BoardDevice::Wasm(d) => d.builtin_roms(),
+            BoardDevice::A2091(_)
+            | BoardDevice::A4091(_)
+            | BoardDevice::A2065(_)
+            | BoardDevice::Filesys(_)
+            | BoardDevice::Z3660(_)
+            | BoardDevice::Picasso2(_)
+            | BoardDevice::IdeZorro(_)
+            | BoardDevice::GraffityZ2(_)
+            | BoardDevice::GraffityZ3(_)
+            | BoardDevice::Toccata(_)
+            | BoardDevice::Sf2000Sd(_)
+            | BoardDevice::Flyer(_) => Vec::new(),
+            #[cfg(feature = "c3d")]
+            BoardDevice::C3d(_) => Vec::new(),
+            #[cfg(feature = "mhi")]
+            BoardDevice::Mhi(_) => Vec::new(),
+            #[cfg(feature = "cd32-fmv")]
+            BoardDevice::Cd32Fmv(_) => Vec::new(),
         }
     }
 }

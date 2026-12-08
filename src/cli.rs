@@ -78,9 +78,10 @@ pub struct CliArgs {
     /// with --screenshot-after/--dump-frames to bound the run).
     /// Repeatable, like `--screenshot-after`.
     pub save_state_after: Vec<(f32, PathBuf)>,
-    /// `--gif-after SECS PATH`: write an animated GIF of the presented
+    /// `--gif-after SECS PATH`: write an animated clip of the presented
     /// frames from SECS emulated seconds for `--gif-seconds` (default
-    /// `[recording] clip_seconds`). Repeatable; the run ends once every
+    /// `[recording] clip_seconds`), an APNG when PATH ends in `.png` or
+    /// `.apng` and a GIF otherwise. Repeatable; the run ends once every
     /// clip is complete.
     pub gif_after: Vec<(f32, PathBuf)>,
     /// `--gif-seconds N`: how many emulated seconds each `--gif-after`
@@ -225,6 +226,8 @@ pub struct CliArgs {
     /// `--list-net-interfaces`: print adapters usable for bridging and exit.
     pub list_net_interfaces: bool,
     pub list_disks: bool,
+    /// `--list-cd-drives`: print the host's CD/DVD drives and exit.
+    pub list_cd_drives: bool,
     /// The privileged half of the host-disk opener, and everything the
     /// unprivileged half wrote for it. What the words mean is private to those
     /// two halves and differs by host -- Windows names a process and a file to
@@ -546,6 +549,7 @@ where
     let mut list_monitors = false;
     let mut list_net_interfaces = false;
     let mut list_disks = false;
+    let mut list_cd_drives = false;
     // Only the hosts with a privileged half of their own ever fill this in;
     // macOS has `authopen` and needs none.
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
@@ -581,6 +585,9 @@ where
             }
             "--list-disks" => {
                 list_disks = true;
+            }
+            "--list-cd-drives" => {
+                list_cd_drives = true;
             }
             "--list-drive-profiles" => {
                 list_drive_profiles = true;
@@ -1373,11 +1380,17 @@ where
                 )?;
                 freeze_after.push(secs);
             }
-            "--cartridge" => {
-                overrides.cartridge = Some(
+            "--cartridge-rom" => {
+                overrides.cartridge_rom = Some(
                     args.next()
-                        .ok_or_else(|| anyhow!("--cartridge requires a model (none/hrtmon)"))?,
+                        .ok_or_else(|| anyhow!("--cartridge-rom requires an image path"))?,
                 );
+            }
+            "--cartridge" => {
+                overrides.cartridge =
+                    Some(args.next().ok_or_else(|| {
+                        anyhow!("--cartridge requires a model (none/hrtmon/demon2)")
+                    })?);
             }
             "--press-after" => {
                 const USAGE: &str = "--press-after requires SECS KEY";
@@ -1440,12 +1453,24 @@ where
                 )?;
                 let path = args.next().ok_or_else(|| anyhow!(USAGE))?;
                 // The tolerance is optional and numeric; anything else is
-                // the next flag or a positional path and stays put.
-                let tolerance = match args.peek().and_then(|t| Tolerance::parse(t)) {
-                    Some(tolerance) => {
-                        args.next();
-                        tolerance
-                    }
+                // the next flag or a positional path and stays put. A number
+                // that is no tolerance is a mistake, though, not a ROM path.
+                let tolerance = match args.peek() {
+                    Some(token) => match Tolerance::parse(token) {
+                        Some(tolerance) => {
+                            args.next();
+                            tolerance
+                        }
+                        None if token.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                            && token.parse::<f64>().is_ok() =>
+                        {
+                            bail!(
+                                "--expect-screenshot TOLERANCE must be a fraction from 0 to 1 \
+                                 or a whole number of pixels, got {token}"
+                            );
+                        }
+                        None => Tolerance::Exact,
+                    },
                     None => Tolerance::Exact,
                 };
                 expect_screenshot.push(ExpectShotSpec {
@@ -2090,6 +2115,7 @@ where
         list_monitors,
         list_net_interfaces,
         list_disks,
+        list_cd_drives,
         host_disk_broker,
         net_helper_action,
         list_sampler_inputs,
@@ -2190,8 +2216,8 @@ fn help_text() -> String {
          --warp-boot                    warp the boot: unthrottled until the boot storage has\n  \
          \x20                            been idle for [emulation] warp_boot_idle seconds\n  \
          --warp-until SECS              warp the boot until an absolute emulated time\n  \
-         --model NAME                   machine profile: A1000, A500, A500OCS, A500Plus, A600,\n  \
-         \x20                              A1200, A3000, A4000, CDTV, CD32\n  \
+         --model NAME                   machine profile: A1000, A500, A500OCS, A500Plus, A2000,\n  \
+         \x20                              A600, A1200, A3000, A4000, CDTV, CD32\n  \
          --chipset NAME                 chipset preset: OCS, ECS, or AGA\n  \
          --video STANDARD               video timing: PAL or NTSC\n  \
          --cpu MODEL                    CPU: 68000, 68010, 68EC020, 68020, 68030, 68040, or\n  \
@@ -2207,9 +2233,8 @@ fn help_text() -> String {
          --clipboard / --no-clipboard   share the host clipboard with the guest's\n  \
          \x20                            clipboard.device; fits an extra autoconfig board,\n  \
          \x20                            so it is off unless asked for (default: off)\n  \
-         --cartridge MODEL              freezer cartridge: none (default) or hrtmon (the\n  \
-         \x20                            bundled HRTMon monitor, entered with --freeze-after,\n  \
-         \x20                            the Freeze menu item, or cartridge.freeze)\n  \
+         --cartridge MODEL              freezer cartridge: none, hrtmon or demon2\n  \
+         --cartridge-rom PATH           cartridge image (required for DeMoN II)\n  \
          --chip SIZE                    chip RAM size, e.g. 512K, 1M, 2M\n  \
          --fast SIZE                    Zorro II fast RAM size, e.g. 0, 1M, 4M, 8M\n  \
          --slow SIZE                    trapdoor slow RAM at $C00000, e.g. 0, 512K\n  \
@@ -2283,8 +2308,9 @@ fn help_text() -> String {
          \x20                            <stem>.diff.png and exits with status 3 at the end\n  \
          --save-state-after SECS PATH   write a save state to PATH after SECS emulated seconds,\n  \
          \x20                            then keep running\n  \
-         --gif-after SECS PATH          write an animated GIF of the display starting at SECS\n  \
-         \x20                            emulated seconds to PATH, then exit\n  \
+         --gif-after SECS PATH          write an animated clip of the display starting at SECS\n  \
+         \x20                            emulated seconds to PATH, then exit: an APNG when PATH\n  \
+         \x20                            ends in .png or .apng, a GIF otherwise\n  \
          --gif-seconds N                emulated seconds each --gif-after clip covers\n  \
          \x20                            (default: [recording] clip_seconds, 10)\n  \
          --load-uss PATH                import a WinUAE state; requires its matching Kickstart\n  \
@@ -2358,8 +2384,8 @@ fn help_text() -> String {
          --insert-cd-after SECS PATH    swap the CD image (cue/iso/nrg/chd) in the machine's CD\n  \
          \x20                            drive (CDTV, CD32, or a SCSI CD-ROM unit) after\n  \
          \x20                            SECS seconds\n  \
-         --freeze-after SECS            press the freezer cartridge's button (--cartridge\n  \
-         \x20                            hrtmon) after SECS seconds\n  \
+         --freeze-after SECS            press the fitted freezer cartridge's button\n  \
+         \x20                            after SECS seconds\n  \
          --audio                        enable real-time stereo audio output via cpal (default)\n  \
          --noaudio                      disable real-time audio output\n  \
          --audio-device NAME            host audio output device (substring match)\n  \
@@ -2370,6 +2396,8 @@ fn help_text() -> String {
          --list-net-interfaces          list adapters usable for bridged Ethernet and exit\n  \
          --list-disks                   list the host disks that can be given to a machine,\n  \
          \x20                            and exit\n  \
+         --list-cd-drives               list the host CD/DVD drives, named as a CD image\n  \
+         \x20                            ([cd] image, a CD slot, --insert-cd-after), and exit\n  \
          --list-drive-profiles          list the built-in hard-drive profiles (for timing /\n  \
          \x20                            --hd-timing) and exit\n  \
          --install-net-helper           install Linux bridge helper (CAP_NET_RAW only)\n  \

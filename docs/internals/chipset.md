@@ -23,6 +23,10 @@ including spans crossing scanlines and frames.
 Agnus owns the beam: `vpos`/`hpos` counters advanced per colour clock, PAL
 (313 lines, 227 CCK/line) and NTSC (263 lines with long/short line
 alternation) geometry, the long-field flag for interlace, and VPOSR/VHPOSR.
+The long/short line toggle runs whenever the PAL decodes are off and
+BEAMCON0.LOLDIS is clear, on a programmable scan as well: VARBEAMEN lines
+then alternate HTOTAL + 1 and HTOTAL + 2 colour clocks, which is why the
+programmable display modes set LOLDIS.
 It also owns DMACON and the display-fetch machinery: for FMODE=0 fetches
 the per-line fetch table comes from the DDF sequencer flop model
 (`src/chipset/ddf_sequencer.rs`; see the [arbitration model](timing) for
@@ -60,12 +64,16 @@ replaces only that half of the DMA-advanced value, which programs exploit
 to flip 8-bitplane double buffers with half the Copper writes: the modulo
 is sized so the end-of-frame carry lands the high half on the next
 buffer, and only the PTL half is rewritten per frame.
+The [pointer-write collision note](a500-bitplane-pointer-collision-2026-10-20.md)
+records A500 collision-witness captures in which an OCS/ECS BPLxPT half-write
+one CCK before that plane's data fetch is lost, leaving the DMA-advanced
+pointer.
 
 Agnus revisions are modelled independently of Denise (machines shipped
 mixed): OCS (8370/8371), ECS 8372A (1M chip RAM reach), ECS 8375 (2M), and
 AGA Alice (2M, HRM IDs $23/$33). VPOSR bits 8-14 report the chipset ID:
-$00 on OCS, $20/$30 (PAL/NTSC) on every ECS Agnus regardless of revision,
-and the Alice IDs above. The ECS Agnus adds DIWHIGH and the
+$00/$10 (PAL/NTSC) on OCS, $20/$30 on every ECS Agnus regardless of
+revision, and the Alice IDs above. The ECS Agnus adds DIWHIGH and the
 implemented subset of BEAMCON0 (PAL/VARBEAMEN/LOLDIS/HARDDIS and friends);
 Alice adds the FMODE wide-fetch latch, which scales the bitplane and
 sprite fetch quanta (FMODE=0 stays byte-identical to the OCS/ECS slot
@@ -75,8 +83,12 @@ FMODE `10` page mode duplicates the first 16-bit word while advancing the
 pointer by the full 32-bit width. Fetch bandwidth also bounds valid AGA plane
 counts: FMODE0 permits 8/4/2 planes in lo-res/hi-res/SHRES, FMODE1-2 permits
 8/8/4, and FMODE3 permits eight in every resolution. An overprogrammed count
-fetches no bitplanes rather than clamping. FMODE's BSCAN2 and SSCAN2 bits
-repeat bitplane and sprite data on successive display lines. SSCAN2 also masks
+fetches no bitplanes rather than clamping. BSCAN2 controls bitplane scan
+doubling. With SSCAN2 set, SPRxPOS.SH10 selects doubling independently
+for each sprite. Alice fetches that sprite's data only on lines whose
+parity matches its vertical start. Lisa displays the held words on the
+other lines, and those chip-bus slots are free. A channel with SH10 clear
+continues fetching every line. SSCAN2 also masks
 the high bit of Lisa's sprite horizontal comparator: HSTART `$100..$1FF`
 aliases `$000..$0FF` while the bit is active. DblPAL/DblNTSC modes rely on that
 alias for the Workbench pointer. DMA sprite data becomes armed at its channel's
@@ -87,26 +99,95 @@ match occurred after the DMA fetch. Each match uses FMODE and the sprite's
 armed latch at that beam position: a same-line FMODE change can add or remove
 the second match, and a SPRxCTL write between matches suppresses it until
 SPRxDATA arms the channel again. The renderer and live collision path use
-these same beam-timed decisions.
+these same beam-timed decisions. A sprite widened by FMODE's SPR32/SPAGEM
+bits collides over every word its serializer shifts out, 32 or 64 sprite
+pixels, the same pixels the renderer draws; a manually written SPRxDATA
+word repeats across that width in both paths.
+
+Lisa has its own HBSTRT and HBSTOP comparators. Bits 7-0 select the colour
+clock and bits 10-8 select one of its eight 35 ns samples. BPLCON0.ECSENA
+and BPLCON3.EXTBLKEN enable the programmable horizontal output blank.
+Wrapped windows can blank both edges of the image. The native SHRES canvas
+preserves a transition within a single hi-res pixel. ECS Agnus retains its
+whole-clock comparator. [Commodore AA chipset specification](https://github.com/nonarkitten/amiga_replacement_project/blob/143ad5f1b5acae093ea66186e832a8ab4fb1bc0f/Specifications_AA_Chipset-Manual-ENG.pdf)
+
+ECS Denise has no blank comparators of its own. BPLCON3.EXTBLKEN, enabled
+by BPLCON0.ECSENA, switches it from its fixed internal blank decode to its
+CBL* pin, which Agnus's CSY* pin drives: with BEAMCON0.BLANKEN that pin
+carries composite blank, so the picture blanks from HBSTRT to HBSTOP;
+without it the pin carries composite sync and the picture blanks for the
+sync pulse alone (the programmed HSSTRT..HSSTOP pulse under VARCSYEN; the
+hardwired pulse lies inside the fixed blank and hides nothing). With
+BLANKEN and VARCSYEN both set the pin is active only where the two
+windows overlap. BLANKEN by itself therefore changes nothing in the
+picture, and an OCS Denise beside an ECS Agnus always blanks on its fixed
+decode. Only the horizontal window of the pin is modelled: its vertical
+component (programmed vertical blank without VARVBEN, sync serration and
+equalisation) is not. [Commodore 8373 Denise specification](https://github.com/nonarkitten/amiga_replacement_project/blob/143ad5f1b5acae093ea66186e832a8ab4fb1bc0f/denise/refs/Denise_specification.pdf)
 
 The CPU sees the reach too: the motherboard decode (Gary and equivalents)
 routes the whole $000000-$1FFFFF window to Agnus, which decodes only as
-many address bits as its DRAM reach, so the fitted chip RAM image repeats
-across the window. A 512K OCS machine mirrors chip RAM at
+many address bits as it is wired to see, so the fitted chip RAM image
+repeats across the window. A 512K OCS machine mirrors chip RAM at
 $080000/$100000/$180000, and the 8372A (A20 unused) repeats its 1M image
 at $100000, while addresses past the fitted RAM inside one image select
-no DRAM bank and stay open bus ($080000-$0FFFFF on an 8372A with 512K
+no DRAM bank and stay open bus ($0C0000-$0FFFFF on an 8372A with 768K
 fitted). Kickstart's chip sizing detects the wrap and still reports the
 fitted size. Action Replay freeze-disk loaders are a regression example:
 they park the supervisor stack at $100000 on a 512K OCS machine and rely
 on the pushes landing at the top of chip RAM.
 
+An 8372A machine with 512K of chip RAM mirrors like OCS, not like a 1M
+machine with half its RAM missing. The 8372A's A19 input selects its
+second 512K DRAM bank, and the board straps that pin (JP2 on the A500
+rev 6A) to CPU A19 only when the second bank is chip RAM. In the 512K
+position it follows CPU A23, which is what puts the second bank at
+$C00000 as trapdoor RAM, so a chip-window access always reaches Agnus
+with A19 low and the first bank answers at $080000/$100000/$180000.
+Loaders that size chip RAM by writing at $080000 and looking for the
+alias at $000000 depend on it: a cracked Cannon Fodder unpacks to
+$080000 when it finds no alias, and ran into a Guru on the ECS-Agnus
+512K + 512K A500 while the mirror was missing. vAmiga maps the window
+the same way.
+
+The strap only rewires the CPU's path into Agnus. The second bank is
+still Agnus's own, and its DMA keeps the 8372A's full 1M reach: the DMA
+pointers hold bit 19, and any DMA address with it set
+($080000-$0FFFFF) selects the second bank, which on this strapping is
+the trapdoor RAM the CPU sees at $C00000. Blitter, bitplane, sprite,
+Copper, disk and audio DMA at $080000 + n therefore read and write
+$C00000 + n. With no trapdoor RAM fitted (or past the part of the bank
+that is), writes go nowhere and reads float to the last value the chip
+data bus carried, usually the word the previous DMA slot moved: blitter
+and disk DMA latch each word they transfer into `Bus.data_bus`, as the
+display and audio fetches do. The first bank holds the chip RAM,
+repeating through its 512K when less is fitted, and an address past
+$0FFFFF (a Copper PC stepping off the end of the second bank) wraps to
+$000000, since the 8372A has no A20. The CPU samples trapdoor RAM at its
+granted bus slot, as it does chip RAM, because DMA can change that
+RAM in the cycle's trailing colour clock. `src/chipset/dma_ram.rs`
+decodes these addresses for the channels. The renderer's frame image
+lays out both banks for fetches it replays, with trapdoor RAM at $080000
+and smaller chip RAM once per repeat, and the debuggers disassemble
+Copper lists through the same DMA view. vAmiga models the same DMA view as its
+"ECS memory mirroring" option (on by default). OCS pointers hold only 19
+bits, so a 512K OCS machine wraps the same DMA onto chip RAM. A
+regression example: the ALARM demo 1824 Overture double-buffers through
+a pointer whose swap is two bytes off, so every other frame it clears
+and draws a screen at $0A0964. On a 512K + 512K A500 rev 6A that lands
+harmlessly in free trapdoor RAM, as it does in chip RAM on a 1M machine.
+Wrapped onto chip RAM, it wiped the demo's own code
+([#1031](https://github.com/CopperlineHQ/Copperline/issues/1031)).
+
 Sprite DMA is modelled at the register level, the way the chips work:
 there is no separate "descriptor" concept. Each channel keeps Agnus-side
 copies of its SPRxPOS/SPRxCTL words and the vertical comparator values
 derived from them, updated identically by DMA fetches and by CPU/Copper
-pokes (POS supplies the vertical start's low bits, CTL the high bit, the
-whole vertical stop, and disarms the display latches). At each line start
+pokes (POS supplies the vertical start's low bits, CTL the high bits, the
+whole vertical stop, and disarms the display latches). The comparators
+are nine bits wide on OCS; the ECS Agnus and Alice add a tenth start and
+stop bit from SPRxCTL bits 6 and 5 (SV9, EV9), which is what lets a
+sprite sit below line 511 of a programmable scan. At each line start
 the comparators run: passing vstart sets the channel's DMA flip-flop,
 passing vstop clears it -- even when SPREN is off, which is what leaves a
 sprite dead until the next field when software disables DMA across its
@@ -120,7 +201,16 @@ the two slots is seen by DATB but not DATA. The vertical-blank reset
 (PAL line $19, NTSC line $14 -- sprite DMA is inhibited above it) forces
 every channel's vstop to that line, which is how each field's first
 control-word fetch happens; software reloads SPRxPT each vblank to point
-it at the sprite list. An "inverted" pair (vstop before vstart, or a
+it at the sprite list. The reset line itself is still vertical blank for
+the comparators: a VSTART or VSTOP equal to it matches neither when a
+control word fetched or written on that line lands nor at a later line
+start, so PAL line $1A (NTSC $15) is the first a sprite can display, and
+a first pair naming the reset line fetches no data and waits, pointer
+parked on its next pair, for its VSTOP (vAmiga's `inVBlankArea`, the
+Minimig sprite DMA engine's `vbl` term; `timing-test/sprprobe-vblankline`).
+Starting the channel there instead read a field's worth of the list as
+sprite data and, with SPRxPT left to walk, put the walk out of step. An
+"inverted" pair (vstop before vstart, or a
 $0000/$0000 terminator) simply parks the comparators on values the beam
 has passed or never shows: the terminator decodes to vstart=vstop=0 and
 the channel stays silent until the next field's reset.
@@ -163,15 +253,17 @@ A/B barrel-shifter carry is a datapath latch and survives BLTSIZE row
 boundaries; first/last masks, area-fill state, and modulos remain row
 scoped. ECS adds BLTSIZV/BLTSIZH for larger blits.
 
-Normal blits snapshot their A/B source words at BLTSIZE while C reads stay
-live. An ordered overlay records D writes so overlapping A/B reads can see
-the blit's own output. Ascending, zero-modulo transfers skip that overlay
-when the complete D byte span is disjoint from both enabled source spans
-and every span maps directly into populated chip RAM. Descending, strided,
-wrapping, aliased, or potentially overlapping transfers keep the general
-path. The snapshots, bus slots, and progressive D writes are unchanged.
-Save states retain the existing overlay fields: older active states with
-an overlay still resume, while new proven-disjoint blits save an empty one.
+A/B/C DMA reads chip RAM live at each granted slot, so concurrent CPU writes
+and earlier D-channel writes from an overlapping blit are visible to subsequent
+source fetches directly without a pre-read source snapshot or D overlay (see
+[Blitter timing](timing.md)). The legacy snapshot and overlay fields remain on
+the save-state struct only so older active saves still deserialize; new blits
+leave them empty.
+
+On the A1200 and A4000, Alice's blitter-completion signal inhibits the
+motherboard blitter slowdown for the final normal-mode destination write.
+A waiting CPU can still take a preceding body slot, and fixed DMA keeps
+its usual priority over the final write.
 
 ## Paula (`paula.rs`)
 
@@ -192,7 +284,14 @@ of propagation to the CPU IPL pins (see [interrupt-recognition latency](timing.m
   after the raise rather than a whole idle step late. Without that bound
   the handler entry jitters across raster lines, which breaks software
   that rewrites sprite descriptors straight after the vertical-blank
-  interrupt (regression example: *Spooky Town* by Ghostown).
+  interrupt (regression example: *Spooky Town* by Ghostown). The
+  fast-forward is bounded by interrupts still to come as well, each device
+  reporting the earliest moment it can raise one (the CPU's event horizon,
+  [](cpu.md#interrupts-and-stop)). For an audio channel
+  playing from DMA that is the end of its block: `Paula::next_audio_irq_cck`
+  places it from the words the length counter still has to count, so a
+  nap that starts anywhere in a block ends at the block-end interrupt
+  rather than running through it.
 
 The rest of Paula:
 
@@ -229,7 +328,9 @@ The rest of Paula:
 - **Serial**: SERDAT through a one-word transmit buffer and a timed shift
   register to the configured serial sink (stdout by default; see
   [peripherals](peripherals.md#serial-sink)); SERDATR reports
-  TBE/TSRE/RBF. DiagROM's diagnostic stream arrives this way.
+  TBE/TSRE/RBF. A zero SERDAT clears the waiting word and leaves an active
+  shift running. An 8-bit NUL frame includes its stop bit ($0100).
+  DiagROM's diagnostic stream arrives this way.
 - **Disk registers**: DSKLEN/DSKBYTR/DSKSYNC/DSKDAT and the disk-block
   interrupt, fed by the floppy controller below.
 - **Pots**: POTGO/POTGOR's integrating converter is H-sync-clocked. START
@@ -244,6 +345,15 @@ The rest of Paula:
   is explicitly zero. Software that writes POTGO=$FFFF to read POTxDAT back as
   ~0 (e.g. the Bitmap Brothers input poll) depends on the output-high path.
 
+`JOY0DAT`/`JOY1DAT` (`$00A`/`$00C`) and `JOYTEST` (`$036`) sit on Denise's
+quadrature counters (owned by the controller-port state in `src/bus.rs`):
+`JOYTEST` loads bits 7-2 of all four counters simultaneously regardless of
+what device is plugged into each port, leaving bits 1-0 (the quadrature input
+pins, bits 9-8 and 1-0 of the 16-bit word) unaffected. Reading `JOYxDAT` on a
+joystick or CD32-pad port combines the switch-driven quadrature bits 1-0 with
+the retained counter bits 7-2; an analogue paddle port overlays its button
+bits on top of the counters.
+
 ## Denise (`denise.rs`)
 
 Palette (32 12-bit entries as seen by OCS/ECS; the store is the AGA
@@ -254,13 +364,41 @@ display window (DIWSTRT/DIWSTOP, ECS DIWHIGH), sprite
 position/control/data registers, and CLXCON/CLXDAT collision detection.
 On Lisa, CLXCON2 extends the plane match to planes 7-8 in both the rendered
 and live beam-timed collision paths. Denise revisions: OCS 8362,
-ECS 8373, AGA Lisa (DENISEID $00F8). The AGA decode adds 8 bitplanes,
-HAM8, the BPLCON4 BPLAM pixel-index XOR mask, and the OSPRM/ESPRM sprite
-palette banks. The two BPLCON4 fields are on different Lisa timing paths:
+ECS 8373, AGA Lisa. DENISEID reads $FFFC from the 8373; Lisa drives only
+the low byte ($F8) and the motherboard supplies the high one: $00 on the
+A1200 and CD32, $FC on the A4000. The AGA decode adds 8 bitplanes,
+HAM8, the BPLCON4 BPLAM palette-address XOR mask, and the OSPRM/ESPRM sprite
+palette banks. Lisa also decodes both HAM modes in every resolution; OCS
+and ECS Denise decode at most two planes in super-hires, which keeps HAM
+out of it there.
+
+Each revision latches only the control bits it has flip-flops for, and
+the render replay is given the latched value. OCS Denise has no BPLCON3
+and no BPLCON2.KILLEHB, so six planes without HAM or dual playfield are
+always extra-half-brite on it; ECS Denise and Lisa honour KILLEHB without
+ECSENA. ECS Denise implements four BPLCON3 bits (BRDRBLNK, BRDNTRAN,
+ZDCLKEN, EXTBLKEN): the sprite-resolution, playfield 2 offset,
+border-sprite and palette-bank fields are Lisa's, and writing them on the
+8373 leaves its fixed behaviour in place. BPLCON3 latches every write on
+both chips; ECSENA gates the border, genlock and blank features where
+they are used, so software can write the register first and enable it
+later. BRDRBLNK blanks everything Denise treats as border, which is not
+only the area outside the DIW comparator window: the stretch between
+DIWSTRT and the rasterline's first BPL1DAT load, and the whole of a line
+with no BPL1DAT load, are border too (see video.md, the display gate). A
+BRDRBLNK toggle takes effect mid-line at the colour-output position of
+the write. The two BPLCON4 fields are on different Lisa timing paths:
 the low byte that selects sprite palette bases (ESPRM/OSPRM) reaches sprite
 colour lookup on an earlier sprite palette-control path than ordinary COLORxx
 palette writes, while the high-byte BPLAM XOR continues on the normal
-bitplane/control path. AGA also widens dual
+bitplane/control path. Lisa selects the winning playfield from the raw plane
+bits, adds the PF2 palette offset when appropriate, then applies BPLAM to
+the colour address. The XOR therefore cannot change sprite priority.
+Lisa HAM6 loads all 24 bits of a base colour and retains both nibbles of
+each unmodified component. In HAM6 and HAM8 the XOR mask selects the
+operation and base palette entry. Component writes use the raw bitplanes,
+as in [WinUAE's HAM XOR fix](https://github.com/tonioni/WinUAE/commit/13d09ad85c0d029c52122c6378baf82ce75e0b26).
+AGA also widens dual
 playfield: OCS/ECS split six bitplanes into two three-bit fields (PF1 =
 planes 1/3/5, PF2 = planes 2/4/6), while Lisa extends each field to four
 bits by feeding bitplane 7 into PF1 and bitplane 8 into PF2, so a 7-8
@@ -296,6 +434,14 @@ DIWHIGH and then touches DIWSTRT/DIWSTOP falls back to the implicit
 window, so the replay must drop the stale DIWHIGH on those writes rather
 than hold it.
 
+Lisa's DIWHIGH also carries two fine bits per edge (bits 4-3 for the
+start, 12-11 for the stop): H1 is a 70 ns step and H0 a 35 ns step below
+the low-resolution position DIWSTRT/DIWSTOP name, in every resolution.
+They extend the window comparators, not the bitplane position, so an edge
+moves across a picture that stays put. ECS Denise has no such bits. The
+beam-timed collision path and the frame analyzer's window markers still
+use the low-resolution window.
+
 DIWSTRT value zero is still a real Denise comparator position. The emulator
 only treats the display window as unprogrammed when DIWSTRT and DIWSTOP are
 both zero; a zero start paired with a non-zero stop opens the window at beam
@@ -312,19 +458,34 @@ line N writing the lower band's DIW, mode and bitplane pointers, and let
 the new DIWSTRT match open the band at line N+1 (Kang Fu CD32's status bar
 is the regression example; a level test resumed fetching in the tail of
 line N and raced the pointer writes). The flop is evaluated at every line
-start and after DIW writes; the video standard's fixed line 312 (PAL) or
-262 (NTSC) forces a reset (winning over a DIWSTRT match on that line), so
-a window whose DIWSTOP line the beam never reaches stays open only to the
-end of its own frame and the next frame's top starts closed. On the
-hardwired beam schedule the comparator is the fixed standard line,
-exactly as vAmiga models it: an interlaced short field ends one line
-earlier and is not force-reset. VARBEAMEN bypasses the hardwired sync
-decode and its programmable frame may end before line 312 or run past it
-mid-frame (DblPAL), so there the reset follows the programmable frame's
-last line instead. The `vdiwprobe-flop` golden render pins the
-progressive-PAL case, where the fixed line and the frame's last line
-coincide; no hardware evidence yet pins the reset line on short fields
-or programmable totals. The latch is part of the save state: it is
+start and after DIW writes; the last raster line of the field being
+scanned forces a reset (winning over a DIWSTRT match on that line), so a
+window whose DIWSTOP line the beam never reaches stays open only to the
+end of its own field and the next field's top starts closed. That line
+follows the field: 312 (PAL) or 262 (NTSC) on a progressive or interlaced
+long field, one line earlier (311 / 261) on an interlaced short field,
+and the programmable frame's last line under VARBEAMEN, whose frame may
+end before line 312 or run past it mid-frame (DblPAL). The A1000's
+original DIP Agnus (8361/8367) is the exception: its vertical blank starts
+on line zero and forces the window closed there, so an open window shows
+every field's last line and the next field's line zero never fetches
+(WinUAE and Minimig model the same split). Copperline has no separate
+revision for the DIP Agnus yet; it is the OCS Agnus of the machine with
+the A1000's WCS at `$FC0000`.
+
+The short field's own reset keeps the two fields of an interlaced screen
+aligned when its DIWSTOP is the long field's last line. vAmiga resets on
+the fixed standard line only, which a short field never reaches: the
+window then carries across the wrap and the long field fetches from the
+top of the frame, one field shifted against the other, which a woven
+picture shows as swapped fields. The Video Toaster 4.2 switcher is the
+regression example: its NTSC interlaced screen (DIWSTRT line 21, DIWSTOP
+line 262) has planes of exactly 481 rows, the 241 lines the long field
+shows (21-261) and the 240 the short field shows when its line 261
+closes the window (21-260). The `vdiwprobe-flop` golden render pins the
+progressive-PAL case and `vdiwprobe-lace` the interlaced one; no hardware
+photograph pins the reset line on programmable totals yet. The latch is
+part of the save state: it is
 history-dependent, and control sessions can snapshot mid-frame where no
 register-derived reconstruction is exact.
 
@@ -350,6 +511,12 @@ BPLCON0 LACE is set; outside interlace it holds its value -- the power-on
 state is set, so progressive fields normally read LOF=1, and a value
 written through VPOSW persists until the next laced toggle. Non-laced
 frame timing always uses the long frame length regardless of the latch.
+A programmable scan (BEAMCON0.VARBEAMEN) replaces the fixed counts with
+VTOTAL + 1 lines, and under interlace its long field runs VTOTAL + 2
+lines, as the AA register list describes VTOTAL. WinUAE extends the
+field by the latch alone (VTOTAL + 1 + LOF), which differs for a
+non-laced scan with the latch set; that case stays at VTOTAL + 1 here
+until a hardware measurement settles it.
 The held power-on state matters for the phase: the first field after
 software enables LACE toggles to a short field, as on real hardware,
 which is the absolute field order that software pairing its per-field
@@ -368,7 +535,10 @@ the extra cycle), matching the CIASetInt latency observable from the CPU.
 
 CIA-A carries /OVL (the reset-time ROM overlay at `$0`), the keyboard
 serial port (SDR/ICR with the KDAT handshake and an emulated
-keyboard-controller pacing delay), the fire-button lines, and the
+keyboard-controller pacing delay; input bits shift into a separate
+register and SDR takes the whole byte on the eighth CNT edge, so
+software polling SDR sees the previous byte until then, never a partial
+one), the fire-button lines, and the
 Centronics parallel data port: its port-B access pulse (`PC`) is the
 Centronics `/STROBE`, so the bus samples the physical PRB pins without
 creating another access, forwards one strobe to the attached parallel
@@ -408,6 +578,29 @@ once per revolution into CIA-B FLAG. The stepper also enforces a minimum
 step-pulse spacing (~40 us, 140 colour clocks): a pulse arriving sooner
 after the last accepted one -- in either direction -- is ignored, so the
 mechanism never over-steps on pulses faster than the head can move.
+
+The head travels from cylinder 0, where /TRK0 gates further outward
+pulses, to an inner end stop at cylinder 83, past the 80 cylinders that
+AmigaDOS formats (WinUAE and vAmiga stop at the same cylinder). A
+trackloader that steps beyond cylinder 79 and then counts its pulses back
+out stays where it believes it is; clamping at 79 would leave it short by
+however far it overshot (regression example: *Anathema* by Bitbuster
+Crew, issue #1070). A real drive on a FluxBridge interface stops at the
+last cylinder that drive reports instead, so the emulated head never asks
+it for one it cannot reach, and a write the bridge is handed for a
+cylinder outside its range is refused rather than laid on another one.
+A track with no recording -- past an image's last cylinder, a slot an
+extended ADF, DMS, IPF or SCP image leaves empty, or a UAE-1ADF raw slot
+of zero bits (how WinUAE stores an unformatted track, with its bytes
+reserved for a later write) -- reads as unformatted media: the platter
+turns at the medium's speed and pulses the index once a revolution, and
+the read channel delivers random cells, drawn afresh each revolution. The
+generator is seeded by the track and by a count, kept in the save state,
+of the revolutions of noise the drive has drawn, so the cells do not
+depend on how emulated time is sliced into ticks and runs stay
+deterministic. A sync search over that noise eventually matches by
+chance, as it does on a real drive. Writes to tracks a standard ADF has
+no room for are discarded with a warning.
 
 Reads assemble MFM bitstreams from the AmigaDOS track layout (11 sectors
 per track at double density, 22 at high density);
@@ -522,8 +715,9 @@ the falling edge of `/SEL`, and the level of `MTR` while selected is ignored.
 Starting the motor requires asserting `/SEL` while `/MTR` is low; stopping
 requires `/MTR` to be high before and after the select transition (matching
 WinUAE and vAmiga hardware tests). External drives clock their drive ID shift
-registers off these select edges while the motor is stopped; `DF0:` contains
-no ID hardware. An external unit presents the current ID bit on `/RDY`
+registers off these select edges while the motor is stopped; a standard DD
+`DF0:` mechanism contains no ID hardware (an HD disk in `DF0:` shifts out the
+HD ID as described above). An external unit presents the current ID bit on `/RDY`
 whenever its motor is stopped -- from power-on, not only after the
 motor-on/off reset that begins an ID read -- and the register is circular, so
 clocking past the last bit brings the first one back round. A standard Amiga
@@ -557,13 +751,13 @@ memory-timing fidelity beyond what `timing-test/` measurements justify.
 
 ### A500 single/dual playfield collision checks
 
-Paired A500 measurements confirm sprite?PF1 matching differs: single-playfield
+Paired A500 measurements confirm sprite-PF1 matching differs: single-playfield
 mode also requires the even-plane match, while dual-playfield mode permits the
 odd match independently. The matrix found no corresponding mode difference in
-sprite?PF2 or PF?PF bit0. The active paired test pins sprite matching.
+sprite-PF2 or PF-PF bit0. The active paired test pins sprite matching.
 
 The consensus fixture `src/bus/tests/data/a500_playfield_modes.csv` comes from
-two independent512-case PAL A500 runs, two repeats per condition. It covers two
+two independent 512-case PAL A500 runs, two repeats per condition. It covers two
 lores planes, four constant patterns, four CLXCON enable masks and four desired
 values, sprite0 on/off, and DPF off/on. BPLDAT starts zero before constant DMA
 output. Full references are versioned in
@@ -581,7 +775,7 @@ coordinate and a two-CCK register delay, separately from render-write placement.
 The event keeps the correct scanline when those delays straddle line end.
 CLXDAT's CPU sampling phase is unchanged.
 
-The additional fixture `src/bus/tests/data/a500_playfield_gates.csv` contains896
+The additional fixture `src/bus/tests/data/a500_playfield_gates.csv` contains 896
 consensus cases from two independently repeated A500 sweeps. Finite Copper
 lists open/close CLXCON gates, with an INTREQR completion witness and zero second
 CLXDAT controls. Independent DDF/DIW shifts and isolated first/last-bit words
@@ -589,13 +783,13 @@ distinguish mask delay, startup and stream placement. References:
 `amiga-hardware-probes/references/playfield-gate-v1` and
 `amiga-hardware-probes/references/playfield-word-gate-v1`.
 
-The original late-clear matrix retains24 mismatches: Copperline clears four
+The original late-clear matrix retains 24 mismatches: Copperline clears four
 CCK later in those cases, crossing the short startup zero interval. Its strict
 512-case contract remains unchanged; these are unresolved CPU/DMA observation
 timing differences. This correction does not claim complete AGA, hires, manual
 bitplane or sprite-edge timing coverage.
 
 Run the active paired regression with
-`python tools/cargo_report.py -- test --profile ci --locked --lib bus::tests::playfield_modes`.
+`cargo test --profile ci --locked --lib bus::tests::playfield_modes`.
 The paired PF-PF tests and the new gated hardware fixture are active. External
 ROM replay remains necessary to cover the CPU and DMA instruction paths.

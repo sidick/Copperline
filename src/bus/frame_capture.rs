@@ -1,32 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Frame capture: per-frame beam bookkeeping (begin_new_beam_frame),
-//! sprite/bitplane DMA word capture, render-event recording, and the
-//! palette snapshots the renderer replays by beam position. Split out
-//! of `bus.rs` for size; this is the same `Bus`, with full access to
-//! its private state.
+//! sprite/bitplane DMA word capture, and the render-event journal the
+//! renderer replays by beam position. Split out of `bus.rs` for size;
+//! this is the same `Bus`, with full access to its private state.
 
 use super::*;
+use crate::chipset::agnus::{anchor_bitplane_fetch_start, bitplane_dma_line_progress};
 
 impl Bus {
     /// Before the wrap replaces the completed-frame snapshot, keep it as the
-    /// previous field when it was laced, so the field about to be promoted
-    /// can be woven with it (`screenshot::render_native`). Only laced
-    /// pictures pay for the copy; any other frame drops the history.
+    /// newest previous field when it was laced, so the field about to be
+    /// promoted can be woven with it and the older fields can corroborate
+    /// the weave order (`screenshot::render_native`). Only laced pictures
+    /// pay for the copy, one field per wrap however long the history: the
+    /// oldest retained field's buffers are reused for the new one. Any
+    /// other frame drops the history.
     fn retain_native_previous_field(&mut self) {
         let laced = self
             .last_frame_render_base
             .is_some_and(|base| base.bplcon0 & 0x0004 != 0);
         if !laced {
-            self.native_previous_field = None;
+            self.native_previous_fields.clear();
             return;
         }
-        let mut field = match self.native_previous_field.take() {
-            Some(field) => field,
-            None => Box::new(crate::video::bitplane::RenderInput::from_bus(self)),
+        let retained = crate::video::deinterlace::WEAVE_FLIP_FIELDS as usize;
+        let oldest = if self.native_previous_fields.len() >= retained {
+            self.native_previous_fields.pop_back()
+        } else {
+            None
         };
+        let mut field =
+            oldest.unwrap_or_else(|| Box::new(crate::video::bitplane::RenderInput::from_bus(self)));
         field.refill_detached_from_bus(self);
-        self.native_previous_field = Some(field);
+        self.native_previous_fields.push_front(field);
     }
 
     pub(super) fn begin_new_beam_frame(&mut self) {
@@ -43,6 +50,7 @@ impl Bus {
         self.log_bus_accounting_frame();
         self.finish_frame_bus_trace();
         self.retain_native_previous_field();
+        self.settle_frame_presentation_h_window();
         let promote_render_frame = !self.current_frame_render_blocked;
         if promote_render_frame {
             self.last_frame_render_base = Some(self.current_frame_render_base);
@@ -62,6 +70,10 @@ impl Bus {
             self.last_frame_render_events.clear();
             self.current_frame_render_events.clear();
         }
+        // Writes from the closing field's last slots that take effect on
+        // this field's first line.
+        self.current_frame_render_events
+            .append(&mut self.next_field_render_events);
         // The light pen sees this frame's beam through the geometry the
         // frame just promoted: aim it now, before the first line scans.
         self.arm_light_pen_for_frame();
@@ -78,15 +90,9 @@ impl Bus {
                 &mut self.current_frame_chip_ram_writes,
             );
             self.current_frame_chip_ram_writes.clear();
-            self.last_frame_beam_top_palette = self.current_frame_beam_top_palette;
-            self.last_frame_beam_top_palette_end = self.beam_top_palette;
-            self.last_frame_beam_bottom_palette = self.beam_bottom_palette;
-            self.last_frame_beam_bottom_palette_valid = self.beam_bottom_palette_valid;
-            self.last_frame_beam_bottom_palette_events = self.beam_bottom_palette_events.clone();
         } else {
             self.last_frame_chip_ram_writes.clear();
             self.current_frame_chip_ram_writes.clear();
-            self.last_frame_beam_bottom_palette_events.clear();
         }
         // Promote the just-finished frame's chip-RAM snapshot to immutable
         // shared ownership without copying 2 MB. `capture_current_frame_
@@ -97,11 +103,13 @@ impl Bus {
         // to a live copy for the renderer's blank/border output.
         let completed_chip_ram = if promote_render_frame
             && self.current_frame_display_snapshot_taken
-            && self.current_frame_chip_ram.len() == self.mem.chip_ram.len()
+            && self.current_frame_chip_ram.len() == self.frame_ram_image_len()
         {
             std::mem::take(&mut self.current_frame_chip_ram)
         } else if promote_render_frame {
-            self.mem.chip_ram.clone()
+            let mut image = Vec::new();
+            self.fill_frame_ram_image(&mut image);
+            image
         } else {
             Vec::new()
         };
@@ -163,7 +171,6 @@ impl Bus {
         // so only clear it; a frame that never displays falls back to a live
         // copy at the next wrap (see the swap/extend above).
         self.current_frame_chip_ram.clear();
-        self.current_frame_beam_top_palette = self.beam_top_palette;
         self.current_frame_display_snapshot_taken = false;
         self.ocs_same_line_diw_start_blocked_vpos = None;
         self.current_frame_render_blocked = false;
@@ -201,6 +208,8 @@ impl Bus {
         // start's.
         self.reevaluate_diw_vertical_flop();
         self.current_frame_geometry = self.compute_frame_geometry();
+        // Until a line of the frame starting now reaches its retrace, its
+        // window follows the live blank.
         self.current_frame_presentation_h_window = self.compute_presentation_h_window();
         self.current_frame_presentation_v_window = self.compute_presentation_v_window();
         if self.current_frame_geometry.programmable {
@@ -213,15 +222,74 @@ impl Bus {
     }
 
     pub(crate) fn record_cpu_chip_ram_write(&mut self, offset: usize, size: usize, value: u32) {
+        use crate::chipset::dma_ram::DRAM_BANK_BYTES;
         self.update_last_cpu_trace_data(u64::from(value), size.min(4) as u8);
+        let write =
+            BeamChipRamWrite::from_cpu_write(self.agnus.vpos, self.agnus.hpos, offset, size, value);
+        // When the frame RAM image lays out Agnus's whole first bank (see
+        // fill_frame_ram_image), chip RAM smaller than the bank appears there
+        // once per repeat, and one physical write updates every copy.
+        let chip_len = self.mem.chip_ram.len();
+        if !(self.dma_second_bank && chip_len != 0 && chip_len < DRAM_BANK_BYTES) {
+            self.current_frame_chip_ram_writes.push(write);
+            return;
+        }
+        let mut copy_offset = offset;
+        while copy_offset < DRAM_BANK_BYTES {
+            let mut copy = write.clone();
+            copy.offset = copy_offset as u32;
+            self.current_frame_chip_ram_writes.push(copy);
+            copy_offset += chip_len;
+        }
+    }
+
+    /// Log a CPU write to trapdoor RAM for the renderer's replay when that
+    /// RAM is Agnus's second DRAM bank (and so display DMA can fetch it):
+    /// it lands at $080000 + `offset` of the frame RAM image.
+    pub(crate) fn record_cpu_second_bank_write(&mut self, offset: usize, size: usize, value: u32) {
+        if !self.dma_second_bank || offset >= crate::chipset::dma_ram::DRAM_BANK_BYTES {
+            return;
+        }
         self.current_frame_chip_ram_writes
             .push(BeamChipRamWrite::from_cpu_write(
                 self.agnus.vpos,
                 self.agnus.hpos,
-                offset,
+                crate::chipset::dma_ram::DRAM_BANK_BYTES + offset,
                 size,
                 value,
             ));
+    }
+
+    /// Length of the renderer's frame RAM image (see
+    /// [`Self::fill_frame_ram_image`]).
+    pub(crate) fn frame_ram_image_len(&self) -> usize {
+        if self.dma_second_bank && !self.mem.chip_ram.is_empty() {
+            2 * crate::chipset::dma_ram::DRAM_BANK_BYTES
+        } else {
+            self.mem.chip_ram.len()
+        }
+    }
+
+    /// Refill `dst` with the memory display DMA can reach, for the renderer
+    /// to replay a fetch the DMA capture did not record: the chip RAM image,
+    /// and, when Agnus's second DRAM bank is the trapdoor RAM, a full 1 MiB
+    /// image with that RAM at $080000 (the first bank repeating any chip RAM
+    /// smaller than 512 KiB, an unfitted tail reading zero).
+    pub(crate) fn fill_frame_ram_image(&self, dst: &mut Vec<u8>) {
+        use crate::chipset::dma_ram::DRAM_BANK_BYTES;
+        dst.clear();
+        dst.extend_from_slice(&self.mem.chip_ram);
+        if self.frame_ram_image_len() == dst.len() {
+            return;
+        }
+        let chip_len = self.mem.chip_ram.len();
+        while dst.len() < DRAM_BANK_BYTES {
+            let take = (DRAM_BANK_BYTES - dst.len()).min(chip_len);
+            dst.extend_from_within(..take);
+        }
+        let bank_len = self.mem.slow_ram.len().min(DRAM_BANK_BYTES);
+        dst.extend_from_slice(&self.mem.slow_ram[..bank_len]);
+        dst.resize(2 * DRAM_BANK_BYTES, 0);
     }
 
     pub(super) fn capture_current_frame_display_start(&mut self) {
@@ -229,10 +297,9 @@ impl Bus {
             return;
         }
         self.lazy_collision_vpos = self.current_frame_visible_start_vpos;
-        self.current_frame_chip_ram.clear();
-        self.current_frame_chip_ram
-            .extend_from_slice(&self.mem.chip_ram);
-        self.current_frame_beam_top_palette = self.beam_top_palette;
+        let mut image = std::mem::take(&mut self.current_frame_chip_ram);
+        self.fill_frame_ram_image(&mut image);
+        self.current_frame_chip_ram = image;
         self.current_frame_display_snapshot_taken = true;
         if !self.current_frame_render_blocked {
             self.advance_display_dma_for_clipped_rows();
@@ -285,6 +352,7 @@ impl Bus {
                     sprite,
                     hstart: line_data.hstart,
                     hsub_70ns: line_data.hsub_70ns,
+                    hsub_35ns: line_data.hsub_35ns,
                     beam_y: 0,
                     data: line_data.data,
                     datb: line_data.datb,
@@ -335,14 +403,15 @@ impl Bus {
             return;
         }
         let beam_y = vpos as i32;
+        let v9 = self.agnus.revision().sprite_v9();
         let state = &mut self.display_dma_sprite_state[sprite];
         match write {
             SpriteControlRegisterWrite::Pos => state.poke_pos(value),
-            SpriteControlRegisterWrite::Ctl => state.poke_ctl(value),
+            SpriteControlRegisterWrite::Ctl => state.poke_ctl(value, v9),
         }
         // TODO: near the end of a line the hardware comparator already sees
         // the next line's counter (vAmiga applies pos.v+1 from cck $E1).
-        if !self.sprite_dma_inhibited_by_vertical_blank_at(vpos) {
+        if !self.sprite_comparators_inhibited_by_vertical_blank_at(vpos) {
             self.display_dma_sprite_state[sprite].reevaluate_comparators_at(beam_y);
         }
     }
@@ -384,9 +453,27 @@ impl Bus {
         // only at line 24; advancing every clipped row ran the pointers 19
         // rows ahead, walking off the end of the image (and into the next
         // plane's data) near the bottom of the frame.
+        //
+        // BPLxPT is one live counter, so a pointer write inside the span
+        // replaces whatever the clipped lines before it fetched. The write
+        // path has already merged every pointer write journaled so far into
+        // `display_dma_bplpt`, without the clipped lines' advance in front of
+        // it, so rebuild the counters from the frame's start: replay the
+        // writes in beam order with the per-line advance, each one landing
+        // between its plane's fetch slots on its own line, with the modulos
+        // added at the line's last fetch (the renderer's clipped-row replay
+        // does the same). Adding the whole span's advance
+        // on top of the merged value ran a window opened in vertical blank
+        // ahead by every DMA line before the Copper's reload: a DIWSTRT.V of
+        // 1 with BPLEN left on across the frame wrap and the pointers
+        // reloaded at line 25 skipped 24 rows, lifting the picture and
+        // showing the data past its last row along the bottom of the frame.
         let base = self.current_frame_render_base;
         let mut bplcon0 = base.bplcon0;
         let mut dmacon = base.dmacon;
+        let mut ddfstrt = base.ddfstrt;
+        let mut ddfstop = base.ddfstop;
+        let fmode = self.agnus.fmode();
         let first_vpos = visible_start.saturating_sub(rows as u32);
         // Writes landing before the line's hard fetch start still govern
         // that line's fetch; later ones take effect from the next line.
@@ -397,7 +484,26 @@ impl Bus {
             .filter(|w| matches!(w.offset, 0x096 | 0x100) && w.vpos < visible_start)
             .map(|w| (w.vpos, w.hpos, w.offset, w.value))
             .collect();
+        // The DDF registers in Denise have absorbed every write so far,
+        // including ones made after a clipped line's fetches: replay them
+        // from the frame's start too. A write reaches its own line only
+        // while that line's DDFSTRT comparator has not yet fired.
+        let ddf_writes: Vec<(u32, u32, u16, u16)> = self
+            .current_render_events()
+            .iter()
+            .filter(|w| matches!(w.offset, 0x092 | 0x094) && w.vpos < visible_start)
+            .map(|w| (w.vpos, w.hpos, w.offset, w.value))
+            .collect();
+        let pointer_writes: Vec<(u32, u32, u16, u16)> = self
+            .current_render_events()
+            .iter()
+            .filter(|w| matches!(w.offset & 0x01FE, 0x0E0..=0x0FE))
+            .map(|w| (w.vpos, w.hpos, w.offset & 0x01FE, w.value))
+            .collect();
+        self.display_dma_bplpt = base.bplpt;
+        let mut pointer_idx = 0;
         let mut idx = 0;
+        let mut ddf_idx = 0;
         for vpos in first_vpos..visible_start {
             while idx < writes.len()
                 && (writes[idx].0 < vpos
@@ -417,35 +523,104 @@ impl Bus {
                 }
                 idx += 1;
             }
-            if dmacon & (DMACON_DMAEN | DMACON_BPLEN) != (DMACON_DMAEN | DMACON_BPLEN) {
-                continue;
+            let revision = self.agnus.revision();
+            let harddis = self.harddis_for(bplcon0);
+            let ddf_window = |ddfstrt, ddfstop| {
+                effective_ddf_window(revision, bplcon0, ddfstrt, ddfstop, harddis)
+            };
+            while let Some(&(write_vpos, write_hpos, offset, value)) = ddf_writes.get(ddf_idx) {
+                let line_start = ddf_window(ddfstrt, ddfstop)
+                    .map_or(fetch_gate_hpos, |(start, _)| u32::from(start));
+                if write_vpos > vpos || (write_vpos == vpos && write_hpos > line_start) {
+                    break;
+                }
+                if offset == 0x092 {
+                    ddfstrt = value;
+                } else {
+                    ddfstop = value;
+                }
+                ddf_idx += 1;
             }
-            let nplanes =
-                bitplane_dma_planes_for_fmode(bplcon0, self.agnus.fmode(), self.aga_enabled());
-            if nplanes == 0 {
+            let nplanes = bitplane_dma_planes_for_fmode(bplcon0, fmode, self.aga_enabled());
+            let fetching = dmacon & (DMACON_DMAEN | DMACON_BPLEN) == (DMACON_DMAEN | DMACON_BPLEN)
+                && nplanes != 0;
+            let Some((ddf_start, _)) = ddf_window(ddfstrt, ddfstop).filter(|_| fetching) else {
+                // No fetch on this line: its pointer writes simply land.
+                while let Some(&(write_vpos, _, offset, value)) = pointer_writes.get(pointer_idx) {
+                    if write_vpos > vpos {
+                        break;
+                    }
+                    self.merge_display_dma_bplpt_write(offset, value);
+                    pointer_idx += 1;
+                }
                 continue;
-            }
-            if effective_ddf_window(
-                self.agnus.revision(),
-                bplcon0,
-                self.denise.ddfstrt,
-                self.denise.ddfstop,
-                self.harddis_for(bplcon0),
-            )
-            .is_none()
+            };
+            let ddf_start = u32::from(anchor_bitplane_fetch_start(
+                ddf_start,
+                bitplane_fetch_unit(bplcon0, fmode),
+            ));
+            let words_per_row =
+                bitplane_words_per_row(revision, bplcon0, fmode, ddfstrt, ddfstop, harddis);
+            // Walk the line's fetch slots, merging each pointer write into
+            // its plane's counter between the fetches either side of it.
+            let mut fetched = [0usize; 8];
+            let mut modulos_added = false;
+            let mut advance_to = |bus: &mut Self, hpos: u32| {
+                if modulos_added {
+                    return;
+                }
+                let mut line_done = false;
+                for (plane, done) in fetched.iter_mut().enumerate().take(nplanes.min(8)) {
+                    let (words, last) = bitplane_dma_line_progress(
+                        bplcon0,
+                        fmode,
+                        ddf_start,
+                        words_per_row,
+                        nplanes,
+                        plane,
+                        hpos,
+                    );
+                    bus.display_dma_bplpt[plane] =
+                        bus.display_dma_bplpt[plane].wrapping_add(2 * (words - *done) as u32);
+                    *done = words;
+                    line_done |= last;
+                }
+                if line_done {
+                    bus.advance_display_dma_modulos(nplanes, words_per_row, vpos);
+                    modulos_added = true;
+                }
+            };
+            while let Some(&(write_vpos, write_hpos, offset, value)) =
+                pointer_writes.get(pointer_idx)
             {
-                continue;
+                if write_vpos > vpos {
+                    break;
+                }
+                if write_vpos == vpos {
+                    advance_to(self, write_hpos);
+                }
+                self.merge_display_dma_bplpt_write(offset, value);
+                pointer_idx += 1;
             }
-            let words_per_row = bitplane_words_per_row(
-                self.agnus.revision(),
-                bplcon0,
-                self.agnus.fmode(),
-                self.denise.ddfstrt,
-                self.denise.ddfstop,
-                self.harddis_for(bplcon0),
-            );
-            self.advance_display_dma_ptrs(1, nplanes, words_per_row, vpos);
+            advance_to(self, u32::MAX);
         }
+        for &(_, _, offset, value) in &pointer_writes[pointer_idx..] {
+            self.merge_display_dma_bplpt_write(offset, value);
+        }
+    }
+
+    /// Merge a BPLxPT half write into the live bitplane DMA counter: the
+    /// written half replaces that half of the DMA-advanced value and the
+    /// other half keeps its carry-advanced contents.
+    pub(super) fn merge_display_dma_bplpt_write(&mut self, offset: u16, value: u16) {
+        let idx = usize::from((offset - 0x0E0) / 4);
+        self.denise.bplpt[idx] = self.display_dma_bplpt[idx];
+        if offset & 2 == 0 {
+            self.denise.set_bplpt_high(idx, value);
+        } else {
+            self.denise.set_bplpt_low(idx, value);
+        }
+        self.display_dma_bplpt[idx] = self.denise.bplpt[idx];
     }
 
     pub(super) fn advance_sprite_dma_to_display_start(&mut self) {
@@ -585,23 +760,26 @@ impl Bus {
             }
             if !self.sprite_dma_inhibited_by_vertical_blank_at(vpos) {
                 let spren = dmacon & (DMACON_DMAEN | DMACON_SPREN) == (DMACON_DMAEN | DMACON_SPREN);
-                let ddf_blocked = sprite_dma_disabled_by_bitplane_ddf(
-                    sprite,
-                    self.agnus.revision(),
-                    self.effective_bitplane_bplcon0(),
-                    self.agnus.fmode(),
-                    self.effective_bitplane_dmacon(),
-                    self.denise.ddfstrt,
-                    self.denise.ddfstop,
-                    self.harddis_active(),
-                );
+                // Bitplane DMA can only take the slot on a line inside the
+                // vertical display window.
+                let ddf_blocked = self.diw_vertical_open_at(vpos)
+                    && sprite_dma_disabled_by_bitplane_ddf(
+                        sprite,
+                        self.agnus.revision(),
+                        self.effective_bitplane_bplcon0(),
+                        self.agnus.fmode(),
+                        self.effective_bitplane_dmacon(),
+                        self.denise.ddfstrt,
+                        self.denise.ddfstop,
+                        self.harddis_active(),
+                    );
                 if is_slot1 {
-                    self.sprite_slot1(sprite, vpos, spren, ddf_blocked, true);
+                    self.sprite_slot1(sprite, vpos, spren, ddf_blocked);
                 } else {
                     // Off-screen lines evolve the channel state only;
                     // the visible field's capture starts at the display
                     // start.
-                    let _ = self.sprite_slot2(sprite, vpos, spren, ddf_blocked, true);
+                    let _ = self.sprite_slot2(sprite, vpos, spren, ddf_blocked);
                 }
             }
             slot_idx += 1;
@@ -686,6 +864,18 @@ impl Bus {
         vpos < sprite_dma_first_active_vpos(self.agnus.video_standard())
     }
 
+    /// Whether the vertical blank still holds the sprite vertical
+    /// comparators off at `vpos`. The blank's last line (PAL $19, NTSC $14)
+    /// already runs the DMA slots that fetch each channel's first control
+    /// words, but it is still blank for the comparators: a VSTART or VSTOP
+    /// equal to it matches neither at the start of the line nor when a
+    /// control word fetched or written on it lands, so the first line a
+    /// sprite can display is the one after (vAmiga's `inVBlankArea`, the
+    /// Minimig sprite DMA engine's `vbl` term).
+    pub(super) fn sprite_comparators_inhibited_by_vertical_blank_at(&self, vpos: u32) -> bool {
+        vpos <= sprite_dma_first_active_vpos(self.agnus.video_standard())
+    }
+
     pub(super) fn capture_sprite_dma_words_if_due(
         &mut self,
         vpos: u32,
@@ -707,21 +897,10 @@ impl Bus {
         ) else {
             return;
         };
-        // Lines above the display start are provisional here: the
-        // pre-display replay re-runs them at the display start with the
-        // frame's final DMACON/SPRxPT event timeline and owns their latch
-        // write-through (sprite_slot1 doc). TODO: a mid-frame DIWSTRT
-        // rewrite that moves the display start re-runs the overlap; the
-        // accurate model writes the latch once, at the single hardware
-        // fetch time of each slot.
-        // Pre-display lines belong to the beam-paced replay
-        // (`advance_sprite_dma_replay_to`), which owns their event timeline and
-        // runs each line once its slots have passed. Running them here as well
-        // would fetch every pre-display line twice.
-        let latch_write_through = vpos >= self.display_start_vpos_for_current_control();
-        if !latch_write_through {
-            return;
-        }
+        // advance_beam routes pre-display slots through the beam-paced
+        // sprite replay. Slots captured here write their latches directly.
+        // TODO: moving DIWSTRT mid-frame can replay an overlapping span.
+        // Each latch should be written once, at its slot's hardware fetch time.
         let started = VideoPipelineStats::probe_timing_sample(
             &mut self.video_pipeline_stats.sprite_fetch_probes,
             VIDEO_FETCH_TIMING_SAMPLE_RATE,
@@ -730,6 +909,9 @@ impl Bus {
         let mut fetched_lines = 0usize;
         let bitplane_bplcon0 = self.effective_bitplane_bplcon0();
         let bitplane_dmacon = self.effective_bitplane_dmacon();
+        // Bitplane DMA can only take a sprite slot on a line inside the
+        // vertical display window.
+        let bitplane_vertical = self.diw_vertical_open_at(vpos);
         for (sprite, &slot1_hpos) in SPRITE_DMA_SLOT1_HPOS.iter().enumerate() {
             // Each sprite line uses two hardware DMA slots: $15+4N fetches
             // POS or DATA, $17+4N fetches CTL or DATB. Both crossings are
@@ -750,29 +932,24 @@ impl Bus {
             let spren_at = |dmacon: u16| {
                 dmacon & (DMACON_DMAEN | DMACON_SPREN) == (DMACON_DMAEN | DMACON_SPREN)
             };
-            let ddf_blocked = sprite_dma_disabled_by_bitplane_ddf(
-                sprite,
-                self.agnus.revision(),
-                bitplane_bplcon0,
-                self.agnus.fmode(),
-                bitplane_dmacon,
-                self.denise.ddfstrt,
-                self.denise.ddfstop,
-                self.harddis_for(bitplane_bplcon0),
-            );
+            let ddf_blocked = bitplane_vertical
+                && sprite_dma_disabled_by_bitplane_ddf(
+                    sprite,
+                    self.agnus.revision(),
+                    bitplane_bplcon0,
+                    self.agnus.fmode(),
+                    bitplane_dmacon,
+                    self.denise.ddfstrt,
+                    self.denise.ddfstop,
+                    self.harddis_for(bitplane_bplcon0),
+                );
             if (old_hpos..new_hpos).contains(&slot1_hpos) {
                 let dmacon_now = self.effective_bitplane_dmacon_at(slot_cck(slot1_hpos));
                 // The start-of-line comparator update runs on every line,
                 // even where vertical blank inhibits the DMA slots.
                 self.sprite_comparators_catch_up(sprite, vpos, dmacon_now);
                 if !vblank_inhibited {
-                    self.sprite_slot1(
-                        sprite,
-                        vpos,
-                        spren_at(dmacon_now),
-                        ddf_blocked,
-                        latch_write_through,
-                    );
+                    self.sprite_slot1(sprite, vpos, spren_at(dmacon_now), ddf_blocked);
                 }
             }
             if !(old_hpos..new_hpos).contains(&slot2_hpos) {
@@ -790,13 +967,7 @@ impl Bus {
             }
             let mut captured_line = false;
             {
-                let line = self.sprite_slot2(
-                    sprite,
-                    vpos,
-                    slot2_enabled,
-                    ddf_blocked,
-                    latch_write_through,
-                );
+                let line = self.sprite_slot2(sprite, vpos, slot2_enabled, ddf_blocked);
                 if let Some(line) = line {
                     // COPPERLINE_DIAG_SPRCAP=BEAMY|all: log captured sprite
                     // lines on that beam line (frame, channel, position, words,
@@ -805,12 +976,13 @@ impl Bus {
                         if diag_sprcap_matches(want, line.beam_y) {
                             let st = &self.display_dma_sprite_state[sprite];
                             log::info!(
-                                "sprcap f={} s{} y={} hstart={} hsub={} att={} w={} A={:04X} {:04X?} B={:04X} {:04X?} vstrt={} vstop={} ena={} ptr={:06X}",
+                                "sprcap f={} s{} y={} hstart={} hsub={} ctl={:04X} att={} w={} A={:04X} {:04X?} B={:04X} {:04X?} vstrt={} vstop={} ena={} ptr={:06X}",
                                 self.emulated_frames,
                                 line.sprite,
                                 line.beam_y,
                                 line.hstart,
-                                u8::from(line.hsub_70ns),
+                                2 * u8::from(line.hsub_70ns) + u8::from(line.hsub_35ns),
+                                st.ctl,
                                 u8::from(line.attached),
                                 line.width_words,
                                 line.data,
@@ -873,8 +1045,8 @@ impl Bus {
         if self.sprite_dma_inhibited_by_vertical_blank_at(vpos) {
             return None;
         }
-        self.sprite_slot1(sprite, vpos, true, false, true);
-        self.sprite_slot2(sprite, vpos, true, false, true)
+        self.sprite_slot1(sprite, vpos, true, false);
+        self.sprite_slot2(sprite, vpos, true, false)
     }
 
     /// Lazily run the start-of-line comparator update for every line since
@@ -941,7 +1113,7 @@ impl Bus {
             if self.mem_watches_armed() {
                 self.note_dma_read(crate::debugger::WatchSource::Sprite(sprite as u8), addr, 2);
             }
-            *word = read_chip_word_wrapping(&self.mem.chip_ram, addr);
+            *word = self.dma_read_word_wrapping(addr);
         }
         let data = words
             .iter()
@@ -964,10 +1136,14 @@ impl Bus {
 
     /// With SSCAN2 the hardware fetches sprite data on every other display
     /// line and redisplays the previous fetch in between.
-    fn sprite_scan_repeat_line(&self, state: &DisplaySpriteDmaState, beam_y: i32) -> bool {
+    pub(super) fn sprite_scan_repeat_line(
+        &self,
+        state: &DisplaySpriteDmaState,
+        beam_y: i32,
+    ) -> bool {
         sprite_scan_doubled(self.agnus.fmode())
-            && state.last_data_fetch_vpos != unset_sprite_line_marker()
-            && beam_y == state.last_data_fetch_vpos + 1
+            && state.pos & 0x80 != 0
+            && (beam_y ^ state.vstrt) & 1 != 0
     }
 
     /// First hardware sprite slot ($15+4N). On the channel's vstop line the
@@ -977,19 +1153,12 @@ impl Bus {
     /// control word's POS part is fetched. On other lines an enabled
     /// channel fetches the line's DATA word(s), sampled at this slot's beam
     /// time; the second slot assembles and emits the line.
-    /// `latch_write_through` says whether this pass is the authoritative
-    /// sprite-DMA pass for the line: pre-display lines are computed twice
-    /// (a provisional live pass, then the pre-display replay at the display
-    /// start re-runs them with the frame's final DMACON/SPRxPT event
-    /// timeline and owns the result), and only the authoritative pass may
-    /// land its fetches in the Denise display latches.
     pub(super) fn sprite_slot1(
         &mut self,
         sprite: usize,
         vpos: u32,
         spren: bool,
         ddf_blocked: bool,
-        latch_write_through: bool,
     ) {
         let beam_y = vpos as i32;
         let mut state = self.display_dma_sprite_state[sprite];
@@ -1003,10 +1172,10 @@ impl Bus {
                     self.fetch_sprite_words(sprite, vpos, SPRITE_DMA_SLOT1_HPOS[sprite], 0x0140)
                 {
                     state.poke_pos(words[0]);
-                    state.reevaluate_comparators_at(beam_y);
-                    if latch_write_through {
-                        self.denise.dma_write_sprpos(sprite, words[0]);
+                    if !self.sprite_comparators_inhibited_by_vertical_blank_at(vpos) {
+                        state.reevaluate_comparators_at(beam_y);
                     }
+                    self.denise.dma_write_sprpos(sprite, words[0]);
                 }
             }
         } else if state.dma_enabled
@@ -1022,9 +1191,7 @@ impl Bus {
                 state.last_data_fetch_vpos = beam_y;
                 // The DATA fetch arms the display latch exactly like a
                 // manual SPRxDATA write.
-                if latch_write_through {
-                    self.denise.dma_write_sprdata(sprite, words[0]);
-                }
+                self.denise.dma_write_sprdata(sprite, words[0]);
             }
         }
         self.display_dma_sprite_state[sprite] = state;
@@ -1043,7 +1210,6 @@ impl Bus {
         vpos: u32,
         spren: bool,
         ddf_blocked: bool,
-        latch_write_through: bool,
     ) -> Option<CapturedSpriteLine> {
         let beam_y = vpos as i32;
         let mut state = self.display_dma_sprite_state[sprite];
@@ -1059,16 +1225,20 @@ impl Bus {
                 if let Some(words) =
                     self.fetch_sprite_words(sprite, vpos, SPRITE_DMA_SLOT1_HPOS[sprite] + 2, 0x0142)
                 {
-                    state.poke_ctl(words[0]);
-                    state.reevaluate_comparators_at(beam_y);
+                    state.poke_ctl(words[0], self.agnus.revision().sprite_v9());
+                    // The first control words of a field land on the
+                    // vertical blank's last line, where the comparators are
+                    // still held off: a VSTART naming that line never starts
+                    // the channel.
+                    if !self.sprite_comparators_inhibited_by_vertical_blank_at(vpos) {
+                        state.reevaluate_comparators_at(beam_y);
+                    }
                     // The CTL fetch is a SPRxCTL write: it disarms the live
                     // display latch. Software relies on the null terminator's
                     // CTL to silence a channel for good (arming it later with
                     // SPRxDATA redisplays whatever the registers hold, so the
                     // latch has to track DMA truth, not the last manual write).
-                    if latch_write_through {
-                        self.denise.dma_write_sprctl(sprite, words[0]);
-                    }
+                    self.denise.dma_write_sprctl(sprite, words[0]);
                 }
             }
             self.display_dma_sprite_state[sprite] = state;
@@ -1085,9 +1255,7 @@ impl Bus {
             {
                 datb_fetched = Some((words[0], [words[1], words[2], words[3]]));
                 // The DATB fetch lands in SPRxDATB like a manual write.
-                if latch_write_through {
-                    self.denise.dma_write_sprdatb(sprite, words[0]);
-                }
+                self.denise.dma_write_sprdatb(sprite, words[0]);
             }
         }
         // Sprites captured as "held" at the visible start are repainted by
@@ -1119,9 +1287,14 @@ impl Bus {
             return None;
         };
         let quantum = sprite_fetch_quantum(self.agnus.fmode());
+        let aga = matches!(self.agnus.revision(), AgnusRevision::AgaAlice);
         let line_data = DisplaySpriteLineData {
             hstart: sprite_hstart_from_words(state.pos, state.ctl),
-            hsub_70ns: bitplane_shres(self.denise.bplcon0) && sprite_hsub_70ns_from_ctl(state.ctl),
+            // Lisa applies both sub-pixel position bits in every mode; on
+            // ECS Denise the 70 ns bit counts in super-hi-res.
+            hsub_70ns: (aga || bitplane_shres(self.denise.bplcon0))
+                && sprite_hsub_70ns_from_ctl(state.ctl),
+            hsub_35ns: aga && state.ctl & 0x0008 != 0,
             data,
             datb,
             data_ext,
@@ -1135,6 +1308,7 @@ impl Bus {
             sprite,
             hstart: line_data.hstart,
             hsub_70ns: line_data.hsub_70ns,
+            hsub_35ns: line_data.hsub_35ns,
             beam_y,
             data: line_data.data,
             datb: line_data.datb,
@@ -1177,11 +1351,12 @@ impl Bus {
         if ram_len == 0 {
             return;
         }
+        let line_ddfstop = self.bitplane_ddfstop_on_line(vpos);
         let Some((effective_ddfstart, effective_ddfstop)) = effective_ddf_window(
             self.agnus.revision(),
             display_bplcon0,
             self.denise.ddfstrt,
-            self.denise.ddfstop,
+            line_ddfstop,
             self.harddis_for(display_bplcon0),
         ) else {
             return;
@@ -1244,7 +1419,7 @@ impl Bus {
                     anchor_bplcon0,
                     self.agnus.fmode(),
                     self.denise.ddfstrt,
-                    self.denise.ddfstop,
+                    line_ddfstop,
                     self.harddis_for(anchor_bplcon0),
                 )
             },
@@ -1349,7 +1524,7 @@ impl Bus {
                                 2,
                             );
                         }
-                        let fetched = read_chip_word_wrapping(&self.mem.chip_ram, addr);
+                        let fetched = self.dma_read_word_wrapping(addr);
                         if w == 0 {
                             trace_addr = addr;
                         }
@@ -1436,7 +1611,7 @@ impl Bus {
                                 2,
                             );
                         }
-                        let fetched = read_chip_word_wrapping(&self.mem.chip_ram, addr);
+                        let fetched = self.dma_read_word_wrapping(addr);
                         if w == 0 {
                             trace_addr = addr;
                         }
@@ -1563,22 +1738,6 @@ impl Bus {
         }
     }
 
-    pub(super) fn advance_display_dma_ptrs(
-        &mut self,
-        rows: usize,
-        nplanes: usize,
-        words_per_row: usize,
-        first_vpos: u32,
-    ) {
-        for row in 0..rows {
-            for plane in 0..nplanes.min(8) {
-                self.display_dma_bplpt[plane] =
-                    self.display_dma_bplpt[plane].wrapping_add((words_per_row * 2) as u32);
-            }
-            self.advance_display_dma_modulos(nplanes, words_per_row, first_vpos + row as u32);
-        }
-    }
-
     /// FMODE BSCAN2 (bit 14, Alice only) scan-doubles bitplanes: both plane
     /// groups share one end-of-line modulo, selected by the line parity
     /// relative to DIWSTRT's vertical start - the matching-parity line adds
@@ -1676,7 +1835,7 @@ impl Bus {
                 self.agnus.hpos,
                 DENISE_WRITE_EFFECT_DELAY_CCK,
             ),
-            BeamWriteSource::Cpu | BeamWriteSource::CpuCopperIrq => {
+            BeamWriteSource::Cpu => {
                 let (v, h) = self
                     .cpu_custom_access_slot
                     .unwrap_or((self.agnus.vpos, self.agnus.hpos));
@@ -1689,13 +1848,24 @@ impl Bus {
             }
         };
         let collision_match_slot = matches!(offset & 0x01fe, 0x098 | 0x10e).then_some((vpos, hpos));
+        // The beam has not wrapped since the slot: this field's journal is
+        // the one the slot belongs to. (A CPU write applied after its
+        // bus-cycle tail can arrive after the wrap, with the next field's
+        // journal already open.)
+        let journal_holds_slot = vpos <= self.agnus.vpos;
+        let mut lands_in_next_field = false;
         hpos += delay;
         let line_cck = self.agnus.current_line_cck();
         if hpos >= line_cck {
             hpos -= line_cck;
             vpos += 1;
-            if vpos >= self.agnus.current_frame_lines() {
+            // Past the field's last line the write lands on the next
+            // field's first. Once the beam has wrapped, the line count is
+            // the new field's, which an interlaced long field makes one
+            // longer than the short field the slot was in.
+            if vpos >= self.agnus.current_frame_lines() || !journal_holds_slot {
                 vpos = 0;
+                lands_in_next_field = journal_holds_slot;
             }
         }
         let event = BeamRegisterWrite {
@@ -1719,29 +1889,15 @@ impl Bus {
         } else {
             event
         };
-        if matches!(source, BeamWriteSource::CpuCopperIrq)
-            && matches!(offset & 0x01FE, 0x180..=0x1BE)
-            // Same scoping as write_cpu_palette_snapshot: only bank-0
-            // LOCT-clear writes belong to the split-palette pattern the
-            // bottom-palette replay reconstructs.
-            && self.cpu_palette_write_bank_loct() == (0, false)
-        {
-            let (target_vpos, target_hpos) = self.cpu_palette_target_beam.unwrap_or((vpos, hpos));
-            if target_vpos >= CPU_COPPER_BOTTOM_PALETTE_MIN_VPOS {
-                if self.cpu_palette_target_writes == 0 {
-                    self.pending_beam_bottom_palette_events.clear();
-                }
-                self.pending_beam_bottom_palette_events
-                    .push(BeamRegisterWrite {
-                        vpos: target_vpos,
-                        hpos: target_hpos,
-                        offset,
-                        value,
-                        source,
-                    });
-            }
+        // A write carried in the last few slots of a field takes effect on
+        // the next field's first line. Replaying it here would apply it
+        // ahead of the whole ending field (line 0 precedes its capture);
+        // hold it for the next field's journal, which it opens.
+        if lands_in_next_field {
+            self.next_field_render_events.push(event);
+        } else {
+            self.current_frame_render_events.push(event);
         }
-        self.current_frame_render_events.push(event);
         if is_live_collision_relevant_custom_write(offset) {
             self.current_frame_collision_events.push(collision_event);
         }
@@ -1780,6 +1936,11 @@ impl Bus {
         self.record_sprite_display_enable_x(fb_y, x);
     }
 
+    /// Bitplane DMA's BPL1DAT load, recorded at the DIW left edge. This is
+    /// the coarse gate the live collision detector uses; the renderer
+    /// replaces it with the load's own column (the first BPL1DAT fetch) for
+    /// the picture and the drawn sprites. TODO: record that column here too
+    /// so live sprite collisions follow the same gate.
     pub(super) fn record_sprite_display_enable_for_bitplane_dma(&mut self, vpos: u32) {
         let Some(fb_y) = visible_framebuffer_y(
             vpos,
@@ -1802,40 +1963,11 @@ impl Bus {
         *enable_x = Some(enable_x.map_or(x, |old| old.min(x)));
     }
 
-    pub(super) fn commit_pending_bottom_palette_events(&mut self) {
-        if self.pending_beam_bottom_palette_events.is_empty() {
-            return;
-        }
-        if palette_event_sequences_equivalent(
-            &self.beam_bottom_palette_events,
-            &self.pending_beam_bottom_palette_events,
-        ) {
-            let current_vpos = self
-                .beam_bottom_palette_events
-                .first()
-                .map(|event| event.vpos)
-                .unwrap_or(u32::MAX);
-            let pending_vpos = self
-                .pending_beam_bottom_palette_events
-                .first()
-                .map(|event| event.vpos)
-                .unwrap_or(u32::MAX);
-            if pending_vpos < current_vpos {
-                self.beam_bottom_palette_events =
-                    std::mem::take(&mut self.pending_beam_bottom_palette_events);
-            } else {
-                self.pending_beam_bottom_palette_events.clear();
-            }
-        } else {
-            self.beam_bottom_palette_events =
-                std::mem::take(&mut self.pending_beam_bottom_palette_events);
-        }
-    }
-
     pub(super) fn capture_render_snapshot(&self) -> RenderRegisterSnapshot {
         RenderRegisterSnapshot {
             agnus_revision: self.agnus.revision(),
             beamcon0_lifts_ddf_stop: self.beamcon0_lifts_ddf_hard_stop(),
+            denise_revision: self.denise_revision,
             dmacon: self.agnus.dmacon,
             bplcon0: self.denise.bplcon0,
             bplcon1: self.denise.bplcon1,
@@ -1872,85 +2004,6 @@ impl Bus {
             // LOF for this frame is settled by update_interlace_long_frame
             // after the wrap; the caller patches it in (see new_frame).
             long_field: self.agnus.lof,
-        }
-    }
-
-    pub(super) fn note_intreq_palette_target(&mut self, val: u16) {
-        if val & 0x8000 != 0 {
-            return;
-        }
-        let clears_coper = val & crate::chipset::paula::INT_COPER != 0;
-        let clears_vertb = val & crate::chipset::paula::INT_VERTB != 0;
-        let handling_coper = self.delivered_irq_pending & crate::chipset::paula::INT_COPER != 0;
-        if clears_coper && handling_coper {
-            self.cpu_palette_target = CpuPaletteTarget::Bottom;
-            self.cpu_palette_target_writes = 0;
-            self.cpu_palette_target_beam = self.delivered_copper_irq_beam;
-        } else if clears_vertb {
-            self.cpu_palette_target = CpuPaletteTarget::Top;
-            self.cpu_palette_target_writes = 0;
-            self.cpu_palette_target_beam = None;
-        }
-        self.delivered_irq_pending &= !(val & 0x7FFF);
-        if clears_coper {
-            self.delivered_copper_irq_beam = None;
-        }
-    }
-
-    /// BPLCON3 BANK/LOCT routing for a CPU COLORxx write, as Lisa decodes
-    /// it. Pre-AGA Denise has no banking: everything lands on bank 0 with
-    /// both nibble planes written.
-    pub(super) fn cpu_palette_write_bank_loct(&self) -> (usize, bool) {
-        if self.denise_is_lisa() {
-            (
-                crate::chipset::denise::Palette::bank_from_bplcon3(self.denise.bplcon3),
-                crate::chipset::denise::Palette::loct_from_bplcon3(self.denise.bplcon3),
-            )
-        } else {
-            (0, false)
-        }
-    }
-
-    pub(super) fn write_cpu_palette_snapshot(&mut self, idx: usize, color: u16) {
-        // Lisa decodes every COLORxx write against the BPLCON3 latch standing
-        // at the write (BANK selects the 32-entry block, LOCT the nibble
-        // half), so the CPU-write shadow must decode identically: resolving
-        // bank-blind would collapse a banked palette upload onto entries
-        // 0..31, and a frame later seeded from this shadow would show bank 0
-        // holding the last-written bank with every other bank black.
-        let (bank, loct) = self.cpu_palette_write_bank_loct();
-        let target = self.cpu_palette_target;
-        match target {
-            CpuPaletteTarget::Top => {
-                self.beam_top_palette.write_banked(bank, idx, loct, color);
-            }
-            CpuPaletteTarget::Bottom => {
-                self.beam_top_palette.write_banked(bank, idx, loct, color);
-                // The bottom-palette reconstruction models the classic
-                // split-palette pattern: a copper interrupt near the display
-                // bottom whose handler rewrites the OCS-visible palette
-                // (bank 0, LOCT clear). A banked or low-nibble AGA write is
-                // not that pattern; letting one latch the bottom palette
-                // would replay wrong values into carry-forward frames.
-                if bank == 0 && !loct {
-                    let target_vpos = self
-                        .cpu_palette_target_beam
-                        .map(|(vpos, _)| vpos)
-                        .unwrap_or(self.agnus.vpos);
-                    if target_vpos >= CPU_COPPER_BOTTOM_PALETTE_MIN_VPOS {
-                        self.beam_bottom_palette.write_ocs(idx, color);
-                        self.beam_bottom_palette_valid = true;
-                    }
-                    self.cpu_palette_target_writes =
-                        self.cpu_palette_target_writes.saturating_add(1);
-                    if idx == 15 || idx == 31 || self.cpu_palette_target_writes >= 16 {
-                        self.commit_pending_bottom_palette_events();
-                        self.cpu_palette_target = CpuPaletteTarget::Top;
-                        self.cpu_palette_target_writes = 0;
-                        self.cpu_palette_target_beam = None;
-                    }
-                }
-            }
         }
     }
 }

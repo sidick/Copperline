@@ -644,6 +644,27 @@ fn print_host_disks() -> Result<()> {
     Ok(())
 }
 
+/// List the host's CD/DVD drives, named the way a CD slot takes them.
+///
+/// Listing opens no drive, so it spins nothing up and needs no privileges. A
+/// macOS drive with its tray empty has no name yet: the node is the disc's,
+/// and macOS makes it when the disc goes in.
+fn print_host_cd_drives() -> Result<()> {
+    println!(
+        "Host CD/DVD drives (name one as [cd] image, a [scsi]/[ide]/[lide] CD slot, \
+         or --insert-cd-after):"
+    );
+    let drives = copperline::cdrom::host::list_drives()?;
+    if drives.is_empty() {
+        println!("  (none found)");
+    }
+    for drive in drives {
+        let name = drive.name.as_deref().unwrap_or("-");
+        println!("  {name:<10} {}", drive.label());
+    }
+    Ok(())
+}
+
 fn print_net_interfaces() -> Result<()> {
     #[cfg(all(feature = "net-bridge", not(target_arch = "wasm32")))]
     {
@@ -922,6 +943,9 @@ fn run(args: Vec<String>, desktop: bool, error_dialog: &mut bool) -> Result<()> 
     if cli.list_disks {
         return print_host_disks();
     }
+    if cli.list_cd_drives {
+        return print_host_cd_drives();
+    }
     // Before anything else this process might do: it exists only to open the
     // disks for the Copperline that could not, and it must not open a window,
     // read a configuration, or touch a machine on the way.
@@ -968,6 +992,9 @@ fn run(args: Vec<String>, desktop: bool, error_dialog: &mut bool) -> Result<()> 
     // The modem's stored profile (AT&W/ATZ) is the frontend's to ask for
     // too, same promise as the synth's battery-backed memory above.
     copperline::modem::profile::set_persistence(!cli.factory);
+    // And the CDTV's default bookmark RAM file: a named `[cd] nvram` is
+    // used either way, the default one only outside `--factory`.
+    copperline::cdtv::set_default_bookmark_file(!cli.factory);
     // With nothing specified, open the configuration screen instead of
     // booting a default machine. Decided before the config is validated --
     // not just before the bundled ROM resolves -- so the launcher opens
@@ -1228,6 +1255,7 @@ fn run(args: Vec<String>, desktop: bool, error_dialog: &mut bool) -> Result<()> 
     let audio: Box<dyn AudioSink> = if let Some(ref wav_path) = cli.audio_wav {
         Box::new(WavSink::new(wav_path)?)
     } else if live_audio {
+        copperline::audio::set_live_lead_ms(cfg.audio.live_lead_ms);
         Box::new(CpalSink::new(
             realtime_priority,
             cfg.audio.output_device.as_deref(),
@@ -1600,6 +1628,7 @@ fn run(args: Vec<String>, desktop: bool, error_dialog: &mut bool) -> Result<()> 
     #[cfg(target_os = "macos")]
     app.enable_document_opening(false);
     app.set_menu_settings_file(menu_settings);
+    app.set_video_recording(&cfg.recording);
     app.set_expect_screenshots(cli.expect_screenshot);
     app.set_native_screenshots(cli.native_screenshots);
     if let Some(marker) = run_done_marker {
@@ -1881,6 +1910,11 @@ fn launcher_requested(cli: &CliArgs) -> bool {
         && cli.pen_after.is_empty()
         && cli.freeze_after.is_empty()
         && cli.disk_change_after.is_empty()
+        && cli.cd_insert_after.is_empty()
+        && cli.waveform.is_none()
+        && !cli.warp_boot
+        && cli.warp_until.is_none()
+        && cli.live_audio_profile_secs.is_none()
         && cli.record_input.is_none()
         && cli.audio_wav.is_none()
         && cli.audio_live
@@ -2633,6 +2667,21 @@ mod tests {
         ));
         assert!(!launcher_requested(&parse(&["--noaudio"]).unwrap()));
         assert!(!launcher_requested(&parse(&["--run", "hello"]).unwrap()));
+        // Options that are only read once a machine is running count too:
+        // behind the launcher they would be dropped without a word.
+        let specified: [&[&str]; 8] = [
+            &["--insert-cd-after", "5", "game.cue"],
+            &["--waveform", "out.vcd"],
+            &["--warp-boot"],
+            &["--warp-until", "10"],
+            &["--profile-live-audio", "1"],
+            &["--serial-device", "/dev/ttyUSB0"],
+            &["--pcmcia-cf", "card.hdf"],
+            &["--pcmcia-sram", "2M"],
+        ];
+        for args in specified {
+            assert!(!launcher_requested(&parse(args).unwrap()), "{args:?}");
+        }
     }
 
     #[test]
@@ -3175,6 +3224,15 @@ mod tests {
         assert_eq!(args.expect_screenshot[0].tolerance, Tolerance::Exact);
         assert!(!args.audio_live);
         assert!(parse(&["--expect-screenshot", "1"]).is_err());
+        // A number that is no tolerance is reported, not taken as the ROM.
+        for bad in ["1.5", "2.0", "1e3"] {
+            let err = parse(&["--expect-screenshot", "1", "x.png", bad])
+                .expect_err("an out-of-range tolerance is refused");
+            assert!(err.to_string().contains("TOLERANCE"), "{bad}: {err:#}");
+        }
+        // A ROM whose name merely starts with a digit is still a ROM.
+        let args = parse(&["--expect-screenshot", "1", "x.png", "31.rom"])?;
+        assert_eq!(args.rom_path.as_deref(), Some(Path::new("31.rom")));
 
         // The script directive spells the same flag.
         let path = temp_script("expect", "expect-screenshot 2 \"/tmp/a b.png\" 3\n");

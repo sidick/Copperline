@@ -437,6 +437,90 @@ impl MhiAudioRing {
     }
 }
 
+/// A video-slot card's sound at the mixer rate. The card hands over a
+/// video frame's worth (about 1471 samples) when each frame ends and the
+/// mixer takes one per output sample, so the ring keeps a little in hand.
+///
+/// The card's frames and the mixer's clock need not agree exactly (an
+/// Amiga frame is not quite 1001/30 ms, and a source file can run late),
+/// so each frame's sound is stretched or squeezed by up to 1 % to steer
+/// the fill toward [`VIDEO_SLOT_AUDIO_TARGET`]: inaudible, and the ring
+/// neither runs dry every few seconds nor grows without end. If it does
+/// run dry (the source stalled), the next frame starts after a short gap
+/// that rebuilds the margin, instead of clicking on every frame after.
+#[derive(Debug, Default)]
+pub struct VideoSlotAudioRing {
+    samples: std::collections::VecDeque<(f32, f32)>,
+    /// The last sample pushed, and how far past it the next output falls.
+    last: (f32, f32),
+    phase: f64,
+    starved: bool,
+}
+
+/// Samples kept in hand when a frame's sound arrives (about 46 ms).
+pub const VIDEO_SLOT_AUDIO_TARGET: usize = 2048;
+const VIDEO_SLOT_AUDIO_RING_LIMIT: usize = 16_384;
+
+impl VideoSlotAudioRing {
+    /// Add a frame's sound.
+    pub fn push_chunk(&mut self, chunk: &[(f32, f32)]) {
+        let Some(&end) = chunk.last() else {
+            return;
+        };
+        if self.starved {
+            self.starved = false;
+            let pad = VIDEO_SLOT_AUDIO_TARGET.saturating_sub(self.samples.len());
+            self.samples.extend(std::iter::repeat_n((0.0, 0.0), pad));
+        }
+        // Proportional steering: 1000 samples off target is 0.6 %.
+        let error = VIDEO_SLOT_AUDIO_TARGET as f64 - self.samples.len() as f64;
+        let ratio =
+            (1.0 + error / (4.0 * f64::from(crate::audio::MIX_SAMPLE_RATE))).clamp(0.99, 1.01);
+        let step = 1.0 / ratio;
+        // Linear interpolation over `last, chunk[0], chunk[1], ...`.
+        let n = chunk.len() as f64;
+        let mut t = self.phase;
+        while t < n {
+            let i = t as usize;
+            let f = (t - i as f64) as f32;
+            let a = if i == 0 { self.last } else { chunk[i - 1] };
+            let b = chunk[i];
+            self.samples
+                .push_back((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+            t += step;
+        }
+        self.phase = t - n;
+        self.last = end;
+        while self.samples.len() > VIDEO_SLOT_AUDIO_RING_LIMIT {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn next_sample(&mut self) -> (f32, f32) {
+        match self.samples.pop_front() {
+            Some(s) => s,
+            None => {
+                self.starved = true;
+                (0.0, 0.0)
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.phase = 0.0;
+        self.starved = false;
+    }
+}
+
 /// Push one sample into a debugger oscilloscope ring, evicting the oldest
 /// once the ring is full so it always holds the most recent AUDIO_SCOPE_LEN.
 fn scope_push(ring: &mut std::collections::VecDeque<i8>, sample: i8) {
@@ -577,6 +661,11 @@ pub struct Paula {
     // was skipped still name it; the named-field decoder ignores that entry.
     #[serde(skip, default = "default_output_volume")]
     output_volume: f32,
+    // Host level of a video-slot card's sound (its picture monitor's
+    // volume, or nothing when the monitor is off), 0.0 up. A host
+    // preference like output_volume, skipped in save states.
+    #[serde(skip, default = "default_output_volume")]
+    video_slot_volume: f32,
     // Host output preference: average L/R into both channels. Not part of the
     // emulated machine state, so it is skipped in save states and re-applied
     // from config (carried over across a restore, see adopt_host_preferences).
@@ -597,6 +686,11 @@ pub struct Paula {
     // own tick before it reaches this ring -- see `MhiAudioRing`'s doc
     // comment.
     mhi_audio: MhiAudioRing,
+    // Sound from a video-slot card (the Video Toaster's inputs, following
+    // its Program output), at the mixer rate, pushed a video frame at a
+    // time after each field. Not machine state a save state needs.
+    #[serde(skip, default)]
+    video_slot_audio: VideoSlotAudioRing,
     // Set once the device on the serial port has said it makes no sound
     // here, which is the usual answer: a machine with nothing on its MIDI
     // port then costs one predictable branch a sample and nothing else.
@@ -723,11 +817,13 @@ impl Paula {
             led_filter_guest_on: true,
             led_filter: StereoLedFilter::new(),
             output_volume: 1.0,
+            video_slot_volume: 1.0,
             mono_output: false,
             stereo_separation: 1.0,
             cd_audio: CdAudioRing::default(),
             toccata_audio: ToccataAudioRing::default(),
             mhi_audio: MhiAudioRing::default(),
+            video_slot_audio: VideoSlotAudioRing::default(),
             synth_silent: false,
             drive_sounds: DriveSounds::new(),
             dma_addr_mask: 0x001F_FFFF,
@@ -798,6 +894,7 @@ impl Paula {
     /// rollback -- would reset them to their defaults.
     pub(crate) fn adopt_host_preferences(&mut self, live: &Paula) {
         self.output_volume = live.output_volume;
+        self.video_slot_volume = live.video_slot_volume;
         self.mono_output = live.mono_output;
         self.stereo_separation = live.stereo_separation;
         self.set_led_filter_mode(live.led_filter_mode);
@@ -1025,6 +1122,12 @@ impl Paula {
         self.output_volume = f32::from(percent.min(100)) / 100.0;
     }
 
+    /// The level of a video-slot card's sound in the mix (1.0 as made).
+    /// Host preference: the card's picture monitor's volume.
+    pub fn set_video_slot_volume(&mut self, gain: f32) {
+        self.video_slot_volume = gain.clamp(0.0, 4.0);
+    }
+
     /// Average the stereo output into both channels (mono) instead of the
     /// hardware's hard left/right panning. Host preference; does not affect the
     /// emulated audio state.
@@ -1073,6 +1176,10 @@ impl Paula {
         &mut self.mhi_audio
     }
 
+    pub fn video_slot_audio_mut(&mut self) -> &mut VideoSlotAudioRing {
+        &mut self.video_slot_audio
+    }
+
     /// All three rings together, as disjoint field borrows -- the bus's
     /// generic Zorro-board tick host needs all of them at once
     /// (`DeviceHost::for_slot_with_audio`), which separate `&mut self`
@@ -1115,7 +1222,9 @@ impl Paula {
     /// ninth data bit or the first stop bit depending on SERPER. The
     /// model keeps a one-word transmit buffer and a timed shift register.
     pub fn write_serdat(&mut self, val: u16) -> u16 {
-        self.serial_tx_buffer = Some(val);
+        // The highest set bit terminates a frame. An empty SERDAT clears
+        // the holding register, including a word queued behind an active shift.
+        self.serial_tx_buffer = (val != 0).then_some(val);
         self.load_serial_shift_if_idle()
     }
 
@@ -1517,15 +1626,26 @@ impl Paula {
         !self.uart_break_active() && self.serial_tx_pin_high
     }
 
+    /// Colour clocks before which no channel can raise its interrupt from
+    /// the period counter: a bound for the stopped-CPU fast-forward, which
+    /// must end by the time an interrupt that wakes the CPU is raised.
+    ///
+    /// Only the period counter raises interrupts asynchronously (word and
+    /// half-word boundaries in states 010/011); DMA-arrival and CPU-write
+    /// interrupts are raised synchronously at the slot or MMIO write.
+    ///
+    /// - IRQ-mode output interrupts at every word start, and attach-period
+    ///   mode can raise at the 010 -> 011 boundary as well: the bound is
+    ///   the next such boundary.
+    /// - DMA mode interrupts once per block, at the first word start after
+    ///   the fetch that found the length counter on its final word. Each
+    ///   word start requests one fetch and each fetch counts one word, so
+    ///   with `n` words still to count the interrupt cannot come before
+    ///   the `n`th word start from now. The bound follows the block down
+    ///   to its end instead of engaging only on the final word: a
+    ///   fast-forward that starts earlier in the block would otherwise run
+    ///   straight through the block end and deliver the interrupt late.
     pub fn next_audio_irq_cck(&self, dmacon: u16) -> Option<u32> {
-        // Only the period counter raises interrupts asynchronously (word
-        // and half-word boundaries in states 010/011); DMA-arrival and
-        // CPU-write interrupts are raised synchronously at the slot or
-        // MMIO write. Bound the caller's step only when the upcoming
-        // boundary can actually interrupt: IRQ-mode output interrupts at
-        // every word start, DMA mode only around a length rollover
-        // (intreq2 pending, or the final word is in flight) or in
-        // attach-period mode (010 -> 011 raises in IRQ mode / rollover).
         self.chans
             .iter()
             .enumerate()
@@ -1533,24 +1653,35 @@ impl Paula {
                 if !ch.outputting() {
                     return None;
                 }
-                let on = Self::aud_on(dmacon, ch_idx);
-                let may_irq = !on || ch.intreq2 || ch.audlen <= 1 || self.aud_ap(ch_idx);
-                if !may_irq {
-                    return None;
-                }
+                let period_cck = if ch.per == 0 {
+                    0x1_0000
+                } else {
+                    u32::from(ch.per)
+                };
                 // The 010 -> 011 boundary raises only in attach-period
                 // mode; otherwise the earliest interrupting edge is the
                 // following word start, one period later.
                 let extra = if ch.state == AUD_OUT_HI && !self.aud_ap(ch_idx) {
-                    if ch.per == 0 {
-                        0x1_0000
-                    } else {
-                        u32::from(ch.per)
-                    }
+                    period_cck
                 } else {
                     0
                 };
-                Some(ch.percnt.saturating_add(extra).max(1))
+                let next_edge = ch.percnt.saturating_add(extra).max(1);
+                let on = Self::aud_on(dmacon, ch_idx);
+                // A channel whose period the previous channel modulates
+                // reloads AUDxPER from that channel's data, so its later
+                // word starts cannot be placed from the current period.
+                let period_modulated = ch_idx > 0 && self.aud_ap(ch_idx - 1);
+                if !on || ch.intreq2 || self.aud_ap(ch_idx) || period_modulated {
+                    return Some(next_edge);
+                }
+                let words_to_count = if ch.audlen == 0 {
+                    0x1_0000
+                } else {
+                    u32::from(ch.audlen)
+                };
+                let later_words = (words_to_count - 1).saturating_mul(period_cck.saturating_mul(2));
+                Some(next_edge.saturating_add(later_words))
             })
             .min()
     }
@@ -1559,7 +1690,7 @@ impl Paula {
         if self.serial_tx_shift.is_some() {
             return 0;
         }
-        let Some(word) = self.serial_tx_buffer.take() else {
+        let Some(word) = self.serial_tx_buffer.take().filter(|&word| word != 0) else {
             return 0;
         };
         let long = self.serial_long();
@@ -1570,7 +1701,7 @@ impl Paula {
             bit_cck,
             remaining_cck: bit_cck,
             bit_index: 0,
-            total_bits: Self::serial_tx_total_bits(word, long),
+            total_bits: (1 + u16::BITS - word.leading_zeros()) as u8,
             break_seen: self.uart_break_active(),
         };
         self.serial_tx_pin_high = Self::serial_tx_bit(&shift);
@@ -1608,14 +1739,6 @@ impl Paula {
 
     fn uart_break_active(&self) -> bool {
         self.adkcon & ADKCON_UARTBRK != 0
-    }
-
-    fn serial_tx_total_bits(word: u16, long: bool) -> u8 {
-        if word == 0 {
-            return if long { 11 } else { 10 };
-        }
-        let highest = u16::BITS as u8 - 1 - word.leading_zeros() as u8;
-        1 + highest + 1
     }
 
     fn serial_tx_bit(shift: &SerialTxShift) -> bool {
@@ -2410,6 +2533,15 @@ impl Paula {
         left += mhi_left;
         right += mhi_right;
         self.audio.push_source("mhi", mhi_left, mhi_right);
+        // A video-slot card's sound, line-mixed like CD-DA.
+        let (slot_left, slot_right) = self.video_slot_audio.next_sample();
+        let (slot_left, slot_right) = (
+            slot_left * self.video_slot_volume,
+            slot_right * self.video_slot_volume,
+        );
+        left += slot_left;
+        right += slot_right;
+        self.audio.push_source("videoslot", slot_left, slot_right);
         if let (true, Some(capture)) = (observe_host, self.capture.as_mut()) {
             capture.push((left, right));
         }
@@ -2911,6 +3043,61 @@ mod tests {
             unique_left.len() > 1,
             "output frames should reflect byte changes inside the tick: {frames:?}"
         );
+    }
+
+    #[test]
+    fn audio_irq_deadline_never_passes_a_dma_block_end_interrupt() {
+        // The stopped-CPU fast-forward naps for `next_audio_irq_cck` colour
+        // clocks at a time. Whatever point of a DMA block the nap starts
+        // at, the block-end interrupt must not be raised before the nap is
+        // over, or the CPU takes it late.
+        for (len, per) in [(2u16, 124u16), (3, 124), (16, 124), (32, 200), (5, 428)] {
+            let (mut paula, _) = paula_with_collect_sink();
+            let ram = vec![0u8; 256];
+            let dmacon = DMACON_DMAEN | 0x0001;
+            paula.write_audio_reg(0x00, 0, 0);
+            paula.write_audio_reg(0x02, 0, 0);
+            paula.write_audio_reg(0x04, len, 0);
+            paula.write_audio_reg(0x06, per, 0);
+            paula.write_audio_reg(0x08, 0, 0);
+
+            let block_cck = 2 * u64::from(len) * u64::from(per);
+            // The latest nap end promised since the last interrupt.
+            let mut promised: Option<u64> = None;
+            let mut block_ends = 0;
+            for t in 0..(5 * block_cck + 4 * 227) {
+                if paula.chans[0].outputting() {
+                    let deadline = paula
+                        .next_audio_irq_cck(dmacon)
+                        .unwrap_or_else(|| panic!("len {len} per {per} t {t}: no deadline"));
+                    let end = t + u64::from(deadline);
+                    promised = Some(promised.map_or(end, |p| p.max(end)));
+                    if paula.chans[0].audlen > 2 && !paula.chans[0].intreq2 {
+                        assert!(
+                            deadline > 2 * u32::from(per),
+                            "len {len} per {per} t {t}: the bound should span the words \
+                             still to count, got {deadline}"
+                        );
+                    }
+                }
+                let irq = paula.tick_audio(1, dmacon, &ram);
+                if irq & INT_AUD0 != 0 {
+                    if let Some(end) = promised.take() {
+                        assert!(
+                            t + 1 >= end,
+                            "len {len} per {per}: interrupt in colour clock {t}, inside a nap \
+                             promised to last until {end}"
+                        );
+                        block_ends += 1;
+                    }
+                    assert!(!paula.write_intreq(INT_AUD0));
+                }
+            }
+            assert!(
+                block_ends >= 3,
+                "len {len} per {per}: {block_ends} block ends"
+            );
+        }
     }
 
     #[test]
@@ -3501,6 +3688,62 @@ mod tests {
     }
 
     #[test]
+    fn the_video_slot_ring_rides_a_frame_rate_mismatch_without_gaps() {
+        // The card hands over 1471.5 samples a frame on average; the mixer
+        // takes a frame of 1468 (or 1475) samples: neither runs dry or
+        // grows once settled.
+        for take in [1468usize, 1475] {
+            let mut ring = VideoSlotAudioRing::default();
+            let mut gaps_after_warmup = 0;
+            for frame in 0..3000 {
+                let n = if frame % 2 == 0 { 1471 } else { 1472 };
+                ring.push_chunk(&vec![(0.5, 0.5); n]);
+                for _ in 0..take {
+                    let (l, _) = ring.next_sample();
+                    if frame > 100 && l == 0.0 {
+                        gaps_after_warmup += 1;
+                    }
+                }
+            }
+            assert_eq!(gaps_after_warmup, 0, "taking {take} a frame");
+            // Settled within a frame or so of the target, not drifting.
+            let level = ring.len();
+            assert!(
+                level > 500 && level < VIDEO_SLOT_AUDIO_TARGET + 1000,
+                "level {level} taking {take}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dry_video_slot_ring_rebuilds_its_margin_once() {
+        let mut ring = VideoSlotAudioRing::default();
+        // A stalled source: the mixer runs the ring dry.
+        for _ in 0..100 {
+            ring.next_sample();
+        }
+        ring.push_chunk(&[(0.5, 0.5); 1471]);
+        assert!(ring.len() >= VIDEO_SLOT_AUDIO_TARGET);
+    }
+
+    #[test]
+    fn a_video_slot_cards_sound_reaches_the_mix() {
+        let (mut paula, frames) = paula_with_collect_sink();
+        paula.set_led_filter_guest(false);
+        let ram = vec![0u8; 64];
+        // A frame of the Toaster's Program sound, nothing from Paula.
+        paula
+            .video_slot_audio_mut()
+            .push_chunk(&[(0.25, -0.25); 1471]);
+        paula.tick_audio(4000, DMACON_DMAEN, &ram);
+        let frames = frames.borrow();
+        assert!(
+            frames.iter().any(|&(l, r)| l > 0.1 && r < -0.1),
+            "the card's sound should reach the sink"
+        );
+    }
+
+    #[test]
     fn toccata_and_mhi_mutes_zero_contribution_but_scopes_keep_tracing() {
         let (mut paula, frames) = paula_with_collect_sink();
         paula.set_led_filter_guest(false);
@@ -3822,6 +4065,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serdat_zero_clears_the_buffer_and_leaves_the_shifter_alone() {
+        for (format, nul, clocks) in [(0, 0x100, 10), (SERPER_LONG, 0x200, 11)] {
+            let (mut paula, written, _) = paula_with_collect_serial_words();
+            paula.serper = format;
+            assert_eq!(paula.write_serdat(0), 0);
+            assert_eq!(paula.next_serial_event_cck(), None);
+            assert!(paula.serial_txd_pin_high());
+            assert_eq!(paula.read_serdatr() & 0x3000, 0x3000);
+
+            assert_eq!(paula.write_serdat(nul), INT_TBE);
+            assert_eq!(paula.write_serdat(nul | 0x41), 0);
+            assert_eq!(paula.read_serdatr() & 0x3000, 0);
+            assert_eq!(paula.write_serdat(0), 0);
+            assert_eq!(paula.read_serdatr() & 0x3000, 0x2000);
+            assert!(!paula.serial_txd_pin_high());
+            assert_eq!(paula.tick_serial(clocks, 0), 0);
+            assert_eq!(&*written.lock().unwrap(), &[(0, format != 0)]);
+            assert_eq!(paula.next_serial_event_cck(), None);
+            assert_eq!(paula.read_serdatr() & 0x3000, 0x3000);
+        }
     }
 
     #[test]

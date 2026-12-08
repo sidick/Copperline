@@ -57,6 +57,7 @@ address each one gets:
 | A2065 Ethernet | `[a2065]` | II | 514 / `$70` | 64K |
 | Toccata sound board | `[toccata]` | II | 18260 (`$4754`) / 12 | 64K |
 | MHI MPEG audio decoder | `[mhi]` | II | 5192 / 7 | 64K |
+| NewTek Video Flyer | `[video_slot] flyer = true` | II | 2191 (`$088F`) / 0 | 256K |
 | Z3660 RTG | `[rtg] card = "z3660"` | III | 5195 (`$144B`) / 1 | 128M |
 | Picasso II / II+ | `[rtg] card = "picasso2"` / `"picasso2plus"` | II | 2167 / 11 + 12 | 1-2M + 64K |
 | Graffity [Zorro II] | `[rtg] card = "graffityz2"` | II | 2092 / 34 + 33 | 1-2M + 128K |
@@ -68,8 +69,9 @@ the first Zorro II placement, `$200000`. On a CDTV the DMAC (Commodore
 as on the real machine (see [below](#how-autoconfig-works-in-copperline)).
 The sections that follow describe the RAM, plugin, network, sound,
 crypto, and RTG boards; the storage controllers are covered in
-[](internals/peripherals), copperhf in [](internals/copperhf), and the
-manufacturer 5192 products in
+[](internals/peripherals), copperhf in [](internals/copperhf), the Video Flyer
+(paired with the Video Toaster 4000 video-slot card) in [](internals/video),
+and the manufacturer 5192 products in
 [The Copperline manufacturer ID](#the-copperline-manufacturer-id).
 
 ## Describing a board in TOML
@@ -161,20 +163,22 @@ memory -- a flat byte array that Copperline's save states snapshot and restore
 exactly like Amiga RAM, preserving deterministic replay. The engine runs with
 NaN canonicalization and without SIMD or threads for determinism; a plugin's
 persistent state must live in linear memory (WebAssembly globals are not
-captured). Every call into the module is metered: its fuel is refilled to 50
+captured). Every call into the module is metered: its fuel is refilled to 100
 million units before each export call, so a runaway loop traps (and takes the
 board offline, below) instead of hanging the emulator. A save state stores the
 module's path and replays its memory image on load, so the `.wasm` file, and
 any file a file-typed option names, must remain where the manifest points.
 
-Each board is limited to one linear memory of at most 64 MiB and one table
+Each board is limited to one linear memory of at most 320 MiB (room for the
+largest board window, 256 MiB, which a plugin may keep in its own memory as
+the bundled zz9k board does, plus 64 MiB of working memory) and one table
 of at most 65,536 elements. The limits apply during instantiation, `init`,
 all later calls, cold resets, and save-state restore. Oversized initial
 resources are rejected; `memory.grow` and `table.grow` return -1 when growth
 would exceed a limit, allowing the plugin to handle allocation failure.
 These limits bound the plugin's linear memory and table storage, rather
 than Wasmtime's compiler or all host resources. Older save states whose
-plugin memory exceeds 64 MiB cannot be restored.
+plugin memory exceeds 320 MiB cannot be restored.
 
 ### Module ABI
 
@@ -211,14 +215,30 @@ manifest capabilities; importing one that was not granted fails to load):
 DMA transfers (`dma_read`/`dma_write`) are permitted only inside an active
 host transaction (`read`, `write`, `tick`). A DMA call from `init` traps and
 makes instantiation fail; one from an interrupt query (`int2`, `int6`) traps
-and takes the board offline. Within a transaction, `dma_write` buffers
-transfers in a host-side journal, bounded to 4,096 transfers and 16 MiB per
-callback so a plugin cannot exhaust host memory, and the journal is committed
-to Amiga memory only when the callback returns successfully. If the plugin
-traps (out of fuel, a panic, or any other trap), the uncommitted writes are
-discarded and Amiga memory is untouched. `dma_read` overlays the pending
-writes, so a plugin reads its own writes, including across the 32-bit address
-wrap (`0xFFFF_FFFF` -> `0x0000_0000`).
+and takes the board offline. Within a transaction, `dma_write` journals up to
+4,096 transfers and 16 MiB. A successful return submits the journal in order.
+A trap discards that callback's journal. A read sees the callback's earlier
+writes, including accesses that wrap at the end of the address space.
+
+The bundled HostSocket service commits its writes before the doorbell
+returns and accepts full 32-bit guest pointers on every profile.
+
+On a Buster backplane, a physical plugin claims the bus for each DMA buffer. Zorro II
+drives a 24-bit address and transfers up to two bytes per cycle. Zorro III
+drives 32 bits and transfers up to four bytes per cycle on revision 9 or 11.
+Chip and slow RAM also wait for the Agnus CPU port. The synchronous
+`dma_read` import samples memory on granted cycles, including any wait for
+earlier writes. Board ticks wait across an indivisible CPU instruction. An
+immediate read requested by a register callback during a CPU lock or while
+serving another expansion master sees open bus. Revision 7 accepts
+Zorro III slave cards. Configuring a Zorro III card with the DMA capability
+requires revision 9 or 11.
+
+Submitted writes become visible to the guest as their cycles complete.
+The outstanding write queue has the same limits as the journal. Interrupt
+queries wait for outstanding writes to drain so a completion interrupt can
+safely publish a DMA buffer. Save states retain the queue and byte offset.
+The import signatures are the same on machines with and without Buster.
 
 ### Fault isolation and lifecycle
 
@@ -364,7 +384,7 @@ so continuous traffic for unjoined groups cannot stall the emulated machine.
 This matters when testing IPv6 neighbour discovery: accepting every frame can
 hide an incorrectly programmed solicited-node multicast filter in a guest driver.
 Snapshots from before filtering was implemented retain their old receive
-behavior until the guest reinitializes the chip.
+behaviour until the guest reinitializes the chip.
 
 The loopback backend reflects the guest's own multicast frames. It is useful
 for SANA-II delivery tests, but can make IPv6 duplicate-address detection see
@@ -460,7 +480,7 @@ the mixer and stem-capture integration.
 `[mhi]` fits an in-tree virtual MPEG-1/2/2.5 Layer III audio decoder board
 (`src/mhi.rs`) that serves the Amiga MHI API through the ported
 `mhi_copperline.library` (`guest/mhi/`), rather than modelling any real
-physical hardware -- MHI-aware players such as AmigaAMP decode MP3 through
+physical hardware -- MHI-aware MP3 players decode through
 it exactly as they would through a real MHI decoder board or software MHI
 driver:
 
@@ -782,10 +802,24 @@ In-tree functional boards implement the `ZorroDevice` trait
    `src/zorro_device/state.rs`, assigning a new, unused wire ID. Existing IDs
    are permanent, including those belonging to disabled features. Extend
    all of `BoardDevice`'s forwarding `match` arms (`read`, `write`,
-   `peek_word`, `tick`, `int2_line`, `int6_line`, `take_activity`, `reset`,
-   `kind`) for the new variant. `Bus` ticks every board at each timed-device
-   boundary, then samples its IRQ lines. A board may return early internally
-   when it has no work; the bus does not query board idle/deadline hooks.
+   `peek_word`, `tick`, `next_deadline`, `streams_audio`, `int2_line`,
+   `int6_line`, `take_activity`, `reset`, `kind`) for the new variant. A
+   board whose tick feeds one of Paula's audio rings (CD-DA, a sound card)
+   must report it from `streams_audio` while it does: the precise core's
+   wait-loop skip batches device time, which a stream cannot take. `Bus` ticks every
+   board at each timed-device boundary, then samples its IRQ lines.
+   `ZorroDevice::next_deadline` tells the CPU's event horizon when the board
+   next asserts an interrupt line, writes guest memory or requests the bus
+   on its own: `DeviceDeadline::Idle` when nothing happens until the CPU
+   accesses it, `In(cck)` for an internal deadline, and `Unknown` -- the
+   default -- when it cannot say. An unknown board is not taken as idle: a
+   CPU halted in `STOP` naps no further than 64 colour clocks while it is
+   fitted, so a board with no deadline model costs idle host time. A board's
+   tick must be linear in the colour clocks it is handed up to its deadline
+   (one long tick leaves it where a run of short ones would), since the
+   horizon hands it exactly such ticks. Boards with side-effect-free ROM slices can implement
+   `ZorroDevice::plain_rom` (and forward it in `BoardDevice::plain_rom`) for
+   direct JIT/fast-path reads.
 2. Provide a `BoardSpec` constructor mirroring the existing ones, with the
    full field set. A functional board uses `backing: BoardBacking::Device(slot)`
    where this RAM example has `BoardBacking::Ram`:
@@ -805,6 +839,7 @@ In-tree functional boards implement the `ZorroDevice` trait
            chained: false,
            no_shutup: false,
            window: 0,
+           timing: SlaveTiming::default(),
            diag_vec: None,
        }
    }
@@ -828,3 +863,26 @@ In-tree functional boards implement the `ZorroDevice` trait
 Keep the hardware-first rule in mind: boards model autoconfig hardware
 behaviour, and anything guest-visible (IDs, sizes, ROM bytes) should match
 what a real board of that class would expose.
+
+### Slave timing on Buster backplanes
+
+An optional `[timing]` table in board metadata describes the signals the
+card supplies when addressed. `wait_cck` adds colour clocks to each
+transfer (Zorro II XRDY or delayed Zorro III DTACK). For Zorro II RAM,
+`ovr = true` asserts OVR on a decoded access and suppresses the B2000
+motherboard response. Other cards responding at that address still collide.
+For Zorro III RAM, `mtack = true` accepts a Level II cache-line burst and
+`cache_inhibit = true` inhibits CPU caching. On Zorro II, Super Buster
+inhibits caching in its I/O windows and drives both read strobes in the
+`$200000-$9FFFFF` memory window.
+Zorro III cards configure at `$FF000000` on Super Buster. Set
+`config_in_z2 = true` for a card wired to configure at `$00E80000`.
+The card responds to one aperture while CFGIN is asserted.
+These signals default to zero in board metadata. The built-in Zorro III
+RAM board accepts bursts.
+
+```toml
+[timing]
+wait_cck = 1
+mtack = true
+```

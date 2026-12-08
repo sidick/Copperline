@@ -20,6 +20,7 @@ struct RepeatedPresentationSettings {
     h_shift: usize,
     overscan: Overscan,
     deinterlace: bool,
+    native_rows: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +32,7 @@ struct RepeatedPresentationMetadata {
     content_rect: Option<bitplane::ContentRect>,
     placement: FieldPlacement,
     horizontal_repeat: usize,
+    native: Option<NativeGlassFrame>,
 }
 
 /// Exact previous-frame detector owned by the render worker. The bitplane
@@ -98,6 +100,7 @@ pub(super) fn render_job_to_presentation(
     job: RenderJob,
     fb: &mut [u32],
     deinterlacer: &mut Deinterlacer,
+    native_glass: &mut NativeGlassBuilder,
     repeated_frame_cache: &mut RepeatedPresentationCache,
 ) -> RenderWorkerResult {
     let RenderJob {
@@ -107,7 +110,9 @@ pub(super) fn render_job_to_presentation(
         overscan,
         deinterlace,
         phosphor,
+        native_rows,
         mut presentation_fb,
+        mut native_fb,
     } = job;
     deinterlacer.set_deinterlace(deinterlace);
     deinterlacer.set_phosphor(phosphor);
@@ -115,6 +120,7 @@ pub(super) fn render_job_to_presentation(
         h_shift,
         overscan,
         deinterlace,
+        native_rows,
     };
     if let Some(metadata) = repeated_frame_cache.can_reuse(&input, settings, phosphor) {
         return RenderWorkerResult {
@@ -130,6 +136,8 @@ pub(super) fn render_job_to_presentation(
             content_rect: metadata.content_rect,
             placement: metadata.placement,
             horizontal_repeat: metadata.horizontal_repeat,
+            native_fb,
+            native: metadata.native,
             input,
         };
     }
@@ -144,6 +152,30 @@ pub(super) fn render_job_to_presentation(
     let canvas_scale = input.canvas_scale();
     let canvas_width = FB_WIDTH * canvas_scale;
     let visible_start_vpos = input.visible_start_vpos();
+    let base = input.render_base();
+    // The native glass reads the field before the post-process pass
+    // resamples it in place.
+    let native = native_glass.build(
+        fb,
+        FieldPlacement::for_field(
+            geometry,
+            canvas_scale,
+            fb.len() / canvas_width,
+            input.presentation_h_window(),
+            input.presentation_v_window(),
+            visible_start_vpos,
+            h_shift,
+        ),
+        NativeGlassRequest {
+            canvas_rows: native_rows,
+            lace: base.bplcon0 & 0x0004 != 0,
+            long_field: base.long_field,
+            deinterlace,
+            phosphor,
+        },
+        render_result.content_rect,
+        &mut native_fb,
+    );
     let placement = post_process_rendered_field(
         fb,
         geometry,
@@ -154,7 +186,6 @@ pub(super) fn render_job_to_presentation(
         h_shift,
         overscan,
     );
-    let base = input.render_base();
     let (present_rows, present_width) = deinterlacer.present_field_into(
         fb,
         placement.rows,
@@ -179,6 +210,7 @@ pub(super) fn render_job_to_presentation(
         } else {
             1
         },
+        native,
     };
     repeated_frame_cache.note_rendered(&input, &mut render_result, settings, phosphor, metadata);
     RenderWorkerResult {
@@ -194,7 +226,118 @@ pub(super) fn render_job_to_presentation(
         content_rect,
         placement,
         horizontal_repeat: metadata.horizontal_repeat,
+        native_fb,
+        native,
         input,
+    }
+}
+
+/// A frame's native glass (`FieldPlacement::native_glass`) as the window
+/// presents it: the buffer's dimensions, the placement that built it, and
+/// the content envelope followed onto it. The pixels travel beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeGlassFrame {
+    pub(super) rows: usize,
+    pub(super) width: usize,
+    pub(super) placement: FieldPlacement,
+    pub(super) content_rect: Option<bitplane::ContentRect>,
+}
+
+impl NativeGlassFrame {
+    /// The glass's rect on the window canvas, `(x, y, w, h)` in canvas
+    /// pixels: hi-res columns, and the buffer's rows one to one (the
+    /// buffer is the canvas's height).
+    pub(super) fn canvas_glass_rect(&self) -> Option<(usize, usize, usize, usize)> {
+        let pitch = self.placement.canvas_scale();
+        let (x, y, w, h) = self.placement.native_glass_rect(self.rows)?;
+        Some((x / pitch, y, w / pitch, h))
+    }
+
+    /// The shape the integer window draws this glass's pixels at: one
+    /// that has the glass fill the picture shape the pixel aspect gives
+    /// the resampled canvas (4:3 for the tv aspect, the square canvas's
+    /// own shape for the square one).
+    pub(super) fn par(&self) -> (u32, u32) {
+        let target_rows = crate::video::capture_height();
+        self.placement
+            .native_glass_par(self.rows, (FB_WIDTH, target_rows))
+            .unwrap_or((1, 1))
+    }
+}
+
+/// How a frame's native glass is asked for: the window canvas's rows
+/// (`None` when the window draws no native glass) and the field's scan
+/// and deinterlacer settings.
+#[derive(Clone, Copy)]
+pub(super) struct NativeGlassRequest {
+    pub(super) canvas_rows: Option<usize>,
+    pub(super) lace: bool,
+    pub(super) long_field: bool,
+    pub(super) deinterlace: bool,
+    pub(super) phosphor: f32,
+}
+
+/// Builds a programmable field's native glass for the integer window,
+/// beside the resampled presentation buffer that captures keep using: the
+/// placed field and the deinterlacer that presents it. That deinterlacer
+/// is the glass's own, since it weaves the field's native columns, and
+/// its history drops whenever a frame goes without a native glass.
+#[derive(Default)]
+pub(super) struct NativeGlassBuilder {
+    field: Vec<u32>,
+    deinterlacer: Option<Deinterlacer>,
+}
+
+impl NativeGlassBuilder {
+    /// Present the native glass of the field in `fb` (before the
+    /// post-process pass resamples it), whose placement the post-process
+    /// pass would take is `placement`, into `out`. `None` -- and `out`
+    /// untouched -- when no native glass is asked for, the scan is
+    /// standard, or the glass does not fit the canvas.
+    pub(super) fn build(
+        &mut self,
+        fb: &[u32],
+        placement: FieldPlacement,
+        request: NativeGlassRequest,
+        content: Option<bitplane::ContentRect>,
+        out: &mut Vec<u32>,
+    ) -> Option<NativeGlassFrame> {
+        let Some(native) = request
+            .canvas_rows
+            .and_then(|rows| placement.native_glass(rows, request.lace))
+        else {
+            self.reset();
+            return None;
+        };
+        place_native_glass(fb, &native, &mut self.field);
+        let deinterlacer = self.deinterlacer.get_or_insert_with(|| {
+            Deinterlacer::with_settings(request.deinterlace, request.phosphor)
+        });
+        deinterlacer.set_deinterlace(request.deinterlace);
+        deinterlacer.set_phosphor(request.phosphor);
+        let (rows, width) = deinterlacer.present_field_into(
+            &self.field,
+            native.rows,
+            FB_WIDTH * native.canvas_scale(),
+            request.lace,
+            request.long_field,
+            false,
+            out,
+        );
+        Some(NativeGlassFrame {
+            rows,
+            width,
+            placement: native,
+            content_rect: content.and_then(|rect| native.content_rect(rect, rows)),
+        })
+    }
+
+    /// Drop the deinterlacer's history: the next native glass starts a
+    /// fresh stream.
+    pub(super) fn reset(&mut self) {
+        if let Some(deinterlacer) = self.deinterlacer.as_mut() {
+            deinterlacer.reset_history();
+        }
     }
 }
 
@@ -348,7 +491,6 @@ pub(super) fn presentation_pixels_equal(
 pub(super) fn log_frame_dump_metadata(index: u32, emu: &Emulator) {
     let bus = emu.bus();
     let base = bus.frame_render_base();
-    let (top, bottom, bottom_valid) = bus.frame_palette_split();
     let events = bus.frame_render_events();
     let captured_rows = bus
         .frame_captured_bitplane_rows()
@@ -362,7 +504,7 @@ pub(super) fn log_frame_dump_metadata(index: u32, emu: &Emulator) {
         let off = event.offset & 0x01FE;
         if matches!(off, 0x180..=0x1BE) {
             match event.source {
-                BeamWriteSource::Cpu | BeamWriteSource::CpuCopperIrq => cpu_colors += 1,
+                BeamWriteSource::Cpu => cpu_colors += 1,
                 BeamWriteSource::Copper => copper_colors += 1,
             }
         }
@@ -371,7 +513,7 @@ pub(super) fn log_frame_dump_metadata(index: u32, emu: &Emulator) {
         }
     }
     info!(
-        "frame-meta idx={} emu_frame={} emu_secs={:.3} pc={:#08X} beam=({}, {}) dmacon={:#06X} bplcon0={:#06X} bplcon1={:#06X} bplcon2={:#06X} bplpt={:06X?} sprpt={:06X?} sprctl={:04X?} bplmod=({},{}) ddf=({:#05X},{:#05X}) diw=({:#06X},{:#06X}) base_pal={:03X?} top_pal={:03X?} bottom_valid={} bottom_pal={:03X?} events={} cpu_colors={} copper_colors={} controls={} captured_rows={}",
+        "frame-meta idx={} emu_frame={} emu_secs={:.3} pc={:#08X} beam=({}, {}) dmacon={:#06X} bplcon0={:#06X} bplcon1={:#06X} bplcon2={:#06X} bplpt={:06X?} sprpt={:06X?} sprctl={:04X?} bplmod=({},{}) ddf=({:#05X},{:#05X}) diw=({:#06X},{:#06X}) base_pal={:03X?} events={} cpu_colors={} copper_colors={} controls={} captured_rows={}",
         index,
         bus.emulated_frames(),
         bus.emulated_seconds(),
@@ -392,9 +534,6 @@ pub(super) fn log_frame_dump_metadata(index: u32, emu: &Emulator) {
         base.diwstrt,
         base.diwstop,
         &base.palette.hi_words()[..16],
-        &top.hi_words()[..16],
-        bottom_valid,
-        &bottom.hi_words()[..16],
         events.len(),
         cpu_colors,
         copper_colors,
@@ -485,23 +624,6 @@ pub(super) fn log_frame_dump_metadata(index: u32, emu: &Emulator) {
         info!(
             "frame-meta-bitplanes idx={} nonzero_ranges={:?} row_shape_ranges={:?}",
             index, nonzero_ranges, row_shape_ranges
-        );
-        let bottom_events: Vec<_> = bus
-            .frame_bottom_palette_events()
-            .iter()
-            .map(|event| {
-                (
-                    event.vpos,
-                    event.hpos,
-                    event.offset & 0x01FE,
-                    event.value & 0x0FFF,
-                    event.source,
-                )
-            })
-            .collect();
-        info!(
-            "frame-meta-bottom-events idx={} events={:03X?}",
-            index, bottom_events
         );
     }
 }
@@ -597,7 +719,39 @@ pub(super) fn plan_present_scaling(
         surface,
         (FB_WIDTH as u32, window_present_height() as u32),
     );
-    cap_texture_scale(plan, crate::video::hidpi_texture())
+    align_texture_scale(
+        cap_texture_scale(plan, crate::video::hidpi_texture()),
+        native_glass_pitch(),
+    )
+}
+
+/// Native columns per canvas column of the glass the integer window
+/// draws natively (`App::wanted_native_glass_pitch`): 2 for a 35 ns
+/// canvas, 1 when it draws none. Main thread only, like the display
+/// modes; the atomic only satisfies `static` safety.
+static NATIVE_GLASS_PITCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+pub(super) fn native_glass_pitch() -> usize {
+    NATIVE_GLASS_PITCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn set_native_glass_pitch(pitch: usize) {
+    NATIVE_GLASS_PITCH.store(pitch.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Keep the texture factor a whole multiple of `pitch`, the native
+/// columns per canvas column of a natively drawn glass: the present copy
+/// then gives every native column a whole number of texels, which a
+/// nearest draw at a whole number of surface pixels per native column
+/// reproduces exactly. A 35 ns glass at an odd factor would fold its
+/// columns unevenly (or drop every other one at 1x), so its factor rounds
+/// up to the next even one -- past `hidpi_texture`'s cap too, since that
+/// canvas's own resolution is two texels per hi-res column.
+pub(super) fn align_texture_scale(plan: PresentPlan, pitch: usize) -> PresentPlan {
+    PresentPlan {
+        texture_scale: plan.texture_scale.next_multiple_of(pitch.max(1)),
+        ..plan
+    }
 }
 
 /// Apply `[display] hidpi_texture`: off keeps the backing texture at
@@ -657,9 +811,16 @@ pub(super) struct DisplaySrc {
     /// `(width, height)` of one canvas pixel in surface units: `(1, 1)`
     /// when the canvas already has the picture's shape (the tv canvas,
     /// or the square canvas under the square aspect), the glass ratio
-    /// ([`glass_par`]) for the square canvas under the tv aspect.
+    /// ([`glass_par`]) for the square canvas under the tv aspect, and a
+    /// native pixel's shape for a natively placed glass (`native_pitch`).
     pub(super) par: (u32, u32),
     pub(super) horizontal_repeat: usize,
+    /// Native columns per canvas column when the rect shows a
+    /// programmable scan's natively placed glass (`NativeGlassFrame`),
+    /// whose canvas rows are each a line of their own: the fit is then
+    /// taken in native pixels (`native_glass_fit`), and `par` is a native
+    /// pixel's shape. `None` for any other source.
+    pub(super) native_pitch: Option<usize>,
 }
 
 /// The shape of one square-canvas pixel on the 4:3 glass, as a ratio
@@ -741,14 +902,18 @@ pub(super) fn surface_present_layout(
     rtg: Option<(u32, u32)>,
 ) -> PresentLayout {
     let plan = plan_present_scaling(integer, scale_factor, surface);
+    // The letterbox of the window's own canvas, which a smooth fit of the
+    // tv aspect gives the glass's height rather than the texture's rows
+    // (`window_canvas_height`).
+    let window_rows = window_canvas_height();
     let classic = scaler::clip_rect_for(
         surface,
-        (FB_WIDTH as u32, window_present_height() as u32),
+        (FB_WIDTH as u32, window_rows as u32),
         plan.multiple,
     );
     let src = src.filter(|src| src.rect.2 > 0 && src.rect.3 > 0);
     let rtg = rtg.filter(|&(w, h)| integer && w > 0 && h > 0);
-    if src.is_none() && rtg.is_none() {
+    if src.is_none() && rtg.is_none() && window_rows == window_present_height() {
         return PresentLayout {
             src_canvas: (0, 0, FB_WIDTH, window_present_height()),
             display_dst: classic,
@@ -764,25 +929,67 @@ pub(super) fn surface_present_layout(
     // fullscreen would be over 300 rows tall).
     let chrome_rows = window_present_height() - present_height();
     let chrome_dst = (chrome_rows > 0 && classic.3 > 0).then(|| {
-        let h =
-            ((u64::from(classic.3) * chrome_rows as u64 / window_present_height().max(1) as u64)
-                as u32)
-                .clamp(1, surface.1);
+        let h = ((u64::from(classic.3) * chrome_rows as u64 / window_rows.max(1) as u64) as u32)
+            .clamp(1, surface.1);
         (classic.0, surface.1 - h, classic.2, h)
     });
     if let Some(native) = rtg {
         return integer_rtg_present_layout((0, 0, surface.0, surface.1), native, chrome_dst);
     }
+    // With no sub-rect to show, the window's display rows differ from the
+    // texture's (a smooth RTG frame under the tv aspect): the whole
+    // display region is drawn at their shape.
+    let src = src.unwrap_or_else(whole_display_src);
+    if !integer && !crate::video::autocrop() && fills_window_glass(src) {
+        // Without autocrop a smooth draw shows the whole glass -- the
+        // square canvas under the tv aspect, its aperture or the whole
+        // display region -- which is the classic letterbox's picture, so
+        // it keeps that letterbox as the single draw it stands in for
+        // did: the picture over the chrome, centred together, the bar
+        // under the picture in a window taller than the glass. Autocrop
+        // docks the band to the bottom instead, its menu-widened view
+        // included, so opening a menu never moves the bar.
+        let chrome_h = chrome_dst.map_or(0, |(_, _, _, h)| h);
+        let picture_h = classic.3.saturating_sub(chrome_h).max(1);
+        return PresentLayout {
+            src_canvas: src.rect,
+            display_dst: (classic.0, classic.1, classic.2, picture_h),
+            filter: plan.filter(),
+            chrome_dst: chrome_dst.map(|(x, _, w, h)| (x, classic.1 + picture_h, w, h)),
+            factors: None,
+        };
+    }
     // The *requested* setting, not the classic plan's resolved multiple:
     // a surface too small for the whole canvas can still hold a whole
     // multiple of the crop (a 700-wide window around a 640-wide game),
     // and display_src_layout takes its own fit against the rect.
-    display_src_layout(
-        surface,
-        integer,
-        src.expect("a valid display source"),
-        chrome_dst,
-    )
+    display_src_layout(surface, integer, src, chrome_dst)
+}
+
+/// Whether `src` drawn at its pixel shape has the window's own picture
+/// shape, `FB_WIDTH` by `video::display_height` rows: what the classic
+/// letterbox gives the display region. Exact arithmetic: the glass draw's
+/// shapes (`glass_par`) are built to land on it exactly, and an autocrop
+/// rect generally does not.
+fn fills_window_glass(src: DisplaySrc) -> bool {
+    let (_, _, w, h) = src.rect;
+    w as u64 * u64::from(src.par.0) * crate::video::display_height() as u64
+        == h as u64 * u64::from(src.par.1) * FB_WIDTH as u64
+}
+
+/// The whole display region drawn at the shape the window gives it: its
+/// rows squeezed onto the window's display rows
+/// (`video::display_height`), unit columns.
+pub(super) fn whole_display_src() -> DisplaySrc {
+    DisplaySrc {
+        rect: (0, 0, FB_WIDTH, present_height()),
+        par: (
+            present_height() as u32,
+            crate::video::display_height() as u32,
+        ),
+        horizontal_repeat: 1,
+        native_pitch: None,
+    }
 }
 
 /// Fit native RTG pixels against the available host display area, independently
@@ -828,11 +1035,7 @@ pub(super) fn debug_present_layout(
     let (x, y, width, height) = viewport;
     let src = src
         .filter(|src| src.rect.2 > 0 && src.rect.3 > 0)
-        .unwrap_or(DisplaySrc {
-            rect: (0, 0, FB_WIDTH, present_height()),
-            par: (1, 1),
-            horizontal_repeat: 1,
-        });
+        .unwrap_or_else(whole_display_src);
     let mut layout = display_src_layout((width.max(1), height.max(1)), integer, src, None);
     layout.display_dst.0 += x;
     layout.display_dst.1 += y;
@@ -862,7 +1065,10 @@ pub(super) fn display_src_layout(
     let SubRectFit {
         factors,
         dst: display_dst,
-    } = sub_rect_fit_native(avail, integer, src.rect, src.par, src.horizontal_repeat);
+    } = match src.native_pitch {
+        Some(pitch) => native_glass_fit(avail, integer, src.rect, src.par, pitch),
+        None => sub_rect_fit_native(avail, integer, src.rect, src.par, src.horizontal_repeat),
+    };
     PresentLayout {
         src_canvas: src.rect,
         display_dst,
@@ -1013,13 +1219,18 @@ pub(super) fn integer_scaling_requested() -> bool {
     crate::video::display_scaling() == crate::config::DisplayScaling::Integer
 }
 
+/// Whether the emulator window draws the square canvas at the glass's
+/// pixel shape (`glass_par`): the tv aspect, under either scaling. A
+/// drawn bezel keeps the tv canvas and suspends the draw, like the other
+/// sub-rect conditions `App::display_canvas_src` checks per frame.
+pub(super) fn glass_draw_requested() -> bool {
+    crate::video::pixel_aspect() == crate::config::PixelAspect::Tv
+}
+
 /// Whether the emulator window draws with a whole-number factor per axis:
-/// integer scaling of the tv aspect, which presents the square canvas at
-/// the glass's pixel shape (`glass_par`, `per_axis_fit`). A drawn bezel
-/// keeps the tv canvas and suspends the draw, like the other sub-rect
-/// conditions `App::display_canvas_src` checks per frame.
+/// the glass draw under integer scaling (`per_axis_fit`).
 pub(super) fn per_axis_scaling_requested() -> bool {
-    integer_scaling_requested() && crate::video::pixel_aspect() == crate::config::PixelAspect::Tv
+    integer_scaling_requested() && glass_draw_requested()
 }
 
 /// Re-plan the emulator window's presentation for the given surface size
@@ -1226,6 +1437,58 @@ pub(super) fn main_cursor_position(
     }
 }
 
+/// Where a file drag's pointer falls on the main window's canvas, for the
+/// drop overlay, which is drawn with the UI layout.
+pub(super) fn main_drop_position(
+    r: &Render,
+    src: Option<DisplaySrc>,
+    rtg: Option<(u32, u32)>,
+    position: winit::dpi::PhysicalPosition<f64>,
+) -> Option<(i32, i32)> {
+    drop_position_on_layout(
+        &main_ui_present_layout(r, src, rtg),
+        r.debug_viewport,
+        position,
+    )
+}
+
+/// [`main_drop_position`] against a computed layout. Unlike a click, a drag
+/// over the letterbox round the picture still lands somewhere: the pointer
+/// is pulled in sideways onto the canvas, then (if it is above or below
+/// it) up or down onto the display, so it picks the zone it is level with.
+/// In the debugger layout only the display's own pane (`pane`) is pulled
+/// in: a drag over the debugger's panels is over none of the zones.
+pub(super) fn drop_position_on_layout(
+    layout: &PresentLayout,
+    pane: Option<(u32, u32, u32, u32)>,
+    position: winit::dpi::PhysicalPosition<f64>,
+) -> Option<(i32, i32)> {
+    if let Some((px, py, pw, ph)) = pane {
+        let inside = |from: u32, len: u32, at: f64| {
+            at >= f64::from(from) && at < f64::from(from) + f64::from(len)
+        };
+        if !inside(px, pw, position.x) || !inside(py, ph, position.y) {
+            return None;
+        }
+    }
+    let (x, y, w, h) = layout.display_dst;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let inside =
+        |from: u32, len: u32, at: f64| at.clamp(f64::from(from), f64::from(from + len) - 1.0);
+    let level = winit::dpi::PhysicalPosition::new(inside(x, w, position.x), position.y);
+    layout
+        .cursor_position(position)
+        .or_else(|| layout.cursor_position(level))
+        .or_else(|| {
+            layout.cursor_position(winit::dpi::PhysicalPosition::new(
+                level.x,
+                inside(y, h, position.y),
+            ))
+        })
+}
+
 /// Physical area above chrome, including the board and the independent UI fit.
 pub(super) fn rtg_ui_viewport(r: &Render, board: &PresentLayout) -> (u32, u32, u32, u32) {
     let (x, y, w, h) =
@@ -1272,6 +1535,7 @@ pub(super) fn ui_canvas_layout(
             rect: (0, 0, canvas.0, canvas.1),
             par: (1, 1),
             horizontal_repeat: 1,
+            native_pitch: None,
         },
         None,
     );
@@ -1374,15 +1638,13 @@ pub(super) fn copy_present_frame(
     src_width: usize,
     frame: &mut [u8],
     texture_scale: usize,
+    display_rows: usize,
 ) {
     debug_assert!(src_fb.len() >= src_rows * src_width);
-    debug_assert_eq!(
-        frame.len(),
-        texture_width(texture_scale) * texture_height(texture_scale) * 4
-    );
     let dst_stride_px = texture_width(texture_scale);
     let dst_stride = dst_stride_px * 4;
-    let out_rows = present_height() * texture_scale;
+    let out_rows = display_rows * texture_scale;
+    assert!(frame.len() >= dst_stride * out_rows);
     // The 570 woven scanlines map onto the 537-row 4:3 presentation (times
     // the HiDPI texture scale). Select whole source rows instead of blending
     // adjacent Amiga scanlines; normal presentation should not synthesize
@@ -1523,6 +1785,7 @@ pub(super) fn copy_window_present_frame(
     tv_centre: TvCentre,
     tv_aperture_rows: Option<usize>,
     tube_glass: bool,
+    display_rows: usize,
 ) {
     // The TV aperture is a standard-scan crop; standard scans always render
     // the classic canvas width. With a monitor bezel drawn the crop widens
@@ -1541,12 +1804,19 @@ pub(super) fn copy_window_present_frame(
                 frame,
                 texture_scale,
                 aperture_rows,
-                present_height(),
+                display_rows,
                 source_y,
                 tv_centre_source_offset(tv_centre),
             )
         }
-        _ => copy_present_frame(src_fb, src_rows, src_width, frame, texture_scale),
+        _ => copy_present_frame(
+            src_fb,
+            src_rows,
+            src_width,
+            frame,
+            texture_scale,
+            display_rows,
+        ),
     }
 }
 
@@ -1629,13 +1899,6 @@ pub(super) fn copy_tv_aperture_to_window(
             }
         })
         .collect();
-    let sample = |row: &[u32], column: Option<(usize, usize, u32)>| -> u32 {
-        match column {
-            Some((i0, _, 0)) => row[i0],
-            Some((i0, i1, frac)) => crate::video::blend_rgba(row[i0], row[i1], frac),
-            None => black_px,
-        }
-    };
     // The texture rows outnumber the aperture's, so runs of them show
     // one source row: a run's later rows copy the row just built.
     let mut built: Option<(usize, usize)> = None;
@@ -1664,13 +1927,13 @@ pub(super) fn copy_tv_aperture_to_window(
             1 => {
                 let dst = &mut frame[dst_off..dst_off + dst_stride];
                 for (x, &column) in columns.iter().enumerate() {
-                    let pixel = sample(row, column);
+                    let pixel = sample_column(row, column);
                     dst[x * 4..x * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
                 }
             }
             2 => {
                 for (x, &column) in columns.iter().enumerate() {
-                    let pixel = sample(row, column);
+                    let pixel = sample_column(row, column);
                     let pair = pixel as u64 | ((pixel as u64) << 32);
                     unsafe {
                         (frame.as_mut_ptr().add(dst_off + x * 8) as *mut u64).write_unaligned(pair);
@@ -1680,7 +1943,7 @@ pub(super) fn copy_tv_aperture_to_window(
             _ => {
                 let dst = &mut frame[dst_off..dst_off + dst_stride];
                 for x in 0..FB_WIDTH * texture_scale {
-                    let pixel = sample(row, columns[x / texture_scale]);
+                    let pixel = sample_column(row, columns[x / texture_scale]);
                     dst[x * 4..x * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
                 }
             }
@@ -1922,11 +2185,11 @@ fn tint_ramp(tint: Tint, level: f32) -> [f32; 3] {
 
 /// Build the luma-indexed colour table for a tint, or `None` for
 /// [`Tint::None`] so the untinted path costs nothing per frame.
-pub(super) fn tint_lut(tint: Tint) -> Option<Box<[u32; 256]>> {
+pub(super) fn tint_lut(tint: Tint) -> Option<Arc<[u32; 256]>> {
     if tint == Tint::None {
         return None;
     }
-    let mut lut = Box::new([0u32; 256]);
+    let mut lut = [0u32; 256];
     for (level, out) in lut.iter_mut().enumerate() {
         let [r, g, b] = tint_ramp(tint, level as f32 / 255.0);
         *out = rgba(
@@ -1935,7 +2198,7 @@ pub(super) fn tint_lut(tint: Tint) -> Option<Box<[u32; 256]>> {
             (b * 255.0 + 0.5) as u32,
         );
     }
-    Some(lut)
+    Some(Arc::new(lut))
 }
 
 /// Tint a run of RGBA pixels in place through a [`tint_lut`] table.
@@ -2088,6 +2351,15 @@ pub(super) fn render_present_frame(
     }
 }
 
+#[inline]
+fn sample_column(row: &[u32], column: Option<(usize, usize, u32)>) -> u32 {
+    match column {
+        Some((i, _, 0)) => row[i],
+        Some((i, j, weight)) => crate::video::blend_rgba(row[i], row[j], weight),
+        None => rgba(0, 0, 0),
+    }
+}
+
 /// The picture a capture shows -- the presentation buffer through the
 /// same crop, aperture and aspect geometry as the live window -- built
 /// into `out` (cleared and resized). Returns its width and height. Shared
@@ -2115,6 +2387,9 @@ pub(super) fn present_capture_frame(
             let black = rgba(0, 0, 0);
             out.clear();
             out.resize(FB_WIDTH * TV_GLASS_PRESENT_ROWS, 0);
+            let columns: Vec<_> = (0..FB_WIDTH)
+                .map(|x| tv_glass_column(x, source_x_offset))
+                .collect();
             for out_y in 0..TV_GLASS_PRESENT_ROWS {
                 let crop_y =
                     screenshot::scaled_source_row(out_y, aperture_rows, TV_GLASS_PRESENT_ROWS);
@@ -2127,8 +2402,8 @@ pub(super) fn present_capture_frame(
                 }
                 let src_y = src_y as usize;
                 let row = &present_fb[src_y * FB_WIDTH..(src_y + 1) * FB_WIDTH];
-                for (out_x, px) in dst.iter_mut().enumerate() {
-                    *px = tv_glass_sample(row, out_x, source_x_offset);
+                for (px, &column) in dst.iter_mut().zip(&columns) {
+                    *px = sample_column(row, column);
                 }
             }
             return (FB_WIDTH, TV_GLASS_PRESENT_ROWS);

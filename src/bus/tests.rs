@@ -10,22 +10,24 @@ use super::{
     framebuffer_x_for_live_collision_hpos, live_bitplane_collision_bits,
     live_bitplane_collision_pixel_at, live_display_window_x, live_manual_sprite_collision_sources,
     live_playfield_collision_pixel, live_sprite_playfield_collision_bits_in_range,
-    live_sprite_sprite_collision_bits, sprite_hstart_for_fmode, visible_start_vpos_for_diw,
+    live_sprite_source_framebuffer_bounds, live_sprite_source_has_pixels,
+    live_sprite_source_pixel_presence, live_sprite_sprite_collision_bits,
+    live_sprite_wide_presence, sprite_hstart_for_fmode, visible_start_vpos_for_diw,
     BeamChipRamWrite, BeamRegisterWrite, BeamWriteSource, BitplaneBplcon0Delay, Bus, BusSlotRecord,
     CapturedBitplaneRow, CapturedSpriteLine, ChipBusOwner, CpuBusAccessKind, CpuTraceSlot,
     CpuWaitClass, CpuWaitSample, DeviceClock, DisplaySpriteDmaState, DisplaySpriteLineData,
     FrameBusTrace, LiveCollisionControl, LiveCollisionLineReplay, LiveSpriteCollisionSource,
-    PortDevice, RenderRegisterSnapshot, BLITTER_SLOWDOWN_CPU_MISS_LIMIT, BLTCON0_USE_A,
-    BLTCON0_USE_B, BLTCON0_USE_C, BLTCON0_USE_D, BLTCON1_DOFF, BLTCON1_LINE, BPLCON0_ECSENA,
-    BPLCON3_BRDRBLNK, BPLCON3_BRDSPRT, BPLCON3_SPRES_HIRES, BPLCON3_SPRES_SHRES,
-    BUS_EVENT_BLIT_FINAL_D, BUS_EVENT_CIAA_IRQ, BUS_EVENT_COPPER_WAKE, BUS_EVENT_DDFSTRT,
-    BUS_EVENT_INTREQ, BUS_EVENT_LOF, BUS_EVENT_LOL, BUS_EVENT_SPECIAL, BUS_EVENT_VB,
-    BUS_EVENT_VDIW, BUS_EVENT_VS, BUS_RECORD_BLITTER, BUS_RECORD_COPPER, BUS_RECORD_CPU,
-    BUS_RECORD_DISK, BUS_RECORD_SPRITE, CPU_WAIT_PC_CAP, DENISE_HPOS_LAG_CCK, DMACON_BLTEN,
-    DMACON_BLTPRI, DMACON_BPLEN, DMACON_SPREN, IRQ_SOURCE_BITS, PAL_SPRITE_DMA_FIRST_ACTIVE_VPOS,
-    RENDER_COPPER_WAIT_HPOS_FB0, RENDER_DIW_HSTART_FB0, RENDER_MIN_OVERSCAN_START_VPOS,
-    RENDER_VISIBLE_LINES, RENDER_VISIBLE_START_VPOS, SPRITE_DMA_SLOT1_HPOS,
-    SPRITE_OUTPUT_DELAY_LORES,
+    PortDevice, RenderRegisterSnapshot, SpriteControlRegisterWrite,
+    BLITTER_SLOWDOWN_CPU_MISS_LIMIT, BLTCON0_USE_A, BLTCON0_USE_B, BLTCON0_USE_C, BLTCON0_USE_D,
+    BLTCON1_DOFF, BLTCON1_LINE, BPLCON0_ECSENA, BPLCON3_BRDRBLNK, BPLCON3_BRDSPRT,
+    BPLCON3_EXTBLKEN, BPLCON3_SPRES_HIRES, BPLCON3_SPRES_SHRES, BUS_EVENT_BLIT_FINAL_D,
+    BUS_EVENT_CIAA_IRQ, BUS_EVENT_COPPER_WAKE, BUS_EVENT_DDFSTRT, BUS_EVENT_INTREQ, BUS_EVENT_LOF,
+    BUS_EVENT_LOL, BUS_EVENT_SPECIAL, BUS_EVENT_VB, BUS_EVENT_VDIW, BUS_EVENT_VS,
+    BUS_RECORD_BLITTER, BUS_RECORD_COPPER, BUS_RECORD_CPU, BUS_RECORD_DISK, BUS_RECORD_SPRITE,
+    CPU_WAIT_PC_CAP, DENISE_HPOS_LAG_CCK, DMACON_BLTEN, DMACON_BLTPRI, DMACON_BPLEN, DMACON_SPREN,
+    IRQ_SOURCE_BITS, PAL_SPRITE_DMA_FIRST_ACTIVE_VPOS, RENDER_COPPER_WAIT_HPOS_FB0,
+    RENDER_DIW_HSTART_FB0, RENDER_MIN_OVERSCAN_START_VPOS, RENDER_VISIBLE_LINES,
+    RENDER_VISIBLE_START_VPOS, SPRITE_DMA_SLOT1_HPOS, SPRITE_OUTPUT_DELAY_LORES,
 };
 use crate::audio::AudioSink;
 use crate::chipset::agnus::{
@@ -40,6 +42,7 @@ use crate::chipset::cia::{
 use crate::chipset::copper::{CopperWait, DMACON_COPEN};
 use crate::chipset::denise::BPLCON2_RDRAM;
 use crate::chipset::denise::{rgb12_to_rgba8, DeniseRevision, DiwHigh, COLOR_TRANSPARENCY_BIT};
+use crate::chipset::paula::INT_DSKBLK;
 use crate::chipset::paula::{
     pending_ipl, Paula, DMACON_DMAEN, INT_AUD0, INT_BLIT, INT_COPER, INT_EXTER, INT_MASTER,
     INT_PORTS, INT_VERTB, PAULA_CLOCK_HZ,
@@ -254,6 +257,79 @@ fn cia_vpa_transfer_feeds_start_pipeline_on_the_transfer_edge() {
             bus.advance_cpu_idle_devices(1);
         }
         assert_ne!(bus.cpu_visible_intreq() & INT_PORTS, 0);
+    }
+}
+
+#[test]
+fn lisa_blank_requires_both_enables_and_decodes_each_fine_bit() {
+    let mut b = empty_bus();
+    b.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+    for fine in 0..8 {
+        b.custom_write(0x1c4, 2, 0x40 | (fine << 8));
+        b.custom_write(0x1c6, 2, 0x41);
+        for (bplcon0, bplcon3) in [(0, 1), (1, 0), (1, 1)] {
+            b.custom_write(0x100, 2, bplcon0);
+            b.custom_write(0x106, 2, bplcon3);
+            let window = if bplcon0 & bplcon3 != 0 {
+                Some((0x200 + fine as u32, 0x208))
+            } else {
+                None
+            };
+            assert_eq!(b.display_horizontal_blank(), window);
+        }
+    }
+}
+
+#[test]
+fn full_bus_record_reports_refresh_strobes_in_both_field_phases() {
+    for (standard, long, expected) in [
+        (VideoStandard::Pal, false, [8, 18, 286]),
+        (VideoStandard::Pal, true, [9, 17, 287]),
+        (VideoStandard::Ntsc, false, [10, 11, 241]),
+        (VideoStandard::Ntsc, true, [10, 11, 242]),
+    ] {
+        let mut b = empty_bus();
+        b.agnus = crate::chipset::agnus::Agnus::with_video_standard_and_revision(
+            standard,
+            AgnusRevision::Ecs8375,
+        );
+        b.agnus.set_lace(true);
+        b.agnus.lof = long;
+        b.set_frame_analyzer_full(true);
+        let lines = b.agnus.current_frame_lines();
+        // Lines alternate long and short from line 0 of an NTSC frame.
+        let mut line_end_slots = Vec::new();
+        for _ in 0..lines {
+            let line_cck = b.agnus.current_line_cck();
+            line_end_slots.push(line_cck as usize - 1);
+            b.advance_chipset(line_cck);
+        }
+        let trace = b.frame_bus_trace().unwrap();
+        let mut counts = [0; 3];
+        let mut long_strobes = 0;
+        for y in 0..lines as usize {
+            // The line-end refresh cycle is the first of Agnus's four and
+            // carries the strobe for the line it leads into.
+            let reg = trace.record_at(y, line_end_slots[y]).unwrap().reg;
+            counts[usize::from((reg - 0x38) / 2)] += 1;
+            // STRLONG rides the second cycle, the first slot of a long line.
+            let second = trace.record_at(y, 1).unwrap().reg;
+            if second == 0x3e {
+                assert_eq!(line_end_slots[y], 0xe3);
+                long_strobes += 1;
+            } else {
+                assert_eq!(second, 0x1fe);
+            }
+            assert_eq!(trace.record_at(y, 3).unwrap().reg, 0x1fe);
+            assert_eq!(trace.record_at(y, 5).unwrap().reg, 0x1fe);
+        }
+        assert_eq!(counts, expected);
+        let expected_long = if standard == VideoStandard::Ntsc {
+            lines / 2
+        } else {
+            0
+        };
+        assert_eq!(long_strobes, expected_long);
     }
 }
 
@@ -518,6 +594,12 @@ fn cpu_trace_peek_follows_agnus_chip_ram_mirroring() {
     bus.set_agnus_revision(AgnusRevision::Ocs);
     bus.mem.chip_ram[0..2].copy_from_slice(&[0xCA, 0xFE]);
 
+    assert_eq!(bus.peek_word_any(0x0008_0000), 0xCAFE);
+    assert_eq!(bus.peek_cpu_trace_data(0x0008_0000, 2), 0xCAFE);
+
+    // An 8372A with 512 KiB fitted is strapped with A19 following CPU A23,
+    // so the first bank still repeats at $080000.
+    bus.set_agnus_revision(AgnusRevision::Ecs8372Rev4);
     assert_eq!(bus.peek_word_any(0x0008_0000), 0xCAFE);
     assert_eq!(bus.peek_cpu_trace_data(0x0008_0000, 2), 0xCAFE);
 }
@@ -833,8 +915,8 @@ fn sprite_trace_distinguishes_control_and_data_registers() {
     bus.display_dma_sprite_state[0].dma_enabled = true;
     bus.display_dma_sprite_state[0].vstop = 0x60;
 
-    bus.sprite_slot1(0, 0x2C, true, false, true);
-    let _ = bus.sprite_slot2(0, 0x2C, true, false, true);
+    bus.sprite_slot1(0, 0x2C, true, false);
+    let _ = bus.sprite_slot2(0, 0x2C, true, false);
     assert_eq!(
         bus.current_frame_bus_trace
             .record_at(0x2C, SPRITE_DMA_SLOT1_HPOS[0] as usize)
@@ -859,8 +941,8 @@ fn sprite_trace_distinguishes_control_and_data_registers() {
 
     bus.display_dma_sprpt[0] = 0x100;
     bus.display_dma_sprite_state[0].vstop = 0x2D;
-    bus.sprite_slot1(0, 0x2D, true, false, true);
-    let _ = bus.sprite_slot2(0, 0x2D, true, false, true);
+    bus.sprite_slot1(0, 0x2D, true, false);
+    let _ = bus.sprite_slot2(0, 0x2D, true, false);
     assert_eq!(
         bus.current_frame_bus_trace
             .record_at(0x2D, SPRITE_DMA_SLOT1_HPOS[0] as usize)
@@ -1213,75 +1295,129 @@ fn frame_analyzer_attributes_cpu_wait_to_fixed_dma() {
     assert_eq!(owners[2], b'P');
 }
 
-#[test]
-fn frame_analyzer_attributes_posted_write_drain_waits_to_the_blitter() {
-    // A posted 020 chip write drains through the ordinary arbitration, in
-    // which a busy nice blitter keeps every access cycle: the slowdown
-    // yield that frees a synchronous grant after three misses does not
-    // apply to the drain, so every clock it waits belongs to the blitter,
-    // however many in a row the CPU misses. Only the port turnaround the
-    // following read pays after the drain is the CPU's own.
+/// A 020+ bus with a BLTPRI-clear blit that uses the chip bus on every
+/// cycle (all four channels) and runs for `rows` rows of four words.
+fn bus_with_short_cycle_cpu_and_busy_nice_blitter(rows: u16) -> Bus {
     let mut bus = empty_bus();
     bus.set_chipset_revisions(AgnusRevision::Ecs8375, DeniseRevision::Ecs8373);
     bus.set_cpu_clocks_per_cck(4);
     bus.set_cpu_short_bus_cycle(true);
     bus.agnus.dmacon = DMACON_DMAEN | DMACON_BLTEN;
-    bus.agnus.hpos = 0x20;
-    bus.blitter.bltcon0 = 0x0E00;
+    bus.agnus.hpos = 0x40;
+    bus.blitter.bltcon0 = 0x0FCA;
     bus.blitter.bltcon1 = 0;
     bus.blitter.bltafwm = 0xFFFF;
     bus.blitter.bltalwm = 0xFFFF;
-    bus.blitter.bltapt = 0x10;
-    bus.blitter.bltbpt = 0x20;
-    bus.blitter.bltcpt = 0x30;
-    for (off, val) in [
-        (0x10, 0x1111),
-        (0x12, 0x2222),
-        (0x14, 0x3333),
-        (0x16, 0x4444),
-        (0x20, 0xAAAA),
-        (0x22, 0xBBBB),
-        (0x24, 0xCCCC),
-        (0x26, 0xDDDD),
-        (0x30, 0x5555),
-        (0x32, 0x6666),
-        (0x34, 0x7777),
-        (0x36, 0x8888),
-    ] {
-        write_chip_word(&mut bus, off, val);
-    }
-    bus.blitter.start_scheduled((1 << 6) | 4, &bus.mem.chip_ram);
-    bus.advance_chipset(4);
-    bus.set_frame_analyzer_enabled(true);
+    bus.blitter.bltapt = 0x1000;
+    bus.blitter.bltbpt = 0x2000;
+    bus.blitter.bltcpt = 0x3000;
+    bus.blitter.bltdpt = 0x3000;
+    bus.blitter
+        .start_scheduled((rows << 6) | 4, &bus.mem.chip_ram);
+    bus.advance_chipset(8);
+    assert!(bus.blitter.busy);
     bus.set_cpu_bus_arbitration_enabled(true);
+    bus
+}
+
+#[test]
+fn frame_analyzer_attributes_posted_write_drain_waits_to_the_nice_blitter() {
+    // A posted 020 chip write is a bus request like a synchronous access:
+    // a BLTPRI-clear blitter passes it over for the slowdown limit and then
+    // gives up one bus cycle for it. The clocks it waits belong to the
+    // blitter, and so do the ones the following read waits: the blitter
+    // takes its cycles back while the port turns around.
+    let mut bus = bus_with_short_cycle_cpu_and_busy_nice_blitter(64);
+    bus.set_frame_analyzer_enabled(true);
 
     // The write posts without stalling; the read that follows first
-    // retires it, waiting out the blit's remaining source fetches.
+    // retires it.
     bus.grant_cpu_bus_access_at(Some(0x0002_0000), 2, CpuBusAccessKind::Write);
     assert_eq!(bus.take_slice_bus_advance().0, 0);
     bus.grant_cpu_bus_access_at(Some(0x0002_0000), 2, CpuBusAccessKind::Read);
-    let (cck, _) = bus.take_slice_bus_advance();
-    assert!(!bus.blitter.busy);
+    let _ = bus.take_slice_bus_advance();
+    assert!(
+        bus.blitter.busy,
+        "the write retires long before the blit ends"
+    );
 
     let trace = bus
         .frame_bus_trace()
         .expect("the armed analyzer records the slice");
-    let nice = trace.cpu_wait_by_class[CpuWaitClass::BlitterNice.accounting_index()];
-    let port = trace.cpu_wait_by_class[CpuWaitClass::Port.accounting_index()];
-    assert!(
-        nice > u64::from(BLITTER_SLOWDOWN_CPU_MISS_LIMIT),
-        "drain waits stay the blitter's past the slowdown limit: {nice} of {cck}"
-    );
+    let limit = u64::from(BLITTER_SLOWDOWN_CPU_MISS_LIMIT);
     assert_eq!(
         trace.cpu_wait_by_kind[CpuBusAccessKind::Write.accounting_index()],
-        nice
+        limit,
+        "the drain waits exactly the slowdown limit"
     );
-    assert!(port >= 1, "the read pays the port turnaround: {port}");
+    let nice = trace.cpu_wait_by_class[CpuWaitClass::BlitterNice.accounting_index()];
+    let port = trace.cpu_wait_by_class[CpuWaitClass::Port.accounting_index()];
+    assert!(nice >= limit, "drain waits are the blitter's: {nice}");
     assert_eq!(
         trace.cpu_wait_by_kind[CpuBusAccessKind::Read.accounting_index()],
-        port
+        nice + port - limit,
+        "the read waits for its own grant after the write retires"
     );
     assert_eq!(trace.cpu_wait_cck, nice + port);
+}
+
+#[test]
+fn posted_write_request_counts_blitter_misses_while_the_cpu_runs_on() {
+    // The bus request of a posted write stays asserted while the execution
+    // unit carries on with work that needs no chip access, so the blitter's
+    // slowdown counter runs for it and the write retires after the limit,
+    // not when the blit ends.
+    let mut bus = bus_with_short_cycle_cpu_and_busy_nice_blitter(64);
+    bus.grant_cpu_bus_access_at(Some(0x0002_0000), 2, CpuBusAccessKind::Write);
+    assert_eq!(bus.take_slice_bus_advance().0, 0);
+    assert_eq!(bus.cpu_posted_write_debt, 1);
+
+    bus.advance_chipset(u32::from(BLITTER_SLOWDOWN_CPU_MISS_LIMIT));
+    assert_eq!(bus.cpu_posted_write_debt, 1, "passed over for the limit");
+    bus.advance_chipset(1);
+    assert_eq!(bus.cpu_posted_write_debt, 0, "the blitter yields one cycle");
+    assert_eq!(bus.last_chip_bus_owner(), ChipBusOwner::Cpu);
+    assert!(bus.blitter.busy);
+
+    // The next write posts again without stalling.
+    bus.grant_cpu_bus_access_at(Some(0x0002_0000), 2, CpuBusAccessKind::Write);
+    assert_eq!(bus.take_slice_bus_advance().0, 0);
+}
+
+#[test]
+fn back_to_back_posted_writes_are_not_starved_by_a_nice_blitter() {
+    // With BLTPRI clear the CPU gets one chip cycle for every three the
+    // blitter takes. Back-to-back 020 chip writes therefore advance at
+    // limit + 1 colour clocks each instead of waiting for the whole blit.
+    let mut bus = bus_with_short_cycle_cpu_and_busy_nice_blitter(64);
+    let writes = 16;
+    let mut total = 0;
+    for _ in 0..writes {
+        bus.grant_cpu_bus_access_at(Some(0x0002_0000), 2, CpuBusAccessKind::Write);
+        total += bus.take_slice_bus_advance().0;
+    }
+    assert!(bus.blitter.busy, "the blit outlasts the writes");
+    let per_write = u32::from(BLITTER_SLOWDOWN_CPU_MISS_LIMIT) + 1;
+    assert!(
+        total <= writes * per_write,
+        "{writes} writes took {total} colour clocks"
+    );
+    assert!(
+        total >= (writes - 1) * per_write - 1,
+        "the blitter keeps its three cycles in four: {total}"
+    );
+}
+
+#[test]
+fn posted_write_waits_out_a_bltpri_blitter() {
+    // With BLTPRI set the blitter never yields a bus cycle, to a posted
+    // write no more than to a synchronous access.
+    let mut bus = bus_with_short_cycle_cpu_and_busy_nice_blitter(2);
+    bus.agnus.dmacon |= DMACON_BLTPRI;
+    bus.grant_cpu_bus_access_at(Some(0x0002_0000), 2, CpuBusAccessKind::Write);
+    bus.advance_chipset(u32::from(BLITTER_SLOWDOWN_CPU_MISS_LIMIT) + 4);
+    assert!(bus.blitter.busy);
+    assert_eq!(bus.cpu_posted_write_debt, 1);
 }
 
 #[test]
@@ -1503,10 +1639,9 @@ fn diw_vertical_flop_ignores_mid_frame_rewrite_of_a_closed_window() {
 
 /// A window whose DIWSTOP line the beam never reaches (a VSTOP below 128
 /// addresses lines 256-383) stays open only to the end of its own frame:
-/// the video standard's fixed line 312 (PAL) resets the vertical flop, so
-/// the next frame's top starts closed until the window's own DIWSTRT
-/// matches again (vAmiga compares against the same fixed standard line;
-/// timing-test/vdiwprobe-flop pins the render).
+/// the progressive frame's last line, 312 (PAL), resets the vertical flop,
+/// so the next frame's top starts closed until the window's own DIWSTRT
+/// matches again (timing-test/vdiwprobe-flop pins the render).
 #[test]
 fn diw_vertical_flop_resets_at_the_standards_fixed_line() {
     let mut bus = empty_bus();
@@ -1527,7 +1662,7 @@ fn diw_vertical_flop_resets_at_the_standards_fixed_line() {
     let line_fetches =
         |bus: &Bus, vpos: u32| (0x38..0xD8).any(|hpos| bus.bitplane_slot_active_at(vpos, hpos));
     // The window opens at DIWSTRT.V and, with the stop unreachable, is
-    // still open on the line before the fixed reset line.
+    // still open on the line before the frame's last line.
     advance_to_line(&mut bus, 0xA8);
     assert!(line_fetches(&bus, 0xA8));
     advance_to_line(&mut bus, 311);
@@ -1554,15 +1689,15 @@ fn diw_vertical_flop_resets_at_the_standards_fixed_line() {
     );
 }
 
-/// The forced reset compares against the fixed standard line, not the
-/// current field's last line (vAmiga Sequencer::eolHandler, which
-/// deliberately does not use the field length): an interlaced PAL short
-/// field ends at line 311 without force-resetting the flop, so an
-/// unreachable-stop window carries across the short field's wrap and is
-/// cleared by the following long field's line 312. No hardware photo
-/// separates the models yet; this pins the vAmiga-aligned choice.
+/// The forced reset follows the field being scanned, not the video
+/// standard's fixed line: an interlaced PAL short field ends on line 311,
+/// and that line resets the flop, so an unreachable-stop window closes with
+/// its own field and the following long field starts closed until its
+/// DIWSTRT matches (timing-test/vdiwprobe-lace pins the render). A reset
+/// on line 312 alone (vAmiga) carries the window across the short field's
+/// wrap into the long field's top.
 #[test]
-fn diw_vertical_flop_fixed_line_reset_skips_interlaced_short_fields() {
+fn diw_vertical_flop_resets_on_an_interlaced_short_fields_last_line() {
     let mut bus = empty_bus();
     bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
     bus.agnus.write_fmode(0x0003);
@@ -1585,30 +1720,150 @@ fn diw_vertical_flop_fixed_line_reset_skips_interlaced_short_fields() {
         |bus: &Bus, vpos: u32| (0x38..0xD8).any(|hpos| bus.bitplane_slot_active_at(vpos, hpos));
     advance_to_line(&mut bus, 0xA8);
     assert!(line_fetches(&bus, 0xA8));
-    // The short field's last line (311) is not the fixed reset line: the
-    // window stays open through it and across the wrap.
+    advance_to_line(&mut bus, 310);
+    assert!(
+        line_fetches(&bus, 310),
+        "an unreachable DIWSTOP keeps the window open to the field's end"
+    );
+    // The short field's last line (311) resets the flop.
+    advance_to_line(&mut bus, 311);
+    assert!(
+        !line_fetches(&bus, 311),
+        "a short field's last line must force-reset the flop"
+    );
+    // The following long field starts closed and opens at DIWSTRT.
+    advance_to_line(&mut bus, 0x30);
+    assert_eq!(bus.agnus.current_frame_lines(), 313);
+    assert!(
+        !line_fetches(&bus, 0x30),
+        "the window must not carry across the short field's wrap"
+    );
+    advance_to_line(&mut bus, 0xA0);
+    assert!(
+        line_fetches(&bus, 0xA0),
+        "the long field opens at its own DIWSTRT"
+    );
+    // The long field runs one line further: 311 fetches, 312 resets.
     advance_to_line(&mut bus, 311);
     assert!(
         line_fetches(&bus, 311),
-        "a short field's last line must not force-reset the flop"
+        "a long field's line 311 is not its last line"
     );
-    advance_to_line(&mut bus, 0x30);
-    assert!(
-        line_fetches(&bus, 0x30),
-        "the open window carries across the short field's wrap"
-    );
-    // The following long field reaches line 312, which resets the flop.
-    assert_eq!(bus.agnus.current_frame_lines(), 313);
     advance_to_line(&mut bus, 312);
     assert!(
         !line_fetches(&bus, 312),
-        "the long field's line 312 resets the carried-open flop"
+        "the long field's last line 312 resets the flop"
     );
+}
+
+/// The A1000's DIP Agnus forces the vertical window closed on line zero,
+/// where its vertical blank starts, not on the field's last line: with an
+/// unreachable DIWSTOP an interlaced short field still shows its line 311
+/// and a long field its line 312, and each next field's top starts closed
+/// (WinUAE and Minimig model the same split). The DIP Agnus is the OCS
+/// Agnus of the machine with the WCS at $FC0000; an ECS Agnus fitted to
+/// that machine keeps the later Agnus's last-line rule.
+#[test]
+fn a1000_dip_agnus_resets_the_vertical_window_on_line_zero() {
+    let laced_bus = |agnus: AgnusRevision| {
+        let mut bus = empty_bus();
+        bus.set_chipset_revisions(agnus, DeniseRevision::Ocs);
+        bus.mem.wcs = vec![0u8; crate::memory::WCS_SIZE];
+        bus.agnus.dmacon = DMACON_DMAEN | DMACON_BPLEN;
+        bus.denise.bplcon0 = 0x1204; // 1 plane, LACE
+        bus.denise.ddfstrt = 0x0038;
+        bus.denise.ddfstop = 0x00D0;
+        bus.agnus.set_lace(true);
+        bus.agnus.lof = false; // start inside a short field (312 lines)
+                               // Open at line 0xA0; VSTOP $3C addresses line 316, never reached.
+        assert!(!bus.write_custom_word_from(0x08E, 0xA081, BeamWriteSource::Cpu));
+        assert!(!bus.write_custom_word_from(0x090, 0x3CC1, BeamWriteSource::Cpu));
+        bus
+    };
+    let advance_to_line = |bus: &mut Bus, vpos: u32| {
+        while bus.agnus.vpos != vpos {
+            bus.advance_chipset(1);
+        }
+    };
+    let open = |bus: &Bus| bus.diw_vertical_open_at(bus.agnus.vpos);
+
+    let mut bus = laced_bus(AgnusRevision::Ocs);
+    advance_to_line(&mut bus, 0xA8);
+    assert!(open(&bus));
+    advance_to_line(&mut bus, 311);
+    assert!(open(&bus), "the A1000 shows a short field's last line");
+    advance_to_line(&mut bus, 0);
+    assert_eq!(bus.agnus.current_frame_lines(), 313);
+    assert!(!open(&bus), "line zero closes the window");
     advance_to_line(&mut bus, 0x30);
+    assert!(!open(&bus), "the long field's top starts closed");
+    advance_to_line(&mut bus, 0xA0);
+    assert!(open(&bus), "the long field opens at its own DIWSTRT");
+    advance_to_line(&mut bus, 312);
+    assert!(open(&bus), "the A1000 shows a long field's last line");
+    advance_to_line(&mut bus, 0);
+    assert_eq!(bus.agnus.current_frame_lines(), 312);
+    assert!(!open(&bus), "line zero closes the window again");
+
+    let mut bus = laced_bus(AgnusRevision::Ecs8372Rev4);
+    advance_to_line(&mut bus, 311);
     assert!(
-        !line_fetches(&bus, 0x30),
-        "the field after the reset starts with the window closed"
+        !open(&bus),
+        "an ECS Agnus in the A1000 resets on the short field's last line"
     );
+}
+
+/// Both fields of an interlaced NTSC screen whose DIWSTOP is the long
+/// field's last line (262) open on the same DIWSTRT line: the long field
+/// shows lines 21..261, the short field 21..260 (its own last line, 261,
+/// resets the flop). The Video Toaster 4.2 switcher programs exactly this
+/// window (DIWSTRT $155C, DIWSTOP $06D1) and sizes its planes for those
+/// 241 + 240 lines; carrying the short field's window into the long field
+/// started the long field a line early and wove the screen with its fields
+/// swapped.
+#[test]
+fn interlaced_ntsc_fields_open_on_the_same_line_with_diwstop_on_the_long_fields_last_line() {
+    let mut bus = empty_bus();
+    bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+    bus.set_video_standard(VideoStandard::Ntsc);
+    bus.agnus.write_fmode(0x0003);
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_BPLEN;
+    bus.denise.bplcon0 = 0xC204; // hires, 4 planes, LACE
+    bus.denise.ddfstrt = 0x0038;
+    bus.denise.ddfstop = 0x00C8;
+    bus.agnus.set_lace(true);
+    bus.agnus.lof = true; // start inside a long field (263 lines)
+    assert_eq!(bus.agnus.current_frame_lines(), 263);
+    assert!(!bus.write_custom_word_from(0x08E, 0x155C, BeamWriteSource::Cpu));
+    assert!(!bus.write_custom_word_from(0x090, 0x06D1, BeamWriteSource::Cpu));
+    let advance_to_line = |bus: &mut Bus, vpos: u32| {
+        while bus.agnus.vpos != vpos {
+            bus.advance_chipset(1);
+        }
+    };
+    let line_fetches =
+        |bus: &Bus, vpos: u32| (0x38..0xD8).any(|hpos| bus.bitplane_slot_active_at(vpos, hpos));
+    // Run the long field to its end, then check two full fields, short
+    // then long, line by line around both window edges.
+    advance_to_line(&mut bus, 261);
+    assert!(line_fetches(&bus, 261));
+    advance_to_line(&mut bus, 262);
+    assert!(
+        !line_fetches(&bus, 262),
+        "DIWSTOP line 262 closes the long field"
+    );
+    for (field_lines, last_shown) in [(262, 260), (263, 261)] {
+        advance_to_line(&mut bus, 0);
+        assert_eq!(bus.agnus.current_frame_lines(), field_lines);
+        for vpos in 0..field_lines {
+            advance_to_line(&mut bus, vpos);
+            assert_eq!(
+                line_fetches(&bus, vpos),
+                (21..=last_shown).contains(&vpos),
+                "{field_lines}-line field, line {vpos}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1863,7 +2118,7 @@ fn run_copper_guarded_move(revision: AgnusRevision, register: u16, cdang: bool) 
     }
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(8);
     bus
 }
@@ -2852,7 +3107,7 @@ fn sync_strobes_are_documented_noops() {
 }
 
 #[test]
-fn bplcon3_writes_require_ecs_denise_and_enbplcn3() {
+fn bplcon3_latches_without_ecsena_on_ecs_denise_and_lisa() {
     use crate::chipset::denise::BPLCON3_PF2OF_DEFAULT;
 
     // OCS Denise has no BPLCON3: writes never latch.
@@ -2860,22 +3115,166 @@ fn bplcon3_writes_require_ecs_denise_and_enbplcn3() {
     assert!(!ocs.custom_write(0x100, 2, 0x0001));
     assert!(!ocs.custom_write(0x106, 2, 0x1234));
     assert_eq!(ocs.denise.bplcon3, BPLCON3_PF2OF_DEFAULT);
+    assert!(!ocs.custom_reg_present(0x106));
 
-    // ECS Denise drops BPLCON3 writes while ENBPLCN3 (BPLCON0 bit 0)
-    // is clear and latches them while it is set.
+    // ECS Denise latches the write whatever ENBPLCN3 (BPLCON0 bit 0)
+    // says; the bit enables the features, not the register.
     let mut ecs = empty_bus();
     ecs.set_agnus_revision(AgnusRevision::Ecs8372Rev4);
-    assert!(!ecs.custom_write(0x106, 2, 0x1234));
-    assert_eq!(ecs.denise.bplcon3, BPLCON3_PF2OF_DEFAULT);
+    assert!(ecs.custom_reg_present(0x106));
+    assert!(!ecs.custom_write(0x106, 2, 0x0021));
+    assert_eq!(ecs.denise.bplcon3, BPLCON3_PF2OF_DEFAULT | 0x0021);
+    // The border blank it selects stays off until ENBPLCN3 is set, and
+    // then needs no second BPLCON3 write.
+    let border_blank = |bus: &Bus| {
+        bus.denise.bplcon0 & BPLCON0_ECSENA != 0 && bus.denise.bplcon3 & BPLCON3_BRDRBLNK != 0
+    };
+    assert!(!border_blank(&ecs));
     assert!(!ecs.custom_write(0x100, 2, 0x0001));
-    assert!(!ecs.custom_write(0x106, 2, 0x5678));
-    assert_eq!(ecs.denise.bplcon3, 0x5678);
-
-    // Clearing ENBPLCN3 again keeps the last latched value but blocks
-    // further writes.
+    assert!(border_blank(&ecs));
     assert!(!ecs.custom_write(0x100, 2, 0x0000));
-    assert!(!ecs.custom_write(0x106, 2, 0x9ABC));
-    assert_eq!(ecs.denise.bplcon3, 0x5678);
+    assert!(!ecs.custom_write(0x106, 2, 0x0000));
+    assert_eq!(ecs.denise.bplcon3, BPLCON3_PF2OF_DEFAULT);
+
+    // Lisa latches every bit, also without ECSENA.
+    let mut aga = empty_bus();
+    aga.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+    assert!(!aga.custom_write(0x106, 2, 0x9ABC));
+    assert_eq!(aga.denise.bplcon3, 0x9ABC);
+}
+
+#[test]
+fn ecs_denise_bplcon3_has_only_its_four_control_bits() {
+    use crate::chipset::denise::BPLCON3_PF2OF_DEFAULT;
+
+    // BRDRBLNK, BRDNTRAN, ZDCLKEN and EXTBLKEN are the 8373's whole
+    // BPLCON3. Lisa's sprite-resolution, playfield 2 offset, border-sprite
+    // and palette-bank fields have no flip-flops there: the playfield 2
+    // colour offset stays at the fixed OCS value whatever is written.
+    let mut ecs = empty_bus();
+    ecs.set_agnus_revision(AgnusRevision::Ecs8372Rev4);
+    assert!(!ecs.custom_write(0x100, 2, 0x0001));
+    ecs.current_frame_render_events.clear();
+    assert!(!ecs.custom_write(0x106, 2, 0xFFFF));
+    assert_eq!(ecs.denise.bplcon3, BPLCON3_PF2OF_DEFAULT | 0x0035);
+    assert!(!ecs.custom_write(0x106, 2, 0x0000));
+    assert_eq!(ecs.denise.bplcon3, BPLCON3_PF2OF_DEFAULT);
+    // The render replay is given what the chip latched.
+    let replayed: Vec<u16> = ecs
+        .current_frame_render_events
+        .iter()
+        .filter(|event| event.offset == 0x106)
+        .map(|event| event.value)
+        .collect();
+    assert_eq!(
+        replayed,
+        [BPLCON3_PF2OF_DEFAULT | 0x0035, BPLCON3_PF2OF_DEFAULT]
+    );
+}
+
+#[test]
+fn killehb_is_latched_by_ecs_denise_and_lisa_but_not_ocs_denise() {
+    const KILLEHB: u16 = 1 << 9;
+    let latched = |agnus: AgnusRevision, denise: DeniseRevision| {
+        let mut bus = empty_bus();
+        bus.set_chipset_revisions(agnus, denise);
+        bus.current_frame_render_events.clear();
+        assert!(!bus.custom_write(0x104, 2, u64::from(KILLEHB | 0x0024)));
+        let replayed = bus
+            .current_frame_render_events
+            .iter()
+            .rfind(|event| event.offset == 0x104)
+            .map(|event| event.value);
+        assert_eq!(replayed, Some(bus.denise.bplcon2));
+        bus.denise.bplcon2
+    };
+    // The 8362 has no KILLEHB flip-flop, also beside an ECS Agnus.
+    assert_eq!(latched(AgnusRevision::Ocs, DeniseRevision::Ocs), 0x0024);
+    assert_eq!(
+        latched(AgnusRevision::Ecs8372Rev4, DeniseRevision::Ocs),
+        0x0024
+    );
+    // The 8373 and Lisa have it, and need no ECSENA for it.
+    assert_eq!(
+        latched(AgnusRevision::Ecs8372Rev4, DeniseRevision::Ecs8373),
+        KILLEHB | 0x0024
+    );
+    assert_eq!(
+        latched(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa),
+        KILLEHB | 0x0024
+    );
+}
+
+#[test]
+fn ecs_denise_blanks_from_agnus_csy_pin_only_with_ecsena_and_extblken() {
+    const BLANKEN: u64 = 1 << 3;
+    const VARCSYEN: u64 = 1 << 4;
+    const PAL: u64 = 1 << 5;
+    let machine = |denise: DeniseRevision, beamcon0: u64| {
+        let mut bus = empty_bus();
+        bus.set_chipset_revisions(AgnusRevision::Ecs8372Rev4, denise);
+        bus.custom_write(0x1dc, 2, PAL | beamcon0);
+        bus.custom_write(0x1c4, 2, 0x40); // HBSTRT
+        bus.custom_write(0x1c6, 2, 0x48); // HBSTOP
+        bus.custom_write(0x1de, 2, 0x44); // HSSTRT
+        bus.custom_write(0x1c2, 2, 0x50); // HSSTOP
+        bus
+    };
+
+    // Agnus's BLANKEN alone changes nothing in the picture: it only puts
+    // composite blank on the CSY* pin. Denise listens to that pin when
+    // BPLCON3.EXTBLKEN is set and BPLCON0.ECSENA enables it.
+    let mut ecs = machine(DeniseRevision::Ecs8373, BLANKEN);
+    for (bplcon0, bplcon3, window) in [
+        (0, 0, None),
+        (1, 0, None),
+        (0, 1, None),
+        (1, 1, Some((0x200, 0x240))),
+    ] {
+        ecs.custom_write(0x100, 2, bplcon0);
+        ecs.custom_write(0x106, 2, bplcon3);
+        assert_eq!(ecs.display_horizontal_blank(), window);
+    }
+
+    // OCS Denise has neither bit and keeps its fixed blank decode.
+    let mut ocs_denise = machine(DeniseRevision::Ocs, BLANKEN);
+    ocs_denise.custom_write(0x100, 2, 1);
+    ocs_denise.custom_write(0x106, 2, 1);
+    assert_eq!(ocs_denise.display_horizontal_blank(), None);
+
+    // Without BLANKEN the pin carries composite sync. The hardwired pulse
+    // lies inside the fixed blank; a programmed one (VARCSYEN) blanks its
+    // own width; with both bits the pin is active where they overlap.
+    for (beamcon0, window) in [
+        (0, None),
+        (VARCSYEN, Some((0x220, 0x280))),
+        (BLANKEN | VARCSYEN, Some((0x220, 0x240))),
+    ] {
+        let mut bus = machine(DeniseRevision::Ecs8373, beamcon0);
+        bus.custom_write(0x100, 2, 1);
+        bus.custom_write(0x106, 2, 1);
+        assert_eq!(bus.display_horizontal_blank(), window, "{beamcon0:#06X}");
+    }
+}
+
+#[test]
+fn lisa_id_high_byte_is_the_motherboards() {
+    // Lisa answers $F8 in the low byte. The A1200 and CD32 boards read
+    // $00 above it, the A4000 board (Lisa beside Fat Gary) $FC.
+    let mut a1200 = empty_bus();
+    a1200.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+    assert_eq!(a1200.custom_read(0x07C, 2), 0x00F8);
+
+    let mut a4000 = empty_bus();
+    a4000.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+    a4000.attach_gary(crate::gary::Gary::new());
+    assert_eq!(a4000.custom_read(0x07C, 2), 0xFCF8);
+
+    // ECS Denise drives the whole word, on any board.
+    let mut a3000 = empty_bus();
+    a3000.set_agnus_revision(AgnusRevision::Ecs8372Rev4);
+    a3000.attach_gary(crate::gary::Gary::new());
+    assert_eq!(a3000.custom_read(0x07C, 2), 0xFFFC);
 }
 
 #[test]
@@ -3072,6 +3471,39 @@ fn cold_power_on_reset_clears_chip_ram_and_restores_overlay() {
     );
 }
 
+/// Agnus samples the board's PAL/NTSC strap while reset is asserted, so a
+/// standard that software selected through BEAMCON0's PAL bit lasts only
+/// until the next reset: keyboard reset and the CPU RESET instruction both
+/// bring the chip back in the board's standard.
+#[test]
+fn reset_returns_agnus_to_the_board_video_standard() {
+    use crate::chipset::agnus::NTSC_LINES;
+
+    let mut bus = empty_bus();
+    bus.set_chipset_revisions(AgnusRevision::Ecs8372Rev4, DeniseRevision::Ecs8373);
+    assert_eq!(bus.agnus.video_standard(), VideoStandard::Pal);
+
+    bus.agnus.write_beamcon0(0);
+    assert_eq!(bus.agnus.video_standard(), VideoStandard::Ntsc);
+    assert_eq!(bus.agnus.current_frame_lines(), NTSC_LINES);
+    bus.reset_for_keyboard_reset();
+    assert_eq!(bus.agnus.video_standard(), VideoStandard::Pal);
+    assert_eq!(bus.agnus.current_frame_lines(), PAL_LINES);
+    assert_eq!(bus.agnus.read_vposr() & 0x7F00, 0x2000, "PAL ECS Agnus ID");
+
+    bus.agnus.write_beamcon0(0);
+    bus.reset_custom_chips_from_cpu_reset();
+    assert_eq!(bus.agnus.video_standard(), VideoStandard::Pal);
+
+    // An NTSC board comes back as NTSC from a PAL selection.
+    bus.set_video_standard(VideoStandard::Ntsc);
+    bus.agnus.write_beamcon0(BEAMCON0_PAL);
+    assert_eq!(bus.agnus.video_standard(), VideoStandard::Pal);
+    bus.reset_for_keyboard_reset();
+    assert_eq!(bus.agnus.video_standard(), VideoStandard::Ntsc);
+    assert_eq!(bus.agnus.current_frame_lines(), NTSC_LINES);
+}
+
 #[test]
 fn fat_gary_coldboot_is_set_by_power_on_not_by_the_reset_line() {
     // Kickstart clears COLDBOOT on every boot and reads it at the next reset
@@ -3093,6 +3525,38 @@ fn fat_gary_coldboot_is_set_by_power_on_not_by_the_reset_line() {
 
     bus.power_on_reset();
     assert_eq!(coldboot(&bus), 0x80, "a power cycle is cold");
+}
+
+#[test]
+fn a_reset_restarts_a_stopped_battery_clock_on_the_emulated_timeline() {
+    const SEED: u64 = 1_111_111_111; // 2005-03-18 01:58:31
+    let stopped_clock_at = |secs: u64| {
+        let mut bus = empty_bus();
+        bus.set_rtc_chip(crate::rtc::RtcChip::Rp5c01);
+        bus.rtc.set_seed(Some(SEED), false);
+        bus.emulated_cck = secs * PAULA_CLOCK_HZ as u64;
+        // The guest clears TIMER EN: the counters stand at seed + secs.
+        let now = bus.emulated_seconds();
+        bus.rtc.write(0xD * 4, 4, 0x0, now);
+        bus
+    };
+
+    // The CPU RESET instruction leaves emulated time running: the clock
+    // starts again there, not at time zero with the session counted in.
+    let mut bus = stopped_clock_at(100);
+    bus.reset_custom_chips_from_cpu_reset();
+    let now = bus.emulated_seconds();
+    assert_eq!(now, 100.0);
+    assert_eq!(bus.rtc.current_unix(now), SEED + 100);
+    assert_eq!(bus.rtc.current_unix(now + 5.0), SEED + 105);
+
+    // A keyboard reset starts emulated time again from zero, and the
+    // clock it restarted counts on from where it stood.
+    let mut bus = stopped_clock_at(100);
+    bus.reset_for_keyboard_reset();
+    assert_eq!(bus.emulated_seconds(), 0.0);
+    assert_eq!(bus.rtc.current_unix(0.0), SEED + 100);
+    assert_eq!(bus.rtc.current_unix(5.0), SEED + 105);
 }
 
 #[test]
@@ -3127,7 +3591,7 @@ fn copper_jump_latches_bitplane_state_from_chip_ram() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, 0x0100));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     // Four MOVEs at the 4-color-clock Copper cadence (last write at +14).
     bus.advance_chipset(18);
 
@@ -3152,7 +3616,7 @@ fn copper_can_fetch_list_from_chip_ram_base() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, 0x0000));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(6);
 
     assert_eq!(bus.denise.palette[0], 0x00F0);
@@ -3170,7 +3634,7 @@ fn copper_interrupt_wait_fires_coper_at_programmed_line() {
     write_chip_word(&mut bus, cop1 + 10, 0xFFFE);
     bus.agnus.cop1lc = cop1 as u32;
     bus.agnus.dmacon = DMACON_DMAEN | DMACON_COPEN;
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
 
     let target_cck = 0xD4 * COLORCLOCKS_PER_LINE + 0x20;
     bus.advance_chipset(target_cck);
@@ -3199,7 +3663,6 @@ fn copper_coper_intreq_reaches_cpu_after_chipset_irq_delay() {
 
     assert_ne!(bus.paula.intreq & INT_COPER, 0);
     assert_eq!(bus.cpu_visible_intreq() & INT_COPER, 0);
-    assert_eq!(bus.pending_copper_irq_beam, Some((0x40, 0x20)));
 
     bus.advance_chipset(1);
     assert_eq!(bus.cpu_visible_intreq() & INT_COPER, 0);
@@ -3222,7 +3685,7 @@ fn bus_with_copper_intreq_move_on_second_word_slot() -> Bus {
     bus.agnus.cop1lc = cop1 as u32;
     bus.agnus.hpos = 0x20;
     bus.agnus.dmacon = DMACON_DMAEN | DMACON_COPEN;
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
 
     // The first MOVE word is fetched at $20. The CPU's granted read at $21
     // samples before the Copper fetches the value and asserts INTREQ during
@@ -3286,6 +3749,37 @@ fn long_read_samples_intreq_word_in_its_own_bus_slot() {
 }
 
 #[test]
+fn long_read_returns_its_first_word_when_that_word_cycle_completes() {
+    // A 68000 long read of a custom register pair is two word cycles, two
+    // colour clocks apart. The first word is the value a word read of the
+    // same register returns from the same starting position, not the value
+    // at the end of the second cycle.
+    let bus_at = |hpos: u32| {
+        let mut bus = empty_bus();
+        bus.agnus.vpos = 0x40;
+        bus.agnus.hpos = hpos;
+        bus.set_cpu_bus_arbitration_enabled(true);
+        bus
+    };
+
+    let word = bus_at(0x60).custom_read(0x006, 2);
+    assert_eq!(word >> 8, 0x40);
+    let long = bus_at(0x60).custom_read(0x006, 4);
+    assert_eq!(long >> 16, word);
+
+    // The pair of words therefore tears when the counter steps between the
+    // two cycles: the long read's VPOSR half is one word cycle older than
+    // its VHPOSR half.
+    let mut bus = bus_at(0x60);
+    let first = bus.custom_read(0x004, 4);
+    let mut reference = bus_at(0x60);
+    let vposr = reference.custom_read(0x004, 2);
+    let vhposr = reference.custom_read(0x006, 2);
+    assert_eq!(first >> 16, vposr);
+    assert_eq!(first & 0xFFFF, vhposr);
+}
+
+#[test]
 fn clearing_coper_intreq_cancels_pending_cpu_irq_delay() {
     let mut bus = empty_bus();
     assert!(bus.write_custom_word_from(0x09C, 0x8000 | INT_COPER, BeamWriteSource::Copper,));
@@ -3294,7 +3788,6 @@ fn clearing_coper_intreq_cancels_pending_cpu_irq_delay() {
 
     assert_eq!(bus.paula.intreq & INT_COPER, 0);
     assert_eq!(bus.cpu_visible_intreq() & INT_COPER, 0);
-    assert_eq!(bus.pending_copper_irq_beam, None);
 }
 
 #[test]
@@ -3477,7 +3970,7 @@ fn copper_jump_does_not_raise_delayed_coper_immediately() {
     bus.agnus.dmacon = DMACON_DMAEN | DMACON_COPEN;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
 
     assert_eq!(bus.paula.intreq & INT_COPER, 0);
 }
@@ -3493,12 +3986,16 @@ fn copper_dma_enable_gates_instruction_execution() {
 
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     assert_eq!(bus.denise.bplcon0, 0);
 
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x096, 2, (0x8000 | DMACON_DMAEN | DMACON_COPEN) as u64));
+    // The strobe came with DMA off, so the bus-request cycle is still owed:
+    // request at 0x20, first word at 0x22, second word and write at 0x24.
     bus.advance_chipset(4);
+    assert_eq!(bus.denise.bplcon0, 0);
+    bus.advance_chipset(2);
     assert_eq!(bus.denise.bplcon0, 0x4200);
 }
 
@@ -3526,7 +4023,7 @@ fn copper_lc_write_retargets_dormant_copper_pc() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF)); // strobe: list 1, PC = cop1
+    cpu_copjmp_strobe(&mut bus, 0x088); // strobe: list 1, PC = cop1
 
     // Dormant retarget: the rewrite moves the PC, no strobe needed.
     assert!(!bus.custom_write(0x082, 2, redirected as u64));
@@ -3597,8 +4094,8 @@ fn copper_dma_enable_gates_current_pc_until_copjmp_strobe() {
     assert_eq!(bus.denise.palette[0], 0x0999);
     assert_eq!(bus.denise.bplcon0, 0);
 
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
-    bus.advance_chipset(4);
+    cpu_copjmp_strobe(&mut bus, 0x088);
+    bus.advance_chipset(6);
     assert_eq!(bus.denise.bplcon0, 0x4200);
 }
 
@@ -3644,7 +4141,7 @@ fn copjmp_strobe_fires_on_read_access() {
         0xCAFE,
         "the strobe address is undriven: the read must float to the residue"
     );
-    bus.advance_chipset(4);
+    bus.advance_chipset(6);
     assert_eq!(
         bus.denise.bplcon0, 0x4200,
         "a read of COPJMP1 must strobe the jump to COP1LC"
@@ -3658,7 +4155,7 @@ fn copjmp_strobe_fires_on_read_access() {
         0xBEEF,
         "the strobe address is undriven: the read must float to the residue"
     );
-    bus.advance_chipset(4);
+    bus.advance_chipset(6);
     assert_eq!(
         bus.denise.palette[0], 0x0999,
         "a read of COPJMP2 must strobe the jump to COP2LC"
@@ -3879,19 +4376,16 @@ fn sleeping_copper_deadline_matches_reference_across_random_beam_spans() {
 }
 
 #[test]
-fn next_copper_wakeup_cck_waits_for_vertical_low_byte_rollover_after_line_255() {
+fn next_copper_wakeup_cck_spans_the_lines_after_the_vertical_low_byte_rollover() {
     let mut bus = empty_bus();
     bus.agnus.dmacon = DMACON_DMAEN | DMACON_COPEN;
-    bus.agnus.vpos = 0xFF;
-    bus.agnus.hpos = 0xDF;
     bus.copper.wait(CopperWait::new(0x1B01, 0xFFFE));
 
-    let expected = bus.agnus.cck_until_line_start(0x11B).unwrap();
-    assert_eq!(
-        expected,
-        (COLORCLOCKS_PER_LINE - 0xDF) + 0x1B * COLORCLOCKS_PER_LINE
-    );
-    assert_eq!(bus.next_copper_wakeup_cck(), Some(expected));
+    // Sleeping on line 255 the comparator already matches ($FF >= $1B):
+    // there is no later deadline to skip to.
+    bus.agnus.vpos = 0xFF;
+    bus.agnus.hpos = 0x40;
+    assert_eq!(bus.next_copper_wakeup_cck(), Some(0));
 
     bus.agnus.vpos = 0x100;
     bus.agnus.hpos = 0;
@@ -3956,6 +4450,131 @@ fn copper_line_310_move_lands_at(bitplane_dma: bool) -> Option<u32> {
         }
     }
     None
+}
+
+/// Run a Copper list whose first WAIT is `first_wait` (a position on line
+/// 255), followed by WAIT vp=$36 and a MOVE of $0123 into COLOR00. Returns
+/// the beam line the write landed on.
+fn copper_move_behind_a_line_255_wait_lands_at(first_wait: u16) -> Option<u32> {
+    let mut bus = empty_bus();
+    let cop1 = 0x0100usize;
+    write_chip_word(&mut bus, cop1, first_wait);
+    write_chip_word(&mut bus, cop1 + 2, 0xFFFE);
+    write_chip_word(&mut bus, cop1 + 4, 0x3601);
+    write_chip_word(&mut bus, cop1 + 6, 0xFFFE);
+    write_chip_word(&mut bus, cop1 + 8, 0x0180);
+    write_chip_word(&mut bus, cop1 + 10, 0x0123);
+    write_chip_word(&mut bus, cop1 + 12, 0xFFFF);
+    write_chip_word(&mut bus, cop1 + 14, 0xFFFE);
+
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_COPEN;
+    bus.agnus.vpos = 0x18;
+    bus.agnus.hpos = 0x30;
+    bus.copper.jump(cop1 as u32);
+
+    for _ in 0..(313 * 227) {
+        bus.advance_chipset(1);
+        if bus.denise.palette[0] == 0x0123 {
+            return Some(bus.agnus.vpos);
+        }
+        if bus.agnus.vpos == 0 && bus.agnus.hpos == 0 {
+            break;
+        }
+    }
+    None
+}
+
+#[test]
+fn copper_wait_evaluated_on_line_255_is_already_satisfied() {
+    // The Copper compares eight vertical bits. A WAIT for line $36 that
+    // is evaluated while the beam is still on line 255 sees $FF >= $36
+    // and releases at once: the MOVE behind it lands on line 255, not on
+    // line $136. (This is why lists hold the Copper to the end of line
+    // 255 first; see the next test.)
+    assert_eq!(
+        copper_move_behind_a_line_255_wait_lands_at(0xFF07),
+        Some(255)
+    );
+    assert_eq!(
+        copper_move_behind_a_line_255_wait_lands_at(0xFF81),
+        Some(255)
+    );
+}
+
+#[test]
+fn copper_wait_fetched_at_the_end_of_line_255_is_evaluated_after_the_wrap() {
+    // WAIT $FFDF, $FFE1 and $FFDD all release late enough on line 255
+    // that the next WAIT's comparison happens after the vertical low byte
+    // has wrapped, so it waits for line 256 + $36.
+    for first_wait in [0xFFDF, 0xFFE1, 0xFFDD] {
+        assert_eq!(
+            copper_move_behind_a_line_255_wait_lands_at(first_wait),
+            Some(310),
+            "first WAIT {first_wait:#06X}"
+        );
+    }
+}
+
+/// On NTSC, run WAIT $FB01 then a line-255 WAIT `$FFDF,second` and a MOVE of
+/// $0123 into COLOR00, starting on line $F0 with long-line state `lol`.
+/// Returns the beam position of the colour clock the write happened on.
+/// `rebuild_wake_bound` drops the sleeping Copper's cached wake deadline
+/// before every clock, so the comparator is resolved afresh each time: the
+/// reference the cached deadline must reproduce.
+fn ntsc_copper_move_behind_masked_line_255_wait(
+    second: u16,
+    lol: bool,
+    rebuild_wake_bound: bool,
+) -> Option<(u32, u32)> {
+    let mut bus = empty_bus();
+    bus.set_video_standard(VideoStandard::Ntsc);
+    let cop1 = 0x0100usize;
+    let list = [
+        0xFB01, 0xFFFE, 0xFFDF, second, 0x0180, 0x0123, 0xFFFF, 0xFFFE,
+    ];
+    for (offset, word) in list.into_iter().enumerate() {
+        write_chip_word(&mut bus, cop1 + offset * 2, word);
+    }
+
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_COPEN;
+    bus.agnus.vpos = 0xF0;
+    bus.agnus.hpos = 0x30;
+    bus.agnus.lol = lol;
+    bus.copper.jump(cop1 as u32);
+
+    for _ in 0..(263 * NTSC_LONG_COLORCLOCKS_PER_LINE) {
+        if rebuild_wake_bound {
+            bus.invalidate_copper_wake_bound();
+        }
+        let at = (bus.agnus.vpos, bus.agnus.hpos);
+        bus.advance_chipset(1);
+        if bus.denise.palette[0] == 0x0123 {
+            return Some(at);
+        }
+    }
+    None
+}
+
+#[test]
+fn ntsc_masked_line_255_wait_wakes_through_alternating_line_lengths() {
+    // A masked WAIT on line 255 can be true for only a couple of colour
+    // clocks: with HE = $DE only comparator positions $DE and $DF reach
+    // the target. The sleeping Copper's wake deadline must count NTSC's
+    // alternating 228/227-clock lines as they come; counting every line
+    // at the arming line's length put the deadline two clocks past that
+    // window when the WAIT was armed on a long line, and the Copper slept
+    // through it to the end of the field. Both long-line phases must
+    // write on line 255, exactly where resolving the comparator afresh
+    // every clock writes.
+    for second in [0xFFDE, 0xFFD6] {
+        for lol in [false, true] {
+            let cached = ntsc_copper_move_behind_masked_line_255_wait(second, lol, false);
+            let reference = ntsc_copper_move_behind_masked_line_255_wait(second, lol, true);
+            let case = format!("WAIT $FFDF,{second:#06X} from lol={lol}");
+            assert_eq!(reference.map(|(vpos, _)| vpos), Some(255), "{case}");
+            assert_eq!(cached, reference, "{case}");
+        }
+    }
 }
 
 #[test]
@@ -4563,12 +5182,12 @@ fn copper_write_restrictions_require_copcon_for_blitter_registers() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(4);
     assert_eq!(bus.blitter.bltcon0, 0);
 
     assert!(!bus.custom_write(0x02E, 2, 0x0002));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(4);
     assert_eq!(bus.blitter.bltcon0, 0x1234);
 }
@@ -4637,7 +5256,7 @@ fn ecs_copper_can_clear_copcon_then_loses_lower_register_access() {
     assert!(!bus.custom_write(0x02E, 2, 0x0002));
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(8);
 
     assert_eq!(bus.agnus.copcon, 0);
@@ -4665,13 +5284,13 @@ fn copper_halts_on_forbidden_register_move_until_next_strobe() {
     assert!(!bus.custom_write(0x082, 2, illegal as u64));
     assert!(!bus.custom_write(0x084, 2, 0x0000));
     assert!(!bus.custom_write(0x086, 2, legal as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
 
     bus.advance_chipset(8);
     assert_eq!(bus.denise.palette[0], 0);
     assert!(!bus.copper.is_running());
 
-    assert!(!bus.custom_write(0x08A, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x08A);
     bus.advance_chipset(4);
     assert_eq!(bus.denise.palette[0], 0x0666);
 }
@@ -4696,7 +5315,7 @@ fn forbidden_copper_move_recovers_at_start_of_frame_from_cop1lc() {
     assert!(!bus.custom_write(0x082, 2, legal as u64));
     assert!(!bus.custom_write(0x084, 2, 0x0000));
     assert!(!bus.custom_write(0x086, 2, illegal as u64));
-    assert!(!bus.custom_write(0x08A, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x08A);
     bus.advance_chipset(8);
 
     assert_eq!(bus.denise.palette[0], 0);
@@ -4733,7 +5352,7 @@ fn copper_move_updates_cop1lc_location_register() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(12);
 
     assert_eq!(bus.agnus.cop1lc, 0x030200);
@@ -4755,15 +5374,33 @@ fn copper_cannot_set_copcon_itself() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(8);
 
     assert_eq!(bus.agnus.copcon, 0);
     assert_eq!(bus.blitter.bltcon0, 0);
 }
 
+/// Strobe COPJMP1/COPJMP2 from the CPU so that the Copper's first fetch
+/// from the new list is due at the current beam position. After a CPU
+/// strobe the Copper spends one access-parity cycle requesting the bus
+/// (see `Copper::cpu_strobe`), so the strobe is issued two colour clocks
+/// earlier and the request cycle is run off here. Tests about what a list
+/// does, rather than about the strobe's own latency, start their lists
+/// with this. At the very start of a line there is no earlier colour clock
+/// to issue the strobe from, so the request cycle is left to run in line.
+fn cpu_copjmp_strobe(bus: &mut Bus, register: u64) {
+    if bus.agnus.hpos < 2 {
+        assert!(!bus.custom_write(register, 2, 0xFFFF));
+        return;
+    }
+    bus.agnus.hpos -= 2;
+    assert!(!bus.custom_write(register, 2, 0xFFFF));
+    bus.advance_chipset(2);
+}
+
 #[test]
-fn cpu_copjmp1_strobe_waits_for_target_instruction_dma_slots() {
+fn cpu_copjmp1_strobe_spends_a_request_cycle_before_the_first_fetch() {
     let mut bus = empty_bus();
     let cop1 = 0x0100usize;
     write_chip_word(&mut bus, cop1, 0x0180);
@@ -4775,19 +5412,70 @@ fn cpu_copjmp1_strobe_waits_for_target_instruction_dma_slots() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    assert!(!bus.custom_write(0x088, 2, 0x0000));
 
+    // Bus request at 0x20 (no memory cycle), idle half at 0x21, first-word
+    // fetch at 0x22, idle half at 0x23.
     bus.advance_chipset(1);
+    assert_eq!(bus.last_chip_bus_owner(), ChipBusOwner::Idle);
+    bus.advance_chipset(3);
     assert_eq!(bus.denise.palette[0], 0);
     assert!(bus.current_render_events().is_empty());
 
-    // First-word fetch at 0x20, idle half at 0x21, second-word fetch+write
-    // at 0x22 (recorded at its Denise-effective position, 0x26).
-    bus.advance_chipset(2);
+    // Second-word fetch and write at 0x24 (recorded at its
+    // Denise-effective position, 0x28).
+    bus.advance_chipset(1);
     assert_eq!(bus.denise.palette[0], 0x0123);
     let event = &bus.current_render_events()[0];
-    assert_eq!(event.hpos, 0x26);
+    assert_eq!(event.hpos, 0x28);
     assert_eq!(event.source, super::BeamWriteSource::Copper);
+}
+
+#[test]
+fn double_copjmp1_strobe_restarts_a_list_that_rewrites_cop1lc() {
+    // CLR.W COPJMP1 strobes twice, on its read cycle and on its write
+    // cycle four colour clocks later. A list that begins by rewriting
+    // COP1LC must not have that MOVE take effect between the two: the
+    // second strobe would then jump to the half-written address ($10100
+    // here, the new high word with the old low word) instead of
+    // restarting the list.
+    let list = 0x0100usize;
+    let next = 0x0001_0300usize;
+    let half_written = 0x0001_0100usize;
+    for first_strobe_hpos in [0x20, 0x21] {
+        let mut bus = empty_bus();
+        write_chip_word(&mut bus, list, 0x0080); // COP1LCH = $0001
+        write_chip_word(&mut bus, list + 2, 0x0001);
+        write_chip_word(&mut bus, list + 4, 0x0082); // COP1LCL = $0300
+        write_chip_word(&mut bus, list + 6, 0x0300);
+        write_chip_word(&mut bus, list + 8, 0x0180); // COLOR00: the list ran
+        write_chip_word(&mut bus, list + 10, 0x00F0);
+        write_chip_word(&mut bus, list + 12, 0xFFFF);
+        write_chip_word(&mut bus, list + 14, 0xFFFE);
+        write_chip_word(&mut bus, half_written, 0x0180); // must never run
+        write_chip_word(&mut bus, half_written + 2, 0x0F00);
+        write_chip_word(&mut bus, half_written + 4, 0xFFFF);
+        write_chip_word(&mut bus, half_written + 6, 0xFFFE);
+
+        bus.agnus.dmacon = DMACON_DMAEN | DMACON_COPEN;
+        bus.agnus.hpos = first_strobe_hpos;
+        assert!(!bus.custom_write(0x080, 2, 0x0000));
+        assert!(!bus.custom_write(0x082, 2, list as u64));
+        let _ = bus.read_custom_word(0x088); // the read cycle
+        bus.advance_chipset(4);
+        assert_eq!(
+            bus.agnus.cop1lc, list as u32,
+            "hpos {first_strobe_hpos:#x}: no MOVE has landed before the second strobe"
+        );
+        assert!(!bus.custom_write(0x088, 2, 0x0000)); // the write cycle
+        bus.advance_chipset(24);
+
+        assert_eq!(
+            bus.denise.palette[0], 0x00F0,
+            "hpos {first_strobe_hpos:#x}: the list was restarted"
+        );
+        assert_eq!(bus.agnus.cop1lc, next as u32);
+    }
 }
 
 #[test]
@@ -4810,7 +5498,7 @@ fn copper_move_to_copjmp2_loads_second_list() {
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
     assert!(!bus.custom_write(0x084, 2, 0x0000));
     assert!(!bus.custom_write(0x086, 2, cop2 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     // COPJMP2 MOVE fetch (4 cck), the strobe's two tail cycles
     // (COP_JMP1/COP_JMP2, reloading the program counter), then the cop2
     // MOVE fetch: write at hpos 0x2A.
@@ -4843,7 +5531,7 @@ fn copper_copjmp2_strobe_waits_for_target_instruction_dma_slots() {
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
     assert!(!bus.custom_write(0x084, 2, 0x0000));
     assert!(!bus.custom_write(0x086, 2, cop2 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
 
     bus.advance_chipset(2);
     assert_eq!(bus.denise.palette[0], 0);
@@ -4891,7 +5579,7 @@ fn copper_can_program_cop2lc_before_copjmp2_loop_branch() {
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
     assert!(!bus.custom_write(0x084, 2, 0x0000));
     assert!(!bus.custom_write(0x086, 2, stale_cop2 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     // Three programming MOVEs, the strobe's two tail cycles
     // (COP_JMP1/COP_JMP2), then the jumped-to MOVE: the final write lands
     // at hpos 0x32.
@@ -4923,7 +5611,7 @@ fn copper_can_program_cop1lc_before_copjmp1_loop_branch() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     // Two programming MOVEs and the COPJMP1 MOVE, the strobe's two tail
     // cycles (COP_JMP1/COP_JMP2), then the jumped-to MOVE: the final write
     // lands at hpos 0x32.
@@ -4953,7 +5641,7 @@ fn copper_programmed_cop1lc_sets_automatic_frame_restart() {
     bus.agnus.hpos = 0x20;
     assert!(!bus.custom_write(0x080, 2, 0x0000));
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     bus.advance_chipset(8);
 
     assert_eq!(bus.agnus.cop1lc, programmed_cop1 as u32);
@@ -4991,7 +5679,7 @@ fn automatic_vblank_reload_restarts_cop1_after_copjmp2_branch() {
     assert!(!bus.custom_write(0x082, 2, cop1 as u64));
     assert!(!bus.custom_write(0x084, 2, 0x0000));
     assert!(!bus.custom_write(0x086, 2, cop2 as u64));
-    assert!(!bus.custom_write(0x088, 2, 0xFFFF));
+    cpu_copjmp_strobe(&mut bus, 0x088);
     // MOVE 0x0111 writes at 0x22; the COPJMP2 MOVE, its two strobe tail
     // cycles (COP_JMP1/COP_JMP2), then the cop2 MOVE follow, writing 0x0222
     // at hpos 0x2E. Recorded render events sit at the writes'
@@ -5026,44 +5714,12 @@ fn automatic_vblank_reload_restarts_cop1_after_copjmp2_branch() {
 }
 
 #[test]
-fn cpu_palette_writes_snapshot_top_and_status_palettes_by_interrupt_source() {
-    let mut bus = empty_bus();
-
-    assert!(!bus.custom_write(0x180, 2, 0x0123));
-    assert_eq!(bus.beam_top_palette[0], 0x0123);
-    assert!(!bus.beam_bottom_palette_valid);
-
-    bus.agnus.vpos = 0xD4;
-    bus.delivered_irq_pending = INT_COPER;
-    assert!(!bus.custom_write(0x09C, 2, INT_COPER as u64));
-    assert!(!bus.custom_write(0x182, 2, 0x0456));
-    assert_eq!(bus.beam_top_palette[1], 0x0456);
-    assert_eq!(bus.beam_bottom_palette[1], 0x0456);
-    assert!(bus.beam_bottom_palette_valid);
-    assert_eq!(
-        bus.frame_render_events().last().map(|event| event.source),
-        Some(super::BeamWriteSource::CpuCopperIrq)
-    );
-
-    bus.agnus.vpos = 0x10;
-    assert!(!bus.custom_write(0x09C, 2, INT_VERTB as u64));
-    assert!(!bus.custom_write(0x184, 2, 0x0789));
-    assert_eq!(bus.beam_top_palette[2], 0x0789);
-    assert_eq!(
-        bus.frame_render_events().last().map(|event| event.source),
-        Some(super::BeamWriteSource::Cpu)
-    );
-}
-
-#[test]
-fn cpu_palette_snapshot_routes_aga_banked_writes_by_bplcon3() {
+fn cpu_palette_writes_route_aga_banked_entries_by_bplcon3() {
     // Lisa decodes every COLORxx write against the BPLCON3 latch standing at
     // the write: BANK (bits 15-13) selects the 32-entry block and LOCT
-    // (bit 9) the nibble half. The CPU-write shadow palette must decode the
-    // same way, or an 8-bank CPU palette upload (Bubble and Squeak's level
-    // fade) collapses onto entries 0..31: bank 0 ends up holding the
-    // last-written bank and a frame later seeded from the shadow shows every
-    // other bank black.
+    // (bit 9) the nibble half. An 8-bank CPU palette upload (Bubble and
+    // Squeak's level fade) must not collapse onto entries 0..31, or the next
+    // frame, which opens with this palette, shows every other bank black.
     let mut bus = empty_bus();
     bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
 
@@ -5076,158 +5732,180 @@ fn cpu_palette_snapshot_routes_aga_banked_writes_by_bplcon3() {
     assert!(!bus.custom_write(0x106, 2, 0x2000));
     assert!(!bus.custom_write(0x182, 2, 0x0789));
 
-    assert_eq!(bus.beam_top_palette[1], 0x0123, "bank 0 high word");
+    assert_eq!(bus.denise.palette[1], 0x0123, "bank 0 high word");
     assert_eq!(
-        bus.beam_top_palette.rgb24(1),
+        bus.denise.palette.rgb24(1),
         0x14_25_36,
         "bank 0 24-bit colour from high+low nibble writes"
     );
-    assert_eq!(bus.beam_top_palette[33], 0x0789, "bank 1 entry");
-
-    // A banked write inside a copper-interrupt window is not the OCS
-    // split-palette pattern: it must not latch the bottom palette or record
-    // replay events.
-    bus.agnus.vpos = 0xD4;
-    bus.delivered_irq_pending = INT_COPER;
-    assert!(!bus.custom_write(0x09C, 2, INT_COPER as u64));
-    assert!(!bus.custom_write(0x184, 2, 0x0AAA));
-    assert_eq!(bus.beam_top_palette[34], 0x0AAA);
-    assert!(!bus.beam_bottom_palette_valid);
-    assert!(bus.frame_bottom_palette_events().is_empty());
-
-    // The same write with bank 0 / LOCT clear selected is the classic
-    // pattern and still latches.
-    assert!(!bus.custom_write(0x106, 2, 0x0000));
-    assert!(!bus.custom_write(0x186, 2, 0x0BBB));
-    assert_eq!(bus.beam_bottom_palette[3], 0x0BBB);
-    assert!(bus.beam_bottom_palette_valid);
-}
-
-#[test]
-fn intreq_palette_target_uses_delivered_interrupt_when_coper_and_vertb_clear_together() {
-    let mut bus = empty_bus();
-
-    bus.delivered_irq_pending = INT_VERTB;
-    assert!(!bus.custom_write(0x09C, 2, (INT_COPER | INT_VERTB) as u64));
-    assert!(!bus.custom_write(0x180, 2, 0x0111));
-    assert_eq!(bus.beam_top_palette[0], 0x0111);
-
-    bus.agnus.vpos = 0xD4;
-    bus.delivered_irq_pending = INT_COPER | INT_VERTB;
-    assert!(!bus.custom_write(0x09C, 2, (INT_COPER | INT_VERTB) as u64));
-    assert!(!bus.custom_write(0x182, 2, 0x0222));
-    assert_eq!(bus.beam_top_palette[1], 0x0222);
-    assert_eq!(bus.beam_bottom_palette[1], 0x0222);
-    assert!(bus.beam_bottom_palette_valid);
-}
-
-#[test]
-fn cpu_copper_irq_palette_events_persist_with_bottom_palette_for_render_replay() {
-    let mut bus = empty_bus();
-
-    bus.agnus.vpos = 0xFA;
-    bus.delivered_irq_pending = INT_COPER;
-    bus.delivered_copper_irq_beam = Some((0xD4, 0x16));
-    assert!(!bus.custom_write(0x09C, 2, INT_COPER as u64));
-    for idx in 0..16 {
-        let value = if idx == 0 {
-            0x0222
-        } else {
-            (0x0200 + idx) & 0x0FFF
-        };
-        assert!(!bus.custom_write(0x180 + idx * 2, 2, value));
-    }
-    assert_eq!(bus.frame_bottom_palette_events().len(), 16);
-    assert_eq!(bus.frame_bottom_palette_events()[0].vpos, 0xD4);
-    assert_eq!(bus.frame_bottom_palette_events()[0].hpos, 0x16);
-    assert_eq!(bus.beam_top_palette[0], 0x0222);
-    assert_eq!(bus.beam_top_palette[15], 0x020F);
-    assert_eq!(bus.beam_bottom_palette[0], 0x0222);
-    assert_eq!(bus.beam_bottom_palette[15], 0x020F);
-
-    bus.agnus.vpos = 0xFA;
-    bus.delivered_irq_pending = INT_COPER;
-    bus.delivered_copper_irq_beam = Some((0x86, 0x10));
-    assert!(!bus.custom_write(0x09C, 2, INT_COPER as u64));
-    for idx in 0..16 {
-        assert!(!bus.custom_write(0x180 + idx * 2, 2, (0x0400 + idx) & 0x0FFF));
-    }
-    assert_eq!(bus.beam_bottom_palette[0], 0x0222);
-    assert_eq!(bus.frame_bottom_palette_events().len(), 16);
-    assert_eq!(bus.frame_bottom_palette_events()[0].vpos, 0xD4);
+    assert_eq!(bus.denise.palette[33], 0x0789, "bank 1 entry");
 
     bus.begin_new_beam_frame();
-    assert_eq!(bus.frame_bottom_palette_events().len(), 16);
-    assert_eq!(bus.frame_bottom_palette_events()[0].vpos, 0xD4);
-    for _ in 0..256 {
-        bus.begin_new_beam_frame();
-    }
-    assert_eq!(bus.frame_bottom_palette_events().len(), 16);
-    assert_eq!(bus.frame_bottom_palette_events()[0].vpos, 0xD4);
+    let base = bus.current_render_base();
+    assert_eq!(base.palette.rgb24(1), 0x14_25_36);
+    assert_eq!(base.palette[33], 0x0789);
 }
 
 #[test]
-fn cpu_copper_irq_high_palette_events_commit_bottom_replay_at_colour31() {
+fn cpu_palette_render_event_uses_actual_write_beam() {
     let mut bus = empty_bus();
 
-    bus.agnus.vpos = 0xFA;
+    // A palette write inside a Copper interrupt handler is an ordinary CPU
+    // write: the render event records it at the write's chip-bus slot plus
+    // the Denise write-effect delay (record_render_write), whatever
+    // interrupt the CPU happens to be serving.
+    bus.agnus.vpos = 0xD4;
     bus.delivered_irq_pending = INT_COPER;
-    bus.delivered_copper_irq_beam = Some((0xD4, 0x16));
-    assert!(!bus.custom_write(0x09C, 2, INT_COPER as u64));
-    for idx in 17..32 {
-        assert!(!bus.custom_write(0x180 + idx * 2, 2, (0x0300 + idx) & 0x0FFF));
-    }
-
-    assert_eq!(bus.frame_bottom_palette_events().len(), 15);
-    assert_eq!(bus.frame_bottom_palette_events()[0].vpos, 0xD4);
-    assert_eq!(bus.frame_bottom_palette_events()[0].hpos, 0x16);
-    assert_eq!(bus.frame_bottom_palette_events()[0].offset, 0x1A2);
-    assert_eq!(bus.frame_bottom_palette_events()[14].offset, 0x1BE);
-    assert_eq!(bus.beam_bottom_palette[31], 0x031F);
-}
-
-#[test]
-fn cpu_copper_irq_render_event_uses_actual_write_beam() {
-    let mut bus = empty_bus();
-
-    bus.delivered_irq_pending = INT_COPER;
-    bus.delivered_copper_irq_beam = Some((0xD4, 0x16));
     assert!(!bus.custom_write(0x09C, 2, INT_COPER as u64));
     bus.agnus.vpos = 0xFA;
     bus.agnus.hpos = 0x40;
     assert!(!bus.custom_write(0x180, 2, 0x0222));
 
-    // The render event records at the write's chip-bus slot plus the
-    // Denise write-effect delay (source-independent, see
-    // record_render_write); the beam-retargeted bottom-palette twin keeps
-    // the delivered-IRQ beam verbatim.
     let render_event = bus.frame_render_events().last().unwrap();
     assert_eq!(render_event.vpos, 0xFA);
     assert_eq!(render_event.hpos, 0x44);
-    assert_eq!(bus.pending_beam_bottom_palette_events[0].vpos, 0xD4);
-    assert_eq!(bus.pending_beam_bottom_palette_events[0].hpos, 0x16);
+    assert_eq!(render_event.source, BeamWriteSource::Cpu);
 }
 
 #[test]
-fn frame_palette_split_uses_completed_frame_snapshot() {
+fn saved_cpu_copper_irq_render_writes_load_as_cpu_writes() {
+    // States saved by 1.3 and earlier tag some CPU palette writes in the
+    // render journal `CpuCopperIrq`. The tag is gone, but those states must
+    // still load, with the writes as the CPU writes they were.
+    use crate::savestate::chunk::{decode, encode};
+
+    // The state dialect stores a unit variant as its name.
+    let mut copper = Vec::new();
+    encode(&BeamWriteSource::Copper, &mut copper).unwrap();
+    let mut copper_name = Vec::new();
+    encode("Copper", &mut copper_name).unwrap();
+    assert_eq!(copper, copper_name);
+
+    let mut retired = Vec::new();
+    encode("CpuCopperIrq", &mut retired).unwrap();
+    assert_eq!(
+        decode::<BeamWriteSource>(&retired).unwrap(),
+        BeamWriteSource::Cpu
+    );
+}
+
+#[test]
+fn palette_written_in_a_copper_interrupt_is_not_replayed_into_later_frames() {
+    // Denise holds one colour table; a COLORxx write lasts until the next
+    // write to that entry, in any frame. A palette a program loads once
+    // just after a Copper interrupt near the display bottom (Planet
+    // Rocklobster's spacecut part setting up its colours) must not come
+    // back in later frames: once a top-of-frame write has replaced it, a
+    // frame with no palette writes of its own shows the replacement on
+    // every line. Issue #1039: such a frame was split at the old
+    // interrupt's line.
     let mut bus = empty_bus();
 
-    bus.beam_top_palette.write_ocs(0, 0x0111);
-    bus.begin_new_beam_frame();
-    bus.beam_top_palette.write_ocs(0, 0x0333);
-    bus.capture_current_frame_display_start();
-    bus.beam_top_palette.write_ocs(0, 0x0555);
-    bus.beam_bottom_palette.write_ocs(0, 0x0222);
-    bus.beam_bottom_palette_valid = true;
+    // Frame 1: the handler acknowledges COPER at the bottom of the display
+    // and the CPU then loads all sixteen colours.
+    bus.agnus.vpos = 0xD4;
+    bus.agnus.hpos = 0x10;
+    bus.delivered_irq_pending = INT_COPER;
+    assert!(!bus.custom_write(0x09C, 2, INT_COPER as u64));
+    for idx in 0..16u64 {
+        let colour = if idx == 0 { 0x0F00 } else { 0x0100 + idx };
+        assert!(!bus.custom_write(0x180 + idx * 2, 2, colour));
+    }
     bus.begin_new_beam_frame();
 
-    bus.beam_top_palette.write_ocs(0, 0x0777);
-    bus.beam_bottom_palette.write_ocs(0, 0x0444);
-    let (top, bottom, valid) = bus.frame_palette_split();
+    // Frame 2: COLOR00 is rewritten in the vertical blank.
+    bus.agnus.vpos = 5;
+    bus.agnus.hpos = 0x10;
+    assert!(!bus.custom_write(0x180, 2, 0x000F));
+    bus.begin_new_beam_frame();
 
-    assert_eq!(top[0], 0x0333);
-    assert_eq!(bottom[0], 0x0222);
-    assert!(valid);
+    // Frame 3: no palette writes at all.
+    bus.begin_new_beam_frame();
+    assert!(bus
+        .frame_render_events()
+        .iter()
+        .all(|event| !matches!(event.offset & 0x01FE, 0x180..=0x1BE)));
+
+    let mut fb = vec![0u32; FB_PIXELS];
+    bitplane::render_from_input(&bitplane::RenderInput::from_bus(&bus), &mut fb);
+
+    // Reference: a machine whose COLOR00 was only ever frame 2's value.
+    let mut reference = empty_bus();
+    assert!(!reference.custom_write(0x180, 2, 0x000F));
+    reference.begin_new_beam_frame();
+    reference.begin_new_beam_frame();
+    let mut expected = vec![0u32; FB_PIXELS];
+    bitplane::render_from_input(&bitplane::RenderInput::from_bus(&reference), &mut expected);
+    assert!(
+        expected.iter().all(|&px| px == expected[0]),
+        "the reference frame is one colour"
+    );
+    assert!(
+        fb == expected,
+        "frame 3 must show frame 2's COLOR00 on every line"
+    );
+}
+
+#[test]
+fn cpu_palette_write_landing_past_the_field_end_shows_from_the_next_field() {
+    // A COLORxx write reaches Denise's palette output four colour clocks
+    // after the chip-bus slot that carried it. A CPU write granted three
+    // slots before the field ends is applied while the beam is still in
+    // that field, but it takes effect on the next field's first line: the
+    // ending field keeps the colour it had, and the next field opens with
+    // the new one.
+    fn solid(colour: u64) -> Vec<u32> {
+        let mut reference = empty_bus();
+        assert!(!reference.custom_write(0x180, 2, colour));
+        reference.begin_new_beam_frame();
+        reference.begin_new_beam_frame();
+        let mut fb = vec![0u32; FB_PIXELS];
+        bitplane::render_from_input(&bitplane::RenderInput::from_bus(&reference), &mut fb);
+        assert!(fb.iter().all(|&px| px == fb[0]), "reference is one colour");
+        fb
+    }
+    let (green, blue) = (0x00F0, 0x000F);
+    let mut bus = empty_bus();
+    assert!(!bus.custom_write(0x180, 2, 0x0F00));
+    bus.begin_new_beam_frame();
+
+    // Field 1: green in the vertical blank, blue from the field's last
+    // slots, the write applied after the bus cycle's tail.
+    bus.agnus.vpos = 5;
+    bus.agnus.hpos = 0x10;
+    assert!(!bus.custom_write(0x180, 2, green));
+    let last_line = bus.agnus.current_frame_lines() - 1;
+    bus.agnus.vpos = last_line;
+    let line_cck = bus.agnus.current_line_cck();
+    bus.cpu_custom_access_slot = Some((last_line, line_cck - 3));
+    bus.agnus.hpos = line_cck - 1;
+    assert!(!bus.custom_write(0x180, 2, blue));
+    bus.cpu_custom_access_slot = None;
+    bus.begin_new_beam_frame();
+
+    let mut field1 = vec![0u32; FB_PIXELS];
+    bitplane::render_from_input(&bitplane::RenderInput::from_bus(&bus), &mut field1);
+    assert!(
+        field1 == solid(green),
+        "the field that carried the write shows the colour it had"
+    );
+    let opening = bus
+        .current_frame_render_events
+        .first()
+        .expect("the held write opens the next field's journal");
+    assert_eq!(
+        (opening.vpos, opening.hpos, opening.value),
+        (0, 1, blue as u16)
+    );
+
+    // Field 2 writes no colours of its own.
+    bus.begin_new_beam_frame();
+    let mut field2 = vec![0u32; FB_PIXELS];
+    bitplane::render_from_input(&bitplane::RenderInput::from_bus(&bus), &mut field2);
+    assert!(
+        field2 == solid(blue),
+        "the next field opens with the new colour"
+    );
 }
 
 #[test]
@@ -5526,6 +6204,55 @@ fn wide_fmode_ddfstrt_write_behind_beam_skips_the_line_for_every_plane() {
             bus.display_dma_bplpt[plane],
             0x1000 + plane as u32 * 0x0100 + 48,
             "plane {} pointer advanced one row",
+            plane + 1
+        );
+    }
+}
+
+#[test]
+fn wide_fmode_ddfstop_rewrite_after_the_run_stopped_does_not_restart_it() {
+    // A stopped run is over for the line: only a DDFSTRT match starts one,
+    // and this line's match has passed. Rewriting DDFSTOP afterwards -- to
+    // $00, below DDFSTRT, which on a fresh line leaves the run going to the
+    // hard stop -- must not restart fetching from the write and apply the
+    // modulo a second time. $38/$58 is two 64-bit gulps: 8 words a plane.
+    let mut bus = wide_fmode_seven_plane_bus(0x00);
+    bus.denise.ddfstrt = 0x0038;
+    bus.denise.ddfstop = 0x0058;
+    bus.advance_chipset(0x96);
+    assert!(!bus.write_custom_word_from(0x094, 0x0000, BeamWriteSource::Cpu));
+    bus.advance_chipset(0x00E3 - 0x96);
+
+    let row = bus.frame_captured_bitplane_rows()[0].as_ref().unwrap();
+    assert_eq!(row.words_per_row, 8);
+    for plane in 0..7 {
+        assert_eq!(
+            bus.display_dma_bplpt[plane],
+            0x1000 + plane as u32 * 0x0100 + 16,
+            "plane {} pointer advanced one 8-word row",
+            plane + 1
+        );
+    }
+}
+
+#[test]
+fn wide_fmode_ddfstop_rewrite_before_the_stop_fires_takes_effect() {
+    // The mirror case: written while the $58 stop is still pending, the new
+    // $00 is below DDFSTRT and can never fire, so the run continues to the
+    // hard stop -- six gulps, 24 words a plane -- as on a line that started
+    // with that pair.
+    let mut bus = wide_fmode_seven_plane_bus(0x00);
+    bus.denise.ddfstrt = 0x0038;
+    bus.denise.ddfstop = 0x0058;
+    bus.advance_chipset(0x40);
+    assert!(!bus.write_custom_word_from(0x094, 0x0000, BeamWriteSource::Cpu));
+    bus.advance_chipset(0x00E3 - 0x40);
+
+    for plane in 0..7 {
+        assert_eq!(
+            bus.display_dma_bplpt[plane],
+            0x1000 + plane as u32 * 0x0100 + 48,
+            "plane {} pointer advanced one 24-word row",
             plane + 1
         );
     }
@@ -5895,6 +6622,165 @@ fn bitplane_dma_capture_maps_early_vertical_overscan_to_first_framebuffer_row() 
     assert_eq!(bus.display_dma_bplpt[0], 0x0102);
 }
 
+/// A display window opened in vertical blank (DIWSTRT.V = 1) with BPLEN left
+/// on across the frame wrap, the Copper dropping BPLEN and reloading the
+/// bitplane pointers on line 25, then raising BPLEN again on line 26.
+/// Regression example: the Copper list of Krypton Force's 6 Days credits
+/// screen (issue #1051). Leaves the frame-start registers in the render base
+/// and the line 25/26 writes journaled, with the beam on line 26.
+fn vblank_window_bitplane_reload_frame(bus: &mut Bus, reload: u32) {
+    bus.current_frame_visible_start_vpos = RENDER_MIN_OVERSCAN_START_VPOS;
+    bus.refresh_frame_geometry_visible_start();
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_BPLEN;
+    bus.denise.diwstrt = 0x0181;
+    bus.denise.diwstop = 0x37D1;
+    bus.denise.ddfstrt = 0x0038;
+    bus.denise.ddfstop = 0x00D0;
+    bus.denise.bplcon0 = 0x1000;
+    bus.denise.palette.write_ocs(0, 0x0000);
+    bus.denise.palette.write_ocs(1, 0x0F00);
+    bus.denise.bplpt[0] = 0x8000;
+    bus.display_dma_bplpt[0] = 0x8000;
+    bus.current_frame_render_base = bus.capture_render_snapshot();
+
+    bus.agnus.vpos = 25;
+    bus.agnus.hpos = 0x04;
+    bus.write_custom_word_from(0x096, 0x0100, BeamWriteSource::Copper);
+    bus.agnus.hpos = 0x10;
+    bus.write_custom_word_from(0x0E0, (reload >> 16) as u16, BeamWriteSource::Copper);
+    bus.agnus.hpos = 0x12;
+    bus.write_custom_word_from(0x0E2, reload as u16, BeamWriteSource::Copper);
+    bus.agnus.vpos = 26;
+    bus.agnus.hpos = 0x04;
+    bus.write_custom_word_from(0x096, 0x8100, BeamWriteSource::Copper);
+}
+
+#[test]
+fn clipped_rows_advance_bitplane_dma_only_after_vblank_pointer_reload() {
+    // BPLxPT is one live counter: the 24 DMA lines before the line-25
+    // reload fetched from the old value and are discarded by it, so the
+    // first visible line (28) starts two rows (lines 26 and 27) past the
+    // reloaded address, not 26.
+    let mut bus = empty_bus();
+    vblank_window_bitplane_reload_frame(&mut bus, 0x2000);
+    bus.agnus.vpos = RENDER_MIN_OVERSCAN_START_VPOS;
+    bus.agnus.hpos = 0;
+
+    bus.capture_current_frame_display_start();
+
+    // DDFSTRT $38..DDFSTOP $D0 lores: 20 words a row, no modulo.
+    assert_eq!(bus.display_dma_bplpt[0], 0x2000 + 2 * 40);
+}
+
+#[test]
+fn clipped_rows_render_fallback_starts_after_vblank_pointer_reload() {
+    // The renderer's own pointer replay for rows the DMA capture did not
+    // record must agree: the first visible row shows bitmap row 2.
+    let mut bus = empty_bus();
+    write_chip_word(&mut bus, 0x2000 + 2 * 40, 0xFFFF);
+    vblank_window_bitplane_reload_frame(&mut bus, 0x2000);
+
+    let mut fb = vec![0; FB_PIXELS];
+    bitplane::render(&mut bus, &mut fb);
+
+    assert_eq!(fb[STANDARD_VISIBLE_X0 + 10], rgb12_to_rgba8(0x0F00));
+    assert_eq!(
+        fb[FB_WIDTH + STANDARD_VISIBLE_X0 + 10],
+        rgb12_to_rgba8(0x0000)
+    );
+}
+
+/// One-plane OCS lores frame whose display window opens on line 26, two
+/// lines above the captured canvas, so lines 26 and 27 fetch unrecorded.
+/// The frame starts with BPL1PT at $8000; each test journals its own
+/// line-27 writes on top.
+fn clipped_line_one_plane_frame(bus: &mut Bus, ddfstrt: u16, ddfstop: u16) {
+    bus.current_frame_visible_start_vpos = RENDER_MIN_OVERSCAN_START_VPOS;
+    bus.refresh_frame_geometry_visible_start();
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_BPLEN;
+    bus.denise.diwstrt = 0x1A81;
+    bus.denise.diwstop = 0x37D1;
+    bus.denise.ddfstrt = ddfstrt;
+    bus.denise.ddfstop = ddfstop;
+    bus.denise.bplcon0 = 0x1000;
+    bus.denise.palette.write_ocs(0, 0x0000);
+    bus.denise.palette.write_ocs(1, 0x0F00);
+    bus.denise.bplpt[0] = 0x8000;
+    bus.display_dma_bplpt[0] = 0x8000;
+    bus.current_frame_render_base = bus.capture_render_snapshot();
+}
+
+fn write_at_beam(bus: &mut Bus, vpos: u32, hpos: u32, offset: u16, value: u16) {
+    bus.agnus.vpos = vpos;
+    bus.agnus.hpos = hpos;
+    bus.write_custom_word_from(offset, value, BeamWriteSource::Copper);
+}
+
+/// Bitplane pointer for the first captured line after the clipped span, as
+/// the DMA capture and the renderer's fallback each reconstruct it. The
+/// renderer's is read back from the plane-1 word it fetches: `marker` is
+/// the address expected, holding $FFFF in otherwise empty chip RAM.
+fn clipped_line_first_visible_pointer(bus: &mut Bus, marker: u32) -> (u32, bool) {
+    write_chip_word(bus, marker as usize, 0xFFFF);
+    let mut fb = vec![0; FB_PIXELS];
+    bitplane::render(bus, &mut fb);
+    let rendered = fb[STANDARD_VISIBLE_X0 + 10] == rgb12_to_rgba8(0x0F00);
+    bus.agnus.vpos = RENDER_MIN_OVERSCAN_START_VPOS;
+    bus.agnus.hpos = 0;
+    bus.capture_current_frame_display_start();
+    (bus.display_dma_bplpt[0], rendered)
+}
+
+#[test]
+fn clipped_rows_land_pointer_write_before_plane_slot_ahead_of_the_row() {
+    // DDF $38 lores puts BPL1's first fetch at $3F (the eighth slot of the
+    // unit), so a BPL1PTL write at $3A, past DDFSTRT, still lands ahead of
+    // all 20 of the line's fetches.
+    let mut bus = empty_bus();
+    clipped_line_one_plane_frame(&mut bus, 0x0038, 0x00D0);
+    write_at_beam(&mut bus, 27, 0x10, 0x0E0, 0x0000);
+    write_at_beam(&mut bus, 27, 0x3A, 0x0E2, 0x2000);
+
+    assert_eq!(
+        clipped_line_first_visible_pointer(&mut bus, 0x2000 + 40),
+        (0x2000 + 40, true)
+    );
+}
+
+#[test]
+fn clipped_rows_land_pointer_write_between_fetch_slots_mid_row() {
+    // A BPL1PTL write at $80 follows BPL1's fetches at $3F..$7F (nine
+    // words) and precedes the remaining eleven, which continue from it.
+    let mut bus = empty_bus();
+    clipped_line_one_plane_frame(&mut bus, 0x0038, 0x00D0);
+    write_at_beam(&mut bus, 27, 0x10, 0x0E0, 0x0000);
+    write_at_beam(&mut bus, 27, 0x80, 0x0E2, 0x2000);
+
+    assert_eq!(
+        clipped_line_first_visible_pointer(&mut bus, 0x2000 + 22),
+        (0x2000 + 22, true)
+    );
+}
+
+#[test]
+fn clipped_rows_fetch_with_the_ddf_window_active_on_their_line() {
+    // Line 27 runs DDF $58..$60, so the pointer reload at $4A lands ahead
+    // of its two fetches. The rewrite to $38..$40 after that run governs
+    // only later lines; taking it for line 27 would put the reload after
+    // the line's fetches.
+    let mut bus = empty_bus();
+    clipped_line_one_plane_frame(&mut bus, 0x0058, 0x0060);
+    write_at_beam(&mut bus, 27, 0x48, 0x0E0, 0x0000);
+    write_at_beam(&mut bus, 27, 0x4A, 0x0E2, 0x2000);
+    write_at_beam(&mut bus, 27, 0x70, 0x092, 0x0038);
+    write_at_beam(&mut bus, 27, 0x72, 0x094, 0x0040);
+
+    assert_eq!(
+        clipped_line_first_visible_pointer(&mut bus, 0x2000 + 4),
+        (0x2000 + 4, true)
+    );
+}
+
 #[test]
 fn ecs_diwstrt_current_line_write_starts_live_bitplane_dma() {
     let mut bus = empty_bus();
@@ -6127,7 +7013,7 @@ fn bitplane_dma_sets_sprite_display_enable_at_display_window_start() {
 }
 
 #[test]
-fn late_bitplane_fetch_does_not_delay_sprite_display_inside_diw() {
+fn late_bitplane_fetch_records_coarse_display_enable_at_diw_start() {
     let mut bus = empty_bus();
     bus.agnus.dmacon = DMACON_DMAEN | DMACON_BPLEN;
     bus.agnus.vpos = RENDER_VISIBLE_START_VPOS;
@@ -7579,6 +8465,7 @@ fn same_line_bplcon2_priority_change_reveals_later_sprite_pixels() {
         sprite: 0,
         hstart: RENDER_DIW_HSTART_FB0 + 34 - SPRITE_OUTPUT_DELAY_LORES,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: RENDER_VISIBLE_START_VPOS as i32,
         data: 0xFFFF,
         datb: 0,
@@ -7617,6 +8504,7 @@ fn same_line_bplcon3_spres_narrows_later_sprite_pixels() {
         sprite: 0,
         hstart: RENDER_DIW_HSTART_FB0 + 34 - SPRITE_OUTPUT_DELAY_LORES,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: RENDER_VISIBLE_START_VPOS as i32,
         data: 0x0100,
         datb: 0,
@@ -7748,6 +8636,176 @@ fn lowres_fallback_fetches_ignore_pointer_writes_after_plane_slot() {
     bitplane::render(&mut bus, &mut fb);
 
     assert_eq!(fb[0], rgb12_to_rgba8(0x0000));
+}
+
+/// SPRxCTL bit 6 (SV9) and bit 5 (EV9) are the tenth bits of a sprite's
+/// vertical start and stop on an ECS Agnus or Alice, so a channel can be
+/// placed below line 511 of a tall programmable scan. Sprite DMA then
+/// fetches its data on those lines and nowhere 512 lines above them. OCS
+/// compares nine bits and ignores the two CTL bits.
+#[test]
+fn sprite_dma_compares_ten_vertical_bits_on_ecs_agnus() {
+    // VSTART $210, VSTOP $212, HSTART $83, with SV9 and EV9 set.
+    let (pos, ctl) = (0x1041u16, 0x1261u16);
+    for revision in [AgnusRevision::Ecs8372Rev4, AgnusRevision::AgaAlice] {
+        let mut bus = empty_bus();
+        bus.set_agnus_revision(revision);
+        bus.agnus.write_vtotal(0x270);
+        bus.agnus.write_beamcon0(BEAMCON0_PAL | BEAMCON0_VARBEAMEN);
+        let sprite_ptr = 0x0100usize;
+        write_chip_word(&mut bus, sprite_ptr, pos);
+        write_chip_word(&mut bus, sprite_ptr + 2, ctl);
+        write_chip_word(&mut bus, sprite_ptr + 4, 0x1111);
+        write_chip_word(&mut bus, sprite_ptr + 6, 0x2222);
+        write_chip_word(&mut bus, sprite_ptr + 8, 0x3333);
+        write_chip_word(&mut bus, sprite_ptr + 10, 0x4444);
+        write_chip_word(&mut bus, sprite_ptr + 12, 0);
+        write_chip_word(&mut bus, sprite_ptr + 14, 0);
+        bus.agnus.dmacon = DMACON_DMAEN | DMACON_SPREN;
+        bus.denise.sprpt[0] = sprite_ptr as u32;
+        bus.display_dma_sprpt[0] = sprite_ptr as u32;
+
+        sprite_fetch_control_words_at_reset_line(&mut bus);
+        let state = bus.display_dma_sprite_state[0];
+        assert_eq!((state.vstrt, state.vstop), (0x210, 0x212), "{revision:?}");
+
+        // Nothing on the lines the low nine bits alone would select...
+        assert!(
+            bus.captured_sprite_line_at(0, 0x110).is_none(),
+            "{revision:?}"
+        );
+        assert!(
+            bus.captured_sprite_line_at(0, 0x20F).is_none(),
+            "{revision:?}"
+        );
+        // ...and the two data lines where the ten-bit compare puts them.
+        let first = bus
+            .captured_sprite_line_at(0, 0x210)
+            .expect("line $210 fetches data");
+        assert_eq!(
+            (first.beam_y, first.data, first.datb),
+            (0x210, 0x1111, 0x2222)
+        );
+        let second = bus
+            .captured_sprite_line_at(0, 0x211)
+            .expect("line $211 fetches data");
+        assert_eq!(
+            (second.beam_y, second.data, second.datb),
+            (0x211, 0x3333, 0x4444)
+        );
+        // The stop line fetches the next control words instead of data.
+        assert!(
+            bus.captured_sprite_line_at(0, 0x212).is_none(),
+            "{revision:?}"
+        );
+        assert_eq!(bus.display_dma_sprpt[0], sprite_ptr as u32 + 16);
+    }
+
+    let mut ocs = empty_bus();
+    ocs.poke_display_sprite_control_at(0, pos, SpriteControlRegisterWrite::Pos, 0);
+    ocs.poke_display_sprite_control_at(0, ctl, SpriteControlRegisterWrite::Ctl, 0);
+    let state = ocs.display_dma_sprite_state[0];
+    assert_eq!((state.vstrt, state.vstop), (0x010, 0x012));
+}
+
+/// The vertical blank's last line (PAL $19, NTSC $14) fetches each
+/// channel's first control words, but the sprite comparators still treat it
+/// as blank: a VSTART naming that line matches neither when the fetched CTL
+/// lands nor at a later line start, so the channel fetches no data and its
+/// pointer stays on the next control-word pair until VSTOP matches. The
+/// next line is the first a sprite can display. A garbage sprite list whose
+/// first pair started the channel there instead walked SPRxPT a whole field
+/// of data further, and a later DMA switch-off left it armed as a
+/// full-height bar (A.S.S. by Essence, issue 1059).
+#[test]
+fn sprite_vstart_on_the_vertical_blank_last_line_never_starts_dma() {
+    for (standard, blank_last) in [(VideoStandard::Pal, 0x19u16), (VideoStandard::Ntsc, 0x14)] {
+        // VSTART on the reset line: idle until VSTOP refetches the list.
+        let mut bus = empty_bus();
+        bus.set_video_standard(standard);
+        let sprite_ptr = 0x0100usize;
+        let (pos, ctl) = sprite_control_words(blank_last, 0x40, 0x0083);
+        let (next_pos, next_ctl) = sprite_control_words(0x60, 0x61, 0x0090);
+        write_chip_word(&mut bus, sprite_ptr, pos);
+        write_chip_word(&mut bus, sprite_ptr + 2, ctl);
+        write_chip_word(&mut bus, sprite_ptr + 4, next_pos);
+        write_chip_word(&mut bus, sprite_ptr + 6, next_ctl);
+        bus.agnus.dmacon = DMACON_DMAEN | DMACON_SPREN;
+        bus.denise.sprpt[0] = sprite_ptr as u32;
+        bus.display_dma_sprpt[0] = sprite_ptr as u32;
+
+        for sprite in 0..8 {
+            let _ = bus.captured_sprite_line_at(sprite, u32::from(blank_last));
+        }
+        let state = bus.display_dma_sprite_state[0];
+        assert_eq!(
+            (state.vstrt, state.vstop, state.dma_enabled),
+            (i32::from(blank_last), 0x40, false),
+            "{standard:?}: the reset line's CTL fetch must not start DMA"
+        );
+        for line in u32::from(blank_last) + 1..0x40 {
+            assert!(
+                bus.captured_sprite_line_at(0, line).is_none(),
+                "{standard:?}: no data on line {line:#x}"
+            );
+        }
+        assert_eq!(
+            bus.display_dma_sprpt[0],
+            sprite_ptr as u32 + 4,
+            "{standard:?}"
+        );
+        // VSTOP still matches outside the blank and loads the next pair.
+        assert!(bus.captured_sprite_line_at(0, 0x40).is_none());
+        let state = bus.display_dma_sprite_state[0];
+        assert_eq!((state.vstrt, state.vstop), (0x60, 0x61), "{standard:?}");
+        assert_eq!(
+            bus.display_dma_sprpt[0],
+            sprite_ptr as u32 + 8,
+            "{standard:?}"
+        );
+
+        // The line after the blank is the first one a sprite displays.
+        let mut bus = empty_bus();
+        bus.set_video_standard(standard);
+        let (pos, ctl) = sprite_control_words(blank_last + 1, blank_last + 2, 0x0083);
+        write_chip_word(&mut bus, sprite_ptr, pos);
+        write_chip_word(&mut bus, sprite_ptr + 2, ctl);
+        write_chip_word(&mut bus, sprite_ptr + 4, 0x1111);
+        write_chip_word(&mut bus, sprite_ptr + 6, 0x2222);
+        bus.agnus.dmacon = DMACON_DMAEN | DMACON_SPREN;
+        bus.denise.sprpt[0] = sprite_ptr as u32;
+        bus.display_dma_sprpt[0] = sprite_ptr as u32;
+        for sprite in 0..8 {
+            let _ = bus.captured_sprite_line_at(sprite, u32::from(blank_last));
+        }
+        let first = bus
+            .captured_sprite_line_at(0, u32::from(blank_last) + 1)
+            .expect("the first line after the blank displays");
+        assert_eq!((first.data, first.datb), (0x1111, 0x2222), "{standard:?}");
+
+        // A Copper or CPU write on the reset line is held off the same way.
+        let mut bus = empty_bus();
+        bus.set_video_standard(standard);
+        let (pos, ctl) = sprite_control_words(blank_last, 0x40, 0x0083);
+        let line = u32::from(blank_last);
+        bus.poke_display_sprite_control_at(0, ctl, SpriteControlRegisterWrite::Ctl, line);
+        bus.poke_display_sprite_control_at(0, pos, SpriteControlRegisterWrite::Pos, line);
+        assert!(
+            !bus.display_dma_sprite_state[0].dma_enabled,
+            "{standard:?}: a reset-line poke must not start DMA"
+        );
+    }
+}
+
+/// A SPRxPOS write after SPRxCTL keeps both CTL-supplied start bits
+/// (SV8 and SV9) and replaces only the low eight.
+#[test]
+fn sprite_pos_write_keeps_the_ctl_supplied_start_high_bits() {
+    let mut bus = empty_bus();
+    bus.set_agnus_revision(AgnusRevision::Ecs8372Rev4);
+    bus.poke_display_sprite_control_at(0, 0x0044, SpriteControlRegisterWrite::Ctl, 0);
+    bus.poke_display_sprite_control_at(0, 0x5A00, SpriteControlRegisterWrite::Pos, 0);
+    assert_eq!(bus.display_dma_sprite_state[0].vstrt, 0x35A);
 }
 
 #[test]
@@ -8348,8 +9406,8 @@ fn fmode_sscan2_sprite_dma_doubles_each_data_line() {
     bus.agnus.write_fmode(0x8000); // SSCAN2
 
     let sprite_ptr = 0x0100usize;
-    // First descriptor: 4 display lines backed by 2 data lines.
-    let (pos, ctl) = sprite_control_words(0x2C, 0x30, 0x0083);
+    // POS.SH10 opts this channel into doubling (four lines from two rows).
+    let (pos, ctl) = sprite_control_words(0x2C, 0x30, 0x0183);
     write_chip_word(&mut bus, sprite_ptr, pos);
     write_chip_word(&mut bus, sprite_ptr + 2, ctl);
     write_chip_word(&mut bus, sprite_ptr + 4, 0x1111);
@@ -8357,13 +9415,13 @@ fn fmode_sscan2_sprite_dma_doubles_each_data_line() {
     write_chip_word(&mut bus, sprite_ptr + 8, 0x3333);
     write_chip_word(&mut bus, sprite_ptr + 10, 0x4444);
     // Chained descriptor immediately after the two data lines.
-    let (pos2, ctl2) = sprite_control_words(0x32, 0x34, 0x0091);
+    let (pos2, ctl2) = sprite_control_words(0x33, 0x35, 0x0091);
     write_chip_word(&mut bus, sprite_ptr + 12, pos2);
     write_chip_word(&mut bus, sprite_ptr + 14, ctl2);
     write_chip_word(&mut bus, sprite_ptr + 16, 0x5555);
     write_chip_word(&mut bus, sprite_ptr + 18, 0x6666);
-    write_chip_word(&mut bus, sprite_ptr + 20, 0);
-    write_chip_word(&mut bus, sprite_ptr + 22, 0);
+    write_chip_word(&mut bus, sprite_ptr + 20, 0x7777);
+    write_chip_word(&mut bus, sprite_ptr + 22, 0x8888);
 
     bus.agnus.dmacon = DMACON_DMAEN | DMACON_SPREN;
     bus.denise.sprpt[0] = sprite_ptr as u32;
@@ -8371,10 +9429,16 @@ fn fmode_sscan2_sprite_dma_doubles_each_data_line() {
 
     // Control words load at the vertical-blank reset line.
     sprite_fetch_control_words_at_reset_line(&mut bus);
-    for vpos in 0x2C..=0x32u32 {
+    for vpos in 0x2C..=0x34u32 {
         bus.agnus.vpos = vpos;
         bus.agnus.hpos = SPRITE_DMA_SLOT1_HPOS[0] - 1;
         bus.advance_chipset(4);
+        if [0x2d, 0x2f, 0x34].contains(&vpos) {
+            assert_eq!(
+                bus.sprite_slot_active_at(SPRITE_DMA_SLOT1_HPOS[0]),
+                vpos == 0x34
+            );
+        }
     }
 
     let lines = bus.frame_captured_sprite_lines();
@@ -8389,7 +9453,8 @@ fn fmode_sscan2_sprite_dma_doubles_each_data_line() {
             (0x2D, 0x1111, 0x2222),
             (0x2E, 0x3333, 0x4444),
             (0x2F, 0x3333, 0x4444),
-            (0x32, 0x5555, 0x6666),
+            (0x33, 0x5555, 0x6666),
+            (0x34, 0x7777, 0x8888),
         ]
     );
 }
@@ -8404,6 +9469,7 @@ fn fmode_sscan2_masks_sprite_horizontal_comparator_high_bit() {
         sprite: 0,
         hstart: 0x165,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: 42,
         data: 0x8000,
         datb: 0,
@@ -8425,6 +9491,7 @@ fn sscan2_dma_matches_use_fmode_at_each_beam_position() {
         sprite: 4,
         hstart: 159,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: 42,
         data: 0x8000,
         datb: 0,
@@ -8476,6 +9543,7 @@ fn sscan2_live_collision_repeat_obeys_same_line_sprite_arming() {
         sprite: 4,
         hstart: 159,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: 42,
         data: 0x8000,
         datb: 0,
@@ -8551,6 +9619,336 @@ fn frame_geometry_latches_programmable_scan_at_frame_wrap() {
     assert_eq!(geometry.visible_lines, 569);
     assert_eq!(geometry.line_cck, 114);
     assert_eq!(geometry.frame_lines, 626);
+}
+
+/// One field of [`laced_dblpal_glass`]: its long-frame latch, line count,
+/// captured rows and presentation glass.
+#[derive(Debug)]
+struct LacedField {
+    long: bool,
+    frame_lines: u32,
+    rows: usize,
+    glass: Option<(i32, u32)>,
+}
+
+/// Run four fields of the AmigaOS DblPAL constellation, interlaced, with
+/// the given programmed vertical blank (VARVBEN when `vblank` is Some).
+fn laced_dblpal_glass(vblank: Option<(u16, u16)>) -> Vec<LacedField> {
+    use crate::chipset::agnus::{BEAMCON0_PAL, BEAMCON0_VARBEAMEN, BEAMCON0_VARVBEN};
+    const BEAMCON0_VARVSYEN: u16 = 1 << 9;
+
+    let mut bus = empty_bus();
+    bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+    bus.agnus.write_htotal(0x81);
+    bus.agnus.write_vtotal(0x23D);
+    bus.agnus.write_vsstrt(0x07);
+    bus.agnus.write_vsstop(0x0E);
+    let mut beamcon0 = BEAMCON0_PAL | BEAMCON0_VARBEAMEN | BEAMCON0_VARVSYEN;
+    if let Some((vbstrt, vbstop)) = vblank {
+        bus.agnus.write_vbstrt(vbstrt);
+        bus.agnus.write_vbstop(vbstop);
+        beamcon0 |= BEAMCON0_VARVBEN;
+    }
+    bus.agnus.write_beamcon0(beamcon0);
+    bus.denise.bplcon0 = 0x0004; // LACE
+
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        bus.begin_new_beam_frame();
+        let geometry = bus.current_frame_geometry;
+        assert!(geometry.programmable && geometry.lace);
+        seen.push(LacedField {
+            long: bus.agnus.lof,
+            frame_lines: geometry.frame_lines,
+            rows: geometry.visible_lines,
+            glass: bus.current_frame_presentation_v_window,
+        });
+    }
+    let long = seen.iter().filter(|field| field.long).count();
+    assert_eq!(long, 2, "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|field| field.frame_lines == if field.long { 0x23F } else { 0x23E }),
+        "{seen:?}"
+    );
+    seen
+}
+
+/// The long field of an interlaced programmable scan is one line longer
+/// than the short one. Both fields must still present the same number of
+/// glass rows, or the deinterlacer would see two different scans and stop
+/// weaving them into one picture.
+#[test]
+fn laced_programmable_fields_present_the_same_glass_rows() {
+    // The AmigaOS DblPAL blank: the captured field is the unblanked window,
+    // VBSTOP $16 to VBSTRT $23E (past the short field's end), and so is the
+    // glass, on both fields.
+    let seen = laced_dblpal_glass(Some((0x23E, 0x16)));
+    assert!(
+        seen.iter().all(|field| field.rows == 0x23E - 0x16),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|field| field.glass == Some((0, 0x23E - 0x16))),
+        "{seen:?}"
+    );
+
+    // An unblanked window that wraps through the frame top (VBSTRT $02
+    // before VBSTOP $20, the blank still enclosing the sync) takes in the
+    // long field's extra last line: the glass takes the long field's rows
+    // on both fields.
+    let seen = laced_dblpal_glass(Some((0x02, 0x20)));
+    let long_rows: usize = 0x23F - 0x20 + 0x02;
+    assert!(
+        seen.iter()
+            .all(|field| field.rows == if field.long { long_rows } else { long_rows - 1 }),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|field| field.glass == Some((0, long_rows as u32))),
+        "{seen:?}"
+    );
+
+    // A blank clear of the sync pulse is not the retrace interval: the
+    // glass stays anchored at the sync, the captured field placed below it.
+    let seen = laced_dblpal_glass(Some((0x10, 0x30)));
+    assert!(
+        seen.iter()
+            .all(|field| field.glass == Some((0x30 - 0x0E, 0x23E - 7))),
+        "{seen:?}"
+    );
+
+    // No programmed blank: the sync-anchored glass, 574 lines less the
+    // seven of vertical sync, for both fields.
+    let seen = laced_dblpal_glass(None);
+    assert!(
+        seen.iter()
+            .all(|field| field.glass == Some((-0x0E, 0x23E - 7))),
+        "{seen:?}"
+    );
+}
+
+/// A programmable scan's horizontal glass is its unblanked line when the
+/// picture takes a programmed blank enclosing the sync pulse, and the
+/// sync-to-sync line otherwise. The AmigaOS DblNTSC constellation: a
+/// 130-colour-clock line, sync $0B..$15 inside blank $01..$21, so the
+/// unblanked span runs from colour clock 33 to 131 -- 98 colour clocks,
+/// 392 framebuffer pixels from x = 8 (the capture starts at colour clock
+/// 31). A 640-pixel super-hires screen fills 80 of them; the sync-anchored
+/// line would give it 80 of 120.
+#[test]
+fn programmable_glass_spans_the_unblanked_line() {
+    use crate::chipset::agnus::{BEAMCON0_BLANKEN, BEAMCON0_VARBEAMEN, BEAMCON0_VARHSYEN};
+
+    let dblntsc = |hblank: (u16, u16), extblken: bool, varhsyen: bool| {
+        let mut bus = empty_bus();
+        bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+        bus.agnus.write_htotal(0x81);
+        bus.agnus.write_vtotal(0x1DD);
+        bus.agnus.write_hsstrt(0x0B);
+        bus.agnus.write_hsstop(0x15);
+        bus.agnus.write_hbstrt(hblank.0);
+        bus.agnus.write_hbstop(hblank.1);
+        let sync = if varhsyen { BEAMCON0_VARHSYEN } else { 0 };
+        bus.agnus
+            .write_beamcon0(BEAMCON0_VARBEAMEN | BEAMCON0_BLANKEN | sync);
+        bus.denise.bplcon0 = BPLCON0_ECSENA;
+        bus.denise.bplcon3 = if extblken { BPLCON3_EXTBLKEN } else { 0 };
+        bus.begin_new_beam_frame();
+        bus.begin_new_beam_frame();
+        assert!(bus.current_frame_geometry.programmable);
+        assert_eq!(bus.current_frame_geometry.line_cck, 130);
+        bus.current_frame_presentation_h_window
+    };
+
+    assert_eq!(dblntsc((0x01, 0x21), true, true), Some((8, 392)));
+    // A blank that starts after it stops wraps through the line start and
+    // leaves the span between unblanked: colour clocks 24..120.
+    assert_eq!(dblntsc((0x78, 0x18), true, true), Some((-28, 384)));
+    // The sync-anchored line, less the pulse's ten colour clocks, when the
+    // picture ignores the blank (no BPLCON3.EXTBLKEN)...
+    assert_eq!(dblntsc((0x01, 0x21), false, true), Some((-40, 480)));
+    // ...or the blank is not the retrace interval around the sync pulse:
+    // a slit in the picture, or one that leaves part of the pulse clear.
+    assert_eq!(dblntsc((0x60, 0x61), true, true), Some((-40, 480)));
+    assert_eq!(dblntsc((0x78, 0x0E), true, true), Some((-40, 480)));
+    // No programmed sync: neither window, the whole line maps time-linearly.
+    assert_eq!(dblntsc((0x01, 0x21), true, false), None);
+}
+
+/// A DblNTSC scan (HTOTAL $81, VTOTAL $1DD) with a programmed sync pulse
+/// at colour clocks $0B..$15 and a blank $01..$21 around it, the blank
+/// reaching the picture (ECSENA and EXTBLKEN), run on to the first frame
+/// latched as programmable. Its glass is the unblanked span (8, 392) when a
+/// frame's retraces run under the blank and the sync-anchored line
+/// (-40, 480) otherwise.
+fn programmable_blank_glass_bus() -> Bus {
+    use crate::chipset::agnus::{BEAMCON0_BLANKEN, BEAMCON0_VARBEAMEN, BEAMCON0_VARHSYEN};
+    let mut bus = empty_bus();
+    bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+    bus.agnus.write_htotal(0x81);
+    bus.agnus.write_vtotal(0x1DD);
+    bus.agnus.write_hsstrt(0x0B);
+    bus.agnus.write_hsstop(0x15);
+    bus.agnus.write_hbstrt(0x01);
+    bus.agnus.write_hbstop(0x21);
+    bus.agnus
+        .write_beamcon0(BEAMCON0_VARBEAMEN | BEAMCON0_BLANKEN | BEAMCON0_VARHSYEN);
+    bus.denise.bplcon0 = BPLCON0_ECSENA;
+    bus.denise.bplcon3 = BPLCON3_EXTBLKEN;
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    assert!(bus.current_frame_geometry.programmable);
+    bus
+}
+
+const PROGRAMMABLE_BLANK_GLASS: Option<(i32, u32)> = Some((8, 392));
+const PROGRAMMABLE_SYNC_GLASS: Option<(i32, u32)> = Some((-40, 480));
+/// BPLCON3 as a Copper list selecting AGA palette bank 7 writes it: bank 7
+/// and border blank, EXTBLKEN clear.
+const BPLCON3_BANK7_BRDRBLNK: u16 = 0xE020;
+
+/// Step the beam a colour clock at a time to horizontal position `hpos`.
+fn step_programmable_blank_glass_to_hpos(bus: &mut Bus, hpos: u32) {
+    while bus.agnus.hpos != hpos {
+        bus.advance_chipset(1);
+    }
+}
+
+/// Step the beam to the next frame wrap, stopping at its first colour clock.
+fn run_to_programmable_blank_glass_wrap(bus: &mut Bus) {
+    let frames = bus.emulated_frames;
+    while bus.emulated_frames == frames {
+        bus.advance_chipset(1);
+    }
+    assert_eq!((bus.agnus.vpos, bus.agnus.hpos), (0, 0));
+}
+
+/// The picture's programmed blank counts for the glass on any line of the
+/// frame, not only at the wrap. An AGA Copper list that selects a palette
+/// bank writes the whole of BPLCON3, so a menu setting colour 255 on each
+/// text line clears EXTBLKEN from there to the end of the frame. The lines
+/// above still retraced under the blank, so the DblNTSC glass stays the
+/// unblanked span; a whole frame without the blank brings back the
+/// sync-anchored line.
+#[test]
+fn programmable_glass_keeps_a_blank_cleared_partway_down_the_frame() {
+    let mut bus = programmable_blank_glass_bus();
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_BLANK_GLASS);
+
+    bus.advance_chipset(20 * 130);
+    bus.denise.bplcon3 = BPLCON3_BANK7_BRDRBLNK;
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_BLANK_GLASS);
+
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_SYNC_GLASS);
+}
+
+/// Each completed field presents the glass its own retraces set, not the
+/// one the field before it left: fields that alternate between taking the
+/// blank and not present the unblanked span and the sync-anchored line in
+/// step with them.
+#[test]
+fn programmable_glass_belongs_to_the_field_that_took_the_blank() {
+    let mut bus = programmable_blank_glass_bus();
+    for blanked in [true, false, true, false] {
+        bus.denise.bplcon3 = if blanked {
+            BPLCON3_EXTBLKEN
+        } else {
+            BPLCON3_BANK7_BRDRBLNK
+        };
+        run_to_programmable_blank_glass_wrap(&mut bus);
+        let expected = if blanked {
+            PROGRAMMABLE_BLANK_GLASS
+        } else {
+            PROGRAMMABLE_SYNC_GLASS
+        };
+        assert_eq!(bus.frame_presentation_h_window(), expected);
+    }
+}
+
+/// The glass samples the blank where the retrace runs, at the programmed
+/// sync pulse, not where the line counter rolls over. EXTBLKEN set late in
+/// each line and cleared again as the next begins never covers a retrace;
+/// set as each line begins and cleared past the sync it covers every one.
+#[test]
+fn programmable_glass_samples_the_blank_at_the_retrace() {
+    let mut bus = programmable_blank_glass_bus();
+    bus.denise.bplcon3 = BPLCON3_BANK7_BRDRBLNK;
+    run_to_programmable_blank_glass_wrap(&mut bus);
+
+    for _ in 0..2 {
+        let frames = bus.emulated_frames;
+        while bus.emulated_frames == frames {
+            step_programmable_blank_glass_to_hpos(&mut bus, 112);
+            bus.denise.bplcon3 = BPLCON3_EXTBLKEN;
+            step_programmable_blank_glass_to_hpos(&mut bus, 0);
+            bus.denise.bplcon3 = BPLCON3_BANK7_BRDRBLNK;
+        }
+        assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_SYNC_GLASS);
+    }
+
+    for _ in 0..2 {
+        let frames = bus.emulated_frames;
+        while bus.emulated_frames == frames {
+            bus.denise.bplcon3 = BPLCON3_EXTBLKEN;
+            step_programmable_blank_glass_to_hpos(&mut bus, 40);
+            bus.denise.bplcon3 = BPLCON3_BANK7_BRDRBLNK;
+            step_programmable_blank_glass_to_hpos(&mut bus, 0);
+        }
+        assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_BLANK_GLASS);
+    }
+}
+
+/// A blank programmed away from the sync pulse later in the frame is a
+/// slit in the picture: it neither replaces the retrace blank the frame's
+/// earlier lines took nor, as the live blank, hides that one.
+#[test]
+fn programmable_glass_keeps_the_retrace_blank_over_a_later_slit() {
+    let mut bus = programmable_blank_glass_bus();
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    bus.advance_chipset(20 * 130);
+    bus.agnus.write_hbstrt(0x60);
+    bus.agnus.write_hbstop(0x68);
+    bus.advance_chipset(20 * 130);
+    assert_eq!(
+        bus.compute_presentation_h_window(),
+        PROGRAMMABLE_BLANK_GLASS
+    );
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_BLANK_GLASS);
+
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_SYNC_GLASS);
+}
+
+/// The glass's blank history is emulated state, so a state taken at the
+/// wrap rebuilds the window the uninterrupted run holds for the field
+/// starting there, and the field after the load presents the blank its
+/// first lines took although EXTBLKEN is clear at every wrap.
+#[test]
+fn programmable_glass_rebuilds_at_a_state_load_on_the_wrap() {
+    let mut bus = programmable_blank_glass_bus();
+    for _ in 0..2 {
+        bus.denise.bplcon3 = BPLCON3_EXTBLKEN;
+        bus.advance_chipset(20 * 130);
+        bus.denise.bplcon3 = BPLCON3_BANK7_BRDRBLNK;
+        run_to_programmable_blank_glass_wrap(&mut bus);
+        assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_BLANK_GLASS);
+    }
+
+    let in_progress = bus.current_frame_presentation_h_window;
+    bus.reset_transient_video_after_state_load();
+    assert_eq!(bus.current_frame_presentation_h_window, in_progress);
+
+    bus.denise.bplcon3 = BPLCON3_EXTBLKEN;
+    bus.advance_chipset(20 * 130);
+    bus.denise.bplcon3 = BPLCON3_BANK7_BRDRBLNK;
+    run_to_programmable_blank_glass_wrap(&mut bus);
+    assert_eq!(bus.frame_presentation_h_window(), PROGRAMMABLE_BLANK_GLASS);
 }
 
 /// The renderer draws the frame that just completed. If the next frame
@@ -8883,6 +10281,7 @@ fn state_load_resets_transient_video_latches() {
         sprite: 0,
         hstart: 0x80,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: 0x2C,
         data: 0x1111,
         datb: 0x2222,
@@ -8898,6 +10297,7 @@ fn state_load_resets_transient_video_latches() {
         last_line: Some(DisplaySpriteLineData {
             hstart: 0x80,
             hsub_70ns: false,
+            hsub_35ns: false,
             data: 0x1111,
             datb: 0x2222,
             data_ext: [0; 3],
@@ -8955,6 +10355,7 @@ fn state_load_after_display_start_suppresses_partial_render_frame() {
         sprite: 0,
         hstart: 0x80,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: RENDER_VISIBLE_START_VPOS as i32 + 20,
         data: 0x1111,
         datb: 0x2222,
@@ -8984,6 +10385,7 @@ fn state_load_after_display_start_suppresses_partial_render_frame() {
         sprite: 1,
         hstart: 0x90,
         hsub_70ns: false,
+        hsub_35ns: false,
         beam_y: RENDER_VISIBLE_START_VPOS as i32 + 21,
         data: 0x3333,
         datb: 0x4444,
@@ -9724,10 +11126,10 @@ fn manual_sprite_data_writes_accumulate_live_sprite_sprite_clxdat() {
     bus.agnus.hpos = 0x34;
     bus.denise.diwstrt = 0x2C83;
     bus.denise.diwstop = 0x2DC1;
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
-    bus.denise.sprpos[2] = pos;
-    bus.denise.sprctl[2] = ctl;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
+    bus.denise.write_sprpos(2, pos);
+    bus.denise.write_sprctl(2, ctl);
     bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
     bus.current_frame_render_base = bus.capture_render_snapshot();
 
@@ -9748,10 +11150,10 @@ fn frame_end_completes_unread_live_sprite_sprite_clxdat() {
     bus.agnus.hpos = 0x34;
     bus.denise.diwstrt = 0x2C83;
     bus.denise.diwstop = 0x2DC1;
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
-    bus.denise.sprpos[2] = pos;
-    bus.denise.sprctl[2] = ctl;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
+    bus.denise.write_sprpos(2, pos);
+    bus.denise.write_sprctl(2, ctl);
     bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
     bus.current_frame_render_base = bus.capture_render_snapshot();
 
@@ -9772,12 +11174,12 @@ fn attached_manual_sprite_data_writes_accumulate_live_sprite_sprite_clxdat() {
     bus.agnus.hpos = 0x34;
     bus.denise.diwstrt = 0x2C83;
     bus.denise.diwstop = 0x2DC1;
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
-    bus.denise.sprpos[1] = pos;
-    bus.denise.sprctl[1] = ctl | 0x0080;
-    bus.denise.sprpos[2] = pos;
-    bus.denise.sprctl[2] = ctl;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
+    bus.denise.write_sprpos(1, pos);
+    bus.denise.write_sprctl(1, ctl | 0x0080);
+    bus.denise.write_sprpos(2, pos);
+    bus.denise.write_sprctl(2, ctl);
     bus.denise.clxcon = 1 << 12;
     bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
     bus.current_frame_render_base = bus.capture_render_snapshot();
@@ -9804,12 +11206,12 @@ fn attached_manual_sprite_odd_data_writes_accumulate_later_live_sprite_sprite_cl
     bus.agnus.hpos = 0x34;
     bus.denise.diwstrt = 0x2C83;
     bus.denise.diwstop = 0x2DC1;
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
-    bus.denise.sprpos[1] = pos;
-    bus.denise.sprctl[1] = ctl | 0x0080;
-    bus.denise.sprpos[2] = pos;
-    bus.denise.sprctl[2] = ctl;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
+    bus.denise.write_sprpos(1, pos);
+    bus.denise.write_sprctl(1, ctl | 0x0080);
+    bus.denise.write_sprpos(2, pos);
+    bus.denise.write_sprctl(2, ctl);
     bus.denise.clxcon = 1 << 12;
     bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
     bus.current_frame_render_base = bus.capture_render_snapshot();
@@ -9831,12 +11233,12 @@ fn attached_manual_sprite_odd_data_writes_accumulate_later_live_sprite_sprite_cl
 fn attached_manual_sprite_sources_preserve_even_intervals_outside_odd_attachment() {
     let mut bus = empty_bus();
     let (pos, ctl) = sprite_control_words(0x2C, 0x2D, 0x0083);
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
-    bus.denise.sprdata[0] = 0xA000;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
+    bus.denise.write_sprdata(0, 0xA000);
     bus.denise.spr_armed[0] = true;
-    bus.denise.sprpos[1] = pos;
-    bus.denise.sprctl[1] = ctl | 0x0080;
+    bus.denise.write_sprpos(1, pos);
+    bus.denise.write_sprctl(1, ctl | 0x0080);
     let frame_base = bus.capture_render_snapshot();
     let events = [BeamRegisterWrite {
         vpos: RENDER_VISIBLE_START_VPOS,
@@ -9847,7 +11249,7 @@ fn attached_manual_sprite_sources_preserve_even_intervals_outside_odd_attachment
     }];
 
     let event_index = BeamEventIndex::from_register_writes(&events);
-    let sources = live_manual_sprite_collision_sources(frame_base, &event_index, 0x2C, 0, 8);
+    let sources = live_manual_sprite_collision_sources(frame_base, &event_index, 0x2C, 0, 8, true);
 
     assert!(sources.iter().any(|source| {
         source.sprite == 0
@@ -9890,9 +11292,9 @@ fn manual_sprite_position_write_on_compare_boundary_preserves_live_source() {
     let second_hstart = 0x008E;
     let (first_pos, ctl) = sprite_control_words(0x2C, 0x2D, first_hstart);
     let (second_pos, _) = sprite_control_words(0x2C, 0x2D, second_hstart);
-    bus.denise.sprpos[0] = first_pos;
-    bus.denise.sprctl[0] = ctl;
-    bus.denise.sprdata[0] = 0xFFFF;
+    bus.denise.write_sprpos(0, first_pos);
+    bus.denise.write_sprctl(0, ctl);
+    bus.denise.write_sprdata(0, 0xFFFF);
     bus.denise.spr_armed[0] = true;
     let frame_base = bus.capture_render_snapshot();
     let boundary_hpos = u32::from(first_hstart / 2) + DENISE_HPOS_LAG_CCK;
@@ -9912,6 +11314,7 @@ fn manual_sprite_position_write_on_compare_boundary_preserves_live_source() {
         0x2C,
         first_base_x,
         first_base_x + 2,
+        true,
     );
 
     assert!(sources.iter().any(|source| {
@@ -9941,8 +11344,8 @@ fn manual_sprite_data_writes_accumulate_live_sprite_playfield_clxdat() {
     // still match (CLXCON_RESET's all-six-planes=1 never matches one plane ->
     // no collision on hardware).
     bus.denise.clxcon = 0x0FC1;
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
     bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
     bus.current_frame_render_base = bus.capture_render_snapshot();
     bus.current_frame_bitplane_rows[0] = Some(CapturedBitplaneRow {
@@ -9968,6 +11371,158 @@ fn manual_sprite_data_writes_accumulate_live_sprite_playfield_clxdat() {
     assert_eq!(bus.custom_read(0x00E, 2), 0x8000);
 }
 
+/// One lores bitplane row whose second pixel is set, on the framebuffer row
+/// of line $2C, with CLXCON matching bitplane 1 only.
+fn stage_one_plane_collision_row(bus: &mut Bus) {
+    bus.denise.diwstrt = 0x2C81;
+    bus.denise.diwstop = 0x2DC1;
+    bus.denise.ddfstrt = 0x0038;
+    bus.denise.ddfstop = 0x0038;
+    bus.denise.bplcon0 = 0x1000;
+    bus.denise.clxcon = 0x0FC1;
+    bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
+    bus.current_frame_bitplane_rows[0] = Some(CapturedBitplaneRow {
+        nplanes: 1,
+        words_per_row: 1,
+        fetch_origin_cck: None,
+        planes: [
+            vec![0x4000],
+            vec![0],
+            vec![0],
+            vec![0],
+            vec![0],
+            vec![0],
+            Vec::new(),
+            Vec::new(),
+        ],
+    });
+}
+
+#[test]
+fn latched_sprite_collides_in_a_frame_with_no_sprite_register_writes() {
+    let mut bus = empty_bus();
+    let (pos, ctl) = sprite_control_words_for_output(0x2C, 0x2D, 0x0082);
+    // Sprite DMA is off. The CPU positions sprite 0 and arms it with an
+    // SPR0DATA write, then leaves the sprite registers alone.
+    assert!(!bus.custom_write(0x140, 2, u64::from(pos)));
+    assert!(!bus.custom_write(0x142, 2, u64::from(ctl)));
+    assert!(!bus.custom_write(0x146, 2, 0x0000));
+    assert!(!bus.custom_write(0x144, 2, 0x8000));
+    assert!(bus.denise.spr_hw_armed[0]);
+
+    // A later frame: no sprite register is written in it, and Denise's
+    // display latch is still armed, so the sprite serializes on every
+    // line and still collides with the playfield.
+    bus.begin_new_beam_frame();
+    assert!(bus.current_frame_collision_sprite_events.is_empty());
+    let _ = bus.custom_read(0x00E, 2);
+    bus.current_frame_visible_start_vpos = 0x2C;
+    stage_one_plane_collision_row(&mut bus);
+    bus.agnus.vpos = 0x2C;
+    bus.agnus.hpos = 0x38;
+    advance_collision_fixture_observation(&mut bus, 6);
+
+    assert_eq!(bus.custom_read(0x00E, 2), 0x8022);
+    assert_eq!(bus.custom_read(0x00E, 2), 0x8000);
+}
+
+#[test]
+fn armed_sprite_collides_on_every_line_whatever_its_control_words_say() {
+    // Denise has no vertical comparator: VSTART/VSTOP only steer Agnus's
+    // sprite DMA. With sprite DMA off, a sprite armed by an SPRxDATA write
+    // whose control words describe an empty window (VSTART = VSTOP = 0)
+    // still serializes, and collides, on every line.
+    let (pos, ctl) = sprite_control_words_for_output(0, 0, 0x0082);
+    assert_eq!((pos >> 8, ctl >> 8, ctl & 0x0006), (0, 0, 0));
+    let arm = |bus: &mut Bus| {
+        assert!(!bus.custom_write(0x140, 2, u64::from(pos)));
+        assert!(!bus.custom_write(0x142, 2, u64::from(ctl)));
+        assert!(!bus.custom_write(0x146, 2, 0x0000));
+        assert!(!bus.custom_write(0x144, 2, 0x8000));
+    };
+    let observe = |bus: &mut Bus| {
+        let _ = bus.custom_read(0x00E, 2);
+        bus.current_frame_visible_start_vpos = 0x2C;
+        stage_one_plane_collision_row(bus);
+        bus.agnus.vpos = 0x2C;
+        bus.agnus.hpos = 0x38;
+        advance_collision_fixture_observation(bus, 6);
+        bus.custom_read(0x00E, 2)
+    };
+
+    // The frame the sprite is armed in: the writes land before the line.
+    let mut bus = empty_bus();
+    bus.begin_new_beam_frame();
+    bus.agnus.vpos = 0x20;
+    bus.agnus.hpos = 0x40;
+    arm(&mut bus);
+    assert!(!bus.current_frame_collision_sprite_events.is_empty());
+    assert_eq!(observe(&mut bus), 0x8022);
+
+    // A later frame with no sprite register writes at all.
+    let mut bus = empty_bus();
+    arm(&mut bus);
+    bus.begin_new_beam_frame();
+    assert!(bus.current_frame_collision_sprite_events.is_empty());
+    assert_eq!(observe(&mut bus), 0x8022);
+
+    // While sprite DMA runs, the write shadow is not the whole register
+    // history and stays limited to its control words' window.
+    let mut bus = empty_bus();
+    bus.begin_new_beam_frame();
+    bus.agnus.vpos = 0x20;
+    bus.agnus.hpos = 0x40;
+    arm(&mut bus);
+    bus.current_frame_sprite_dma_observed = true;
+    assert_eq!(observe(&mut bus), 0x8000);
+}
+
+#[test]
+fn sprite_disarmed_by_sprctl_does_not_collide_in_later_frames() {
+    let mut bus = empty_bus();
+    let (pos, ctl) = sprite_control_words_for_output(0x2C, 0x2D, 0x0082);
+    assert!(!bus.custom_write(0x140, 2, u64::from(pos)));
+    assert!(!bus.custom_write(0x146, 2, 0x0000));
+    assert!(!bus.custom_write(0x144, 2, 0x8000));
+    // The SPR0CTL write clears the display latch for good.
+    assert!(!bus.custom_write(0x142, 2, u64::from(ctl)));
+    assert!(!bus.denise.spr_hw_armed[0]);
+
+    bus.begin_new_beam_frame();
+    let _ = bus.custom_read(0x00E, 2);
+    bus.current_frame_visible_start_vpos = 0x2C;
+    stage_one_plane_collision_row(&mut bus);
+    bus.agnus.vpos = 0x2C;
+    bus.agnus.hpos = 0x38;
+    advance_collision_fixture_observation(&mut bus, 6);
+
+    assert_eq!(bus.custom_read(0x00E, 2), 0x8000);
+}
+
+#[test]
+fn latched_sprite_state_is_not_a_collision_source_while_sprite_dma_runs() {
+    let mut bus = empty_bus();
+    let (pos, ctl) = sprite_control_words_for_output(0x2C, 0x2D, 0x0082);
+    assert!(!bus.custom_write(0x140, 2, u64::from(pos)));
+    assert!(!bus.custom_write(0x142, 2, u64::from(ctl)));
+    assert!(!bus.custom_write(0x146, 2, 0x0000));
+    assert!(!bus.custom_write(0x144, 2, 0x8000));
+
+    // Once Agnus has fetched sprite data in the frame, the captured DMA
+    // lines are the collision sources and the latch is not replayed on
+    // top of them.
+    bus.begin_new_beam_frame();
+    bus.current_frame_sprite_dma_observed = true;
+    let _ = bus.custom_read(0x00E, 2);
+    bus.current_frame_visible_start_vpos = 0x2C;
+    stage_one_plane_collision_row(&mut bus);
+    bus.agnus.vpos = 0x2C;
+    bus.agnus.hpos = 0x38;
+    advance_collision_fixture_observation(&mut bus, 6);
+
+    assert_eq!(bus.custom_read(0x00E, 2), 0x8000);
+}
+
 #[test]
 fn attached_manual_sprite_data_writes_accumulate_live_sprite_playfield_clxdat() {
     let mut bus = empty_bus();
@@ -9980,10 +11535,10 @@ fn attached_manual_sprite_data_writes_accumulate_live_sprite_playfield_clxdat() 
     bus.denise.ddfstrt = 0x0038;
     bus.denise.ddfstop = 0x0038;
     bus.denise.bplcon0 = 0x1000;
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
-    bus.denise.sprpos[1] = pos;
-    bus.denise.sprctl[1] = ctl | 0x0080;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
+    bus.denise.write_sprpos(1, pos);
+    bus.denise.write_sprctl(1, ctl | 0x0080);
     bus.denise.clxcon = 1 << 12;
     bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
     bus.current_frame_render_base = bus.capture_render_snapshot();
@@ -10058,6 +11613,114 @@ fn bplcon3_spres_hires_narrows_live_sprite_sprite_clxdat() {
     assert_eq!(
         clxdat_after_visible_sprite_pixels(BPLCON3_SPRES_HIRES),
         0x8000
+    );
+}
+
+#[test]
+fn aga_bplcon1_scroll_decodes_to_35ns_samples_for_collisions() {
+    // PF1 H0..H7 are BPLCON1 bits 8, 9, 0, 1, 2, 3, 10, 11; PF2's are the
+    // same four bits higher. The value wraps at the fetched width.
+    let lores = 0x1000;
+    assert_eq!(super::live_aga_scroll_35ns(lores, 0x0100, 0, false), 1);
+    assert_eq!(super::live_aga_scroll_35ns(lores, 0x0200, 0, false), 2);
+    assert_eq!(super::live_aga_scroll_35ns(lores, 0x0001, 0, false), 4);
+    assert_eq!(super::live_aga_scroll_35ns(lores, 0x0302, 0, false), 11);
+    assert_eq!(super::live_aga_scroll_35ns(lores, 0x3020, 0, true), 11);
+    assert_eq!(super::live_aga_scroll_35ns(lores, 0x0400, 0, false), 0);
+    assert_eq!(super::live_aga_scroll_35ns(lores, 0x0400, 3, false), 64);
+    // Hi-res wraps at 16 hi-res pixels: the old three-bit rule.
+    assert_eq!(super::live_aga_scroll_35ns(0x9000, 0x000F, 0, false), 28);
+}
+
+#[test]
+fn aga_sprite_meets_a_quarter_pixel_scrolled_playfield_at_35ns_positions() {
+    // A one-pixel lo-res sprite stepped across a playfield edge in 35 ns
+    // steps (SPRxPOS/SPRxCTL: 140 ns, bit 4 = 70 ns, bit 3 = 35 ns) first
+    // touches the playfield when its last quarter reaches the edge. The
+    // edge itself moves with BPLCON1 in 35 ns steps: bits 9-8 below a
+    // lo-res pixel, bits 3-0 whole lo-res pixels.
+    let mut planes: [Vec<u16>; 8] = std::array::from_fn(|_| Vec::new());
+    planes[0] = (0..20)
+        .map(|word| if word >= 10 { 0xFFFF } else { 0 })
+        .collect();
+    for plane in planes.iter_mut().skip(1).take(5) {
+        *plane = vec![0; 20];
+    }
+    let row = CapturedBitplaneRow {
+        nplanes: 1,
+        words_per_row: 20,
+        fetch_origin_cck: None,
+        planes,
+    };
+    let first_touch = |revision, bplcon1: u16| {
+        let control = LiveCollisionControl::from_current(
+            revision,
+            0x1000,
+            bplcon1,
+            0,
+            0x0041,
+            0,
+            0x2C81,
+            0x2CC1,
+            DiwHigh::ocs_implicit(),
+            0x0038,
+            [0; 8],
+        );
+        let replay = super::LiveCollisionLineReplay {
+            line_start: control,
+            segments: Vec::new(),
+        };
+        let aga = matches!(revision, AgnusRevision::AgaAlice);
+        (4 * 0x100..4 * 0x140).find(|&position: &i32| {
+            let source = LiveSpriteCollisionSource {
+                group: 0,
+                hstart: position >> 2,
+                hsub_70ns: aga && position & 2 != 0,
+                hsub_35ns: aga && position & 1 != 0,
+                words: [0x8000, 0, 0, 0],
+                requires_odd_enable: false,
+                wide_presence: [0; 3],
+                width_words: 1,
+            };
+            let (x_start, x_stop) = super::live_sprite_source_framebuffer_bounds(&source);
+            (x_start..x_stop).any(|x| {
+                let sprite =
+                    super::live_sprite_source_collision_halves(&source, &replay, 0x0041, x);
+                super::live_playfield_collision_halves(&row, control, x).is_some_and(|playfield| {
+                    super::live_sprite_playfield_half_matches(sprite, playfield).0
+                })
+            })
+        })
+    };
+
+    let aga_base = first_touch(AgnusRevision::AgaAlice, 0x0000).expect("sprite reaches the edge");
+    for (bplcon1, samples) in [
+        (0x0100, 1),
+        (0x0200, 2),
+        (0x0300, 3),
+        (0x0001, 4),
+        (0x0101, 5),
+        (0x0302, 11),
+        (0x0005, 20),
+    ] {
+        assert_eq!(
+            first_touch(AgnusRevision::AgaAlice, bplcon1),
+            Some(aga_base + samples),
+            "BPLCON1 {bplcon1:#06X}"
+        );
+    }
+
+    // ECS has neither the sub-pixel scroll bits nor a sprite position below
+    // a lo-res pixel here: the first touch moves in whole lo-res pixels.
+    let ecs_base = first_touch(AgnusRevision::Ecs8372Rev4, 0x0000).expect("sprite reaches");
+    assert_eq!(ecs_base % 4, 0);
+    assert_eq!(
+        first_touch(AgnusRevision::Ecs8372Rev4, 0x0300),
+        Some(ecs_base)
+    );
+    assert_eq!(
+        first_touch(AgnusRevision::Ecs8372Rev4, 0x0001),
+        Some(ecs_base + 4)
     );
 }
 
@@ -10386,8 +12049,11 @@ fn denise_horizontal_delay_aligns_sprite_playfield_collision_domain() {
         group: 0,
         hstart: 0x81 - SPRITE_OUTPUT_DELAY_LORES,
         hsub_70ns: false,
+        hsub_35ns: false,
         words: [0x8000, 0, 0, 0],
         requires_odd_enable: false,
+        wide_presence: [0; 3],
+        width_words: 1,
     };
 
     assert_eq!(
@@ -10421,6 +12087,171 @@ fn denise_horizontal_delay_aligns_sprite_playfield_collision_domain() {
 }
 
 #[test]
+fn aga_wide_sprite_collision_source_covers_32_and_64_pixels() {
+    // FMODE SPR32/SPAGEM make a sprite 32 or 64 pixels wide. Its collision
+    // source carries every word the serializer shifts out, not only the
+    // first sixteen pixels.
+    let control = LiveCollisionControl::from_current(
+        AgnusRevision::AgaAlice,
+        0x1000,
+        0,
+        0,
+        0,
+        0,
+        0x2C81,
+        0x2DC1,
+        DiwHigh::ocs_implicit(),
+        0x0038,
+        [0; 8],
+    );
+    let replay = LiveCollisionLineReplay::from_index(
+        control,
+        RenderRegisterSnapshot::default(),
+        &BeamEventIndex::from_register_writes(&[]),
+        RENDER_VISIBLE_START_VPOS as i32,
+    );
+    for (width_words, pixels) in [(1u8, 16), (2, 32), (4, 64)] {
+        let source = LiveSpriteCollisionSource {
+            group: 0,
+            hstart: 0x81 - SPRITE_OUTPUT_DELAY_LORES,
+            hsub_70ns: false,
+            hsub_35ns: false,
+            words: [0xFFFF, 0, 0, 0],
+            requires_odd_enable: false,
+            wide_presence: live_sprite_wide_presence([0xFFFF; 3], [0; 3], width_words),
+            width_words,
+        };
+        let (start, stop) = live_sprite_source_framebuffer_bounds(&source);
+        assert_eq!(stop - start, 2 * pixels, "{width_words} words");
+        // Two framebuffer pixels per lores sprite pixel.
+        for pixel in 0..80 {
+            let presence = live_sprite_source_pixel_presence(&source, &replay, start + 2 * pixel);
+            assert_eq!(
+                presence.even,
+                pixel < pixels,
+                "{width_words} words, sprite pixel {pixel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn aga_wide_sprite_collision_source_reads_each_word_in_output_order() {
+    // A 64-pixel sprite whose only set pixels are the last pixel of the
+    // second word (DATB) and the first pixel of the fourth word (DATA).
+    let control = LiveCollisionControl::from_current(
+        AgnusRevision::AgaAlice,
+        0x1000,
+        0,
+        0,
+        0,
+        0,
+        0x2C81,
+        0x2DC1,
+        DiwHigh::ocs_implicit(),
+        0x0038,
+        [0; 8],
+    );
+    let replay = LiveCollisionLineReplay::from_index(
+        control,
+        RenderRegisterSnapshot::default(),
+        &BeamEventIndex::from_register_writes(&[]),
+        RENDER_VISIBLE_START_VPOS as i32,
+    );
+    let source = LiveSpriteCollisionSource {
+        group: 0,
+        hstart: 0x81 - SPRITE_OUTPUT_DELAY_LORES,
+        hsub_70ns: false,
+        hsub_35ns: false,
+        words: [0, 0, 0, 0],
+        requires_odd_enable: false,
+        wide_presence: live_sprite_wide_presence([0, 0, 0x8000], [0x0001, 0, 0], 4),
+        width_words: 4,
+    };
+    assert!(live_sprite_source_has_pixels(&source));
+    let (start, _) = live_sprite_source_framebuffer_bounds(&source);
+    let lit: Vec<i32> = (0..64)
+        .filter(|&pixel| {
+            live_sprite_source_pixel_presence(&source, &replay, start + 2 * pixel).even
+        })
+        .collect();
+    assert_eq!(lit, [31, 48]);
+
+    // A narrower mode ignores the words it does not shift out.
+    assert_eq!(
+        live_sprite_wide_presence([0x1111, 0x2222, 0x3333], [0; 3], 2),
+        [0x1111, 0, 0]
+    );
+    assert_eq!(
+        live_sprite_wide_presence([0x1111, 0x2222, 0x3333], [0; 3], 1),
+        [0; 3]
+    );
+}
+
+#[test]
+fn aga_wide_sprite_collision_sources_take_every_serialized_word() {
+    // A DMA-fetched 64-pixel line whose first word is empty still collides:
+    // the source is built from all four words the fetch delivered.
+    let line = CapturedSpriteLine {
+        sprite: 2,
+        hstart: 0x90,
+        hsub_70ns: false,
+        hsub_35ns: false,
+        beam_y: 42,
+        data: 0,
+        datb: 0,
+        data_ext: [0, 0x0100, 0],
+        datb_ext: [0, 0, 0x0001],
+        width_words: 4,
+        attached: false,
+    };
+    let timeline = super::SpriteDmaMatchTimeline::new(0x000C, std::iter::empty());
+    let sources = super::live_sprite_collision_sources_with_beam_gated_odd(&[line], 42, &timeline);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].width_words, 4);
+    assert_eq!(sources[0].wide_presence, [0, 0x0100, 0x0001]);
+
+    // A CPU-written SPRxDATA/SPRxDATB pair repeats across the width FMODE
+    // selects; with FMODE clear the sprite stays 16 pixels wide.
+    for (fmode, width_words, wide_presence) in [
+        (0x0000, 1, [0; 3]),
+        (0x0004, 2, [0xA005, 0, 0]),
+        (0x0008, 2, [0xA005, 0, 0]),
+        (0x000C, 4, [0xA005; 3]),
+    ] {
+        let mut bus = empty_bus();
+        bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+        bus.agnus.write_fmode(fmode);
+        let (pos, ctl) = sprite_control_words(0x2C, 0x2D, 0x0083);
+        bus.denise.sprpos[0] = pos;
+        bus.denise.sprctl[0] = ctl;
+        bus.denise.sprdata[0] = 0xA000;
+        bus.denise.sprdatb[0] = 0x0005;
+        bus.denise.spr_armed[0] = true;
+        let frame_base = bus.capture_render_snapshot();
+        let event_index = BeamEventIndex::from_register_writes(&[]);
+        let sources = live_manual_sprite_collision_sources(
+            frame_base,
+            &event_index,
+            0x2C,
+            0,
+            super::RENDER_FRAMEBUFFER_WIDTH,
+            true,
+        );
+        assert_eq!(sources.len(), 1, "FMODE {fmode:#06X}");
+        assert_eq!(sources[0].source.words, [0xA000, 0x0005, 0, 0]);
+        assert_eq!(
+            sources[0].source.width_words, width_words,
+            "FMODE {fmode:#06X}"
+        );
+        assert_eq!(
+            sources[0].source.wide_presence, wide_presence,
+            "FMODE {fmode:#06X}"
+        );
+    }
+}
+
+#[test]
 fn sprite_sprite_clxdat_waits_for_bpl1dat_display_enable() {
     let control = LiveCollisionControl::from_current(
         AgnusRevision::Ocs,
@@ -10444,15 +12275,21 @@ fn sprite_sprite_clxdat_waits_for_bpl1dat_display_enable() {
             group: 0,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
         LiveSpriteCollisionSource {
             group: 1,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
     ];
 
@@ -10518,22 +12355,31 @@ fn live_sprite_sprite_clxdat_skips_already_latched_bits() {
             group: 0,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
         LiveSpriteCollisionSource {
             group: 1,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
         LiveSpriteCollisionSource {
             group: 2,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
     ];
 
@@ -10591,8 +12437,11 @@ fn live_sprite_playfield_clxdat_skips_already_latched_bits() {
         group: 0,
         hstart: 0x81 - SPRITE_OUTPUT_DELAY_LORES,
         hsub_70ns: false,
+        hsub_35ns: false,
         words: [0x8000, 0, 0, 0],
         requires_odd_enable: false,
+        wide_presence: [0; 3],
+        width_words: 1,
     };
 
     let clxdat = live_sprite_playfield_collision_bits_in_range(
@@ -10662,15 +12511,21 @@ fn brdsprt_bypasses_bpl1dat_display_enable_for_live_sprite_clxdat() {
             group: 0,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
         LiveSpriteCollisionSource {
             group: 1,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
     ];
 
@@ -10712,15 +12567,21 @@ fn brdrblnk_suppresses_brdsprt_live_sprite_clxdat_bypass() {
             group: 0,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
         LiveSpriteCollisionSource {
             group: 1,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
     ];
 
@@ -10762,15 +12623,21 @@ fn manual_bpl1dat_display_enable_allows_live_sprite_clxdat_on_vertically_closed_
             group: 0,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
         LiveSpriteCollisionSource {
             group: 1,
             hstart: RENDER_DIW_HSTART_FB0 - SPRITE_OUTPUT_DELAY_LORES,
             hsub_70ns: false,
+            hsub_35ns: false,
             words: [0x8000, 0, 0, 0],
             requires_odd_enable: false,
+            wide_presence: [0; 3],
+            width_words: 1,
         },
     ];
 
@@ -10982,8 +12849,8 @@ fn manual_sprite_and_bpl1dat_writes_accumulate_live_sprite_playfield_clxdat() {
     // One-bitplane playfield: match only bitplane 1 (absent planes 2-6 read 0
     // and still match); CLXCON_RESET's all-six-planes=1 never matches.
     bus.denise.clxcon = 0x0FC1;
-    bus.denise.sprpos[0] = pos;
-    bus.denise.sprctl[0] = ctl;
+    bus.denise.write_sprpos(0, pos);
+    bus.denise.write_sprctl(0, ctl);
     bus.current_frame_render_base = bus.capture_render_snapshot();
 
     bus.write_custom_word_from(0x144, 0x8000, BeamWriteSource::Cpu);
@@ -11113,7 +12980,8 @@ fn bplcon3_spres_hires_narrows_live_sprite_playfield_clxdat() {
         write_chip_word(&mut bus, sprite_ptr + 8, 0);
         write_chip_word(&mut bus, sprite_ptr + 10, 0);
 
-        bus.set_agnus_revision(AgnusRevision::Ecs8372Rev4);
+        // SPRES is a Lisa field: ECS Denise has no such BPLCON3 bits.
+        bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
         bus.agnus.dmacon = DMACON_DMAEN | DMACON_SPREN | DMACON_BPLEN;
         bus.agnus.vpos = 0x2C;
         bus.agnus.hpos = SPRITE_DMA_SLOT1_HPOS[0] - 1;
@@ -11121,7 +12989,6 @@ fn bplcon3_spres_hires_narrows_live_sprite_playfield_clxdat() {
         bus.denise.diwstop = 0x2DC1;
         bus.denise.ddfstrt = 0x0038;
         bus.denise.ddfstop = 0x0038;
-        // ECSENA/ENBPLCN3 set so the live SPRES write below latches.
         bus.denise.bplcon0 = 0x9000 | BPLCON0_ECSENA;
         bus.denise.bplcon3 = bplcon3;
         // One-bitplane playfield: match only bitplane 1 so the absent planes
@@ -11166,7 +13033,8 @@ fn same_line_bplcon3_spres_write_does_not_retime_earlier_live_sprite_playfield_c
         write_chip_word(&mut bus, sprite_ptr + 8, 0);
         write_chip_word(&mut bus, sprite_ptr + 10, 0);
 
-        bus.set_agnus_revision(AgnusRevision::Ecs8372Rev4);
+        // SPRES is a Lisa field: ECS Denise has no such BPLCON3 bits.
+        bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
         bus.agnus.dmacon = DMACON_DMAEN | DMACON_SPREN | DMACON_BPLEN;
         bus.agnus.vpos = 0x2C;
         bus.agnus.hpos = SPRITE_DMA_SLOT1_HPOS[0] - 1;
@@ -11174,7 +13042,6 @@ fn same_line_bplcon3_spres_write_does_not_retime_earlier_live_sprite_playfield_c
         bus.denise.diwstop = 0x2DC1;
         bus.denise.ddfstrt = 0x0038;
         bus.denise.ddfstop = 0x0038;
-        // ECSENA/ENBPLCN3 set so the live SPRES write below latches.
         bus.denise.bplcon0 = 0x9000 | BPLCON0_ECSENA;
         bus.denise.bplcon3 = 0;
         // One-bitplane playfield: match only bitplane 1 so the absent planes
@@ -11372,6 +13239,71 @@ fn software_intreq_blit_write_keeps_the_full_irq_recognition_delay() {
     assert_ne!(bus.cpu_visible_intreq() & INT_BLIT, 0);
 }
 
+// Paula's IPL outputs trail INTENA on both edges: a source software unmasks
+// and masks again three colour clocks later still shows at the IPL inputs,
+// from the unmask's recognition deadline until the same delay after the
+// mask write. Only the machines outside the measured 68000 A500 poll model
+// take this path.
+#[test]
+fn cpu_masked_source_still_reaches_the_ipl_inputs_as_a_pulse() {
+    let mut bus = empty_bus();
+    bus.irq_latency_setting = 6;
+    bus.set_cpu_clocks_per_cck(4);
+    bus.paula.intena = INT_MASTER;
+    bus.paula.intreq = INT_DSKBLK;
+    bus.note_irq_latches_changed();
+    bus.advance_chipset(20);
+
+    bus.write_custom_word_from(0x09A, 0x8000 | INT_DSKBLK, BeamWriteSource::Cpu);
+    bus.advance_chipset(3);
+    assert_eq!(bus.cpu_visible_intreq() & INT_DSKBLK, 0);
+    bus.write_custom_word_from(0x09A, INT_DSKBLK, BeamWriteSource::Cpu);
+    assert_eq!(bus.cpu_masked_irq_pulse(), 0, "unmask deadline not reached");
+    bus.advance_chipset(2);
+    assert_eq!(bus.cpu_masked_irq_pulse(), 0, "five cck after the unmask");
+    bus.advance_chipset(1);
+    assert_eq!(bus.cpu_masked_irq_pulse(), INT_DSKBLK, "the unmask arrives");
+    bus.advance_chipset(2);
+    assert_eq!(bus.cpu_masked_irq_pulse(), INT_DSKBLK);
+    bus.advance_chipset(1);
+    assert_eq!(bus.cpu_masked_irq_pulse(), 0, "the mask write arrives");
+}
+
+// A source that was already visible when it was masked stays eligible for
+// the same delay, and acknowledging it in INTREQ ends the pulse at once.
+#[test]
+fn cpu_masked_visible_source_lingers_until_acknowledged() {
+    let mut bus = empty_bus();
+    bus.irq_latency_setting = 6;
+    bus.set_cpu_clocks_per_cck(4);
+    bus.paula.intena = INT_MASTER | INT_DSKBLK;
+    bus.paula.intreq = INT_DSKBLK;
+    bus.note_irq_latches_changed();
+    bus.advance_chipset(20);
+    assert_ne!(bus.cpu_visible_intreq() & INT_DSKBLK, 0);
+
+    bus.write_custom_word_from(0x09A, INT_DSKBLK, BeamWriteSource::Cpu);
+    assert_eq!(bus.cpu_masked_irq_pulse(), INT_DSKBLK);
+    bus.advance_chipset(5);
+    assert_eq!(bus.cpu_masked_irq_pulse(), INT_DSKBLK);
+    bus.write_custom_word_from(0x09C, INT_DSKBLK, BeamWriteSource::Cpu);
+    assert_eq!(bus.cpu_masked_irq_pulse(), 0);
+}
+
+// The stock 68000 machine keeps its measured poll model: no pulse.
+#[test]
+fn stock_68000_poll_model_has_no_masked_source_pulse() {
+    let mut bus = empty_bus();
+    bus.irq_latency_setting = 6;
+    bus.paula.intena = INT_MASTER | INT_DSKBLK;
+    bus.paula.intreq = INT_DSKBLK;
+    bus.note_irq_latches_changed();
+    bus.advance_chipset(20);
+
+    bus.write_custom_word_from(0x09A, INT_DSKBLK, BeamWriteSource::Cpu);
+    assert_eq!(bus.cpu_masked_irq_pulse(), 0);
+}
+
 #[test]
 fn disabled_native_blit_irq_gets_full_delay_when_later_enabled() {
     let mut bus = empty_bus();
@@ -11540,6 +13472,153 @@ fn register_writes_after_bbusy_drop_survive_blit_completion() {
     assert_eq!(bus.blitter.bltcon1, 0x0000);
 }
 
+/// Software that programs the next blit without waiting for a busy line
+/// writes BLTCON0/BLTCON1 while BBUSY is still set. Agnus steps ASH, SIGN
+/// and BSH inside those live registers, so the writes replace them; the
+/// pointer write that drains the line must not publish the line's end
+/// state back over them, or the following area clear starts as a line.
+/// Regression example: Gods' "Apocalypse" clears its screen this way at
+/// the top of each frame of its line part; the clear ran as a 256-pixel
+/// line up through the demo's code on OCS/ECS (issue #1073).
+#[test]
+fn bltcon_writes_during_busy_line_survive_the_drain_into_the_next_blit() {
+    let mut bus = empty_bus();
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_BLTEN;
+    bus.agnus.hpos = 0x20;
+    // A 32-pixel OR-minterm line in octant 0, starting at ASH 8.
+    bus.blitter.bltcon0 = (8 << 12) | BLTCON0_USE_A | BLTCON0_USE_C | BLTCON0_USE_D | 0x00FA;
+    bus.blitter.bltcon1 = BLTCON1_LINE;
+    bus.blitter.bltafwm = 0xFFFF;
+    bus.blitter.bltalwm = 0xFFFF;
+    bus.blitter.bltadat = 0x8000;
+    bus.blitter.bltbdat = 0xFFFF;
+    bus.blitter.bltcmod = 40;
+    bus.blitter.bltdmod = 40;
+    bus.blitter.bltcpt = 0x1000;
+    bus.blitter.bltdpt = 0x1000;
+    for addr in (0x2000..0x2008).step_by(2) {
+        write_chip_word(&mut bus, addr, 0xFFFF);
+    }
+    assert!(!bus.custom_write(0x058, 2, ((32 << 6) | 2) as u64));
+    bus.advance_chipset(16);
+    assert!(bus.blitter.bbusy, "the line must still be drawing");
+
+    // The clear's programming, in the order the 68000 code writes it.
+    assert!(!bus.custom_write(0x040, 2, 0x0100));
+    assert!(!bus.custom_write(0x042, 2, 0x0000));
+    assert!(!bus.custom_write(0x054, 2, 0x0000));
+    assert!(!bus.custom_write(0x056, 2, 0x2000));
+    assert!(!bus.custom_write(0x066, 2, 0x0000));
+    assert_eq!(bus.blitter.bltcon0, 0x0100);
+    assert_eq!(bus.blitter.bltcon1, 0x0000);
+    assert!(!bus.custom_write(0x058, 2, ((2 << 6) | 2) as u64));
+    assert_eq!(bus.blitter.pending_is_line(), Some(false));
+
+    let mut guard = 0;
+    while bus.blitter.busy {
+        bus.advance_chipset(1);
+        guard += 1;
+        assert!(guard < 64, "the clear must finish");
+    }
+    assert_eq!(&bus.mem.chip_ram[0x2000..0x2008], &[0; 8]);
+    assert_eq!(bus.blitter.bltcon0, 0x0100);
+    assert_eq!(bus.blitter.bltcon1, 0x0000);
+}
+
+/// Draw a six-pixel rightward line with blitter DMA held off, optionally
+/// rewrite a control word before its first pixel, then let it run and
+/// complete normally. A second, two-pixel line at a clean destination
+/// reuses the published control words without reprogramming them.
+/// Returns (BLTCON0, BLTCON1) after the first line and the second line's
+/// first destination word.
+fn chained_line_after_control_rewrite(
+    con0: u16,
+    texture: u16,
+    rewrite: Option<(u16, u16)>,
+) -> (u16, u16, u16) {
+    fn run_until_idle(bus: &mut Bus) {
+        let mut guard = 0;
+        while bus.blitter.busy {
+            bus.advance_chipset(1);
+            guard += 1;
+            assert!(guard < 256, "the line must finish");
+        }
+    }
+    let mut bus = empty_bus();
+    bus.agnus.dmacon = DMACON_DMAEN;
+    bus.agnus.hpos = 0x20;
+    // Octant with SUD set and SIGN set: dx = 6, dy = 2.
+    bus.blitter.bltcon0 = con0;
+    bus.blitter.bltcon1 = 0x0051;
+    bus.blitter.bltafwm = 0xFFFF;
+    bus.blitter.bltalwm = 0xFFFF;
+    bus.blitter.bltadat = 0x8000;
+    bus.blitter.bltbmod = 4 * 2;
+    bus.blitter.bltamod = 4 * (2 - 6);
+    bus.blitter.bltapt = (4 * 2 - 2 * 6) as u16 as u32;
+    bus.blitter.bltcmod = 40;
+    bus.blitter.bltdmod = 40;
+    bus.blitter.bltcpt = 0x1000;
+    bus.blitter.bltdpt = 0x1000;
+    assert!(!bus.custom_write(0x072, 2, texture as u64));
+    assert!(!bus.custom_write(0x058, 2, ((6 << 6) | 2) as u64));
+    if let Some((reg, value)) = rewrite {
+        assert!(!bus.custom_write(reg as u64, 2, value as u64));
+    }
+    assert!(!bus.custom_write(0x096, 2, (0x8000 | DMACON_BLTEN) as u64));
+    run_until_idle(&mut bus);
+    let published = (bus.blitter.bltcon0, bus.blitter.bltcon1);
+
+    assert!(!bus.custom_write(0x048, 2, 0x0000));
+    assert!(!bus.custom_write(0x04A, 2, 0x2000));
+    assert!(!bus.custom_write(0x054, 2, 0x0000));
+    assert!(!bus.custom_write(0x056, 2, 0x2000));
+    assert!(!bus.custom_write(0x058, 2, ((2 << 6) | 2) as u64));
+    run_until_idle(&mut bus);
+    let word = u16::from_be_bytes([bus.mem.chip_ram[0x2000], bus.mem.chip_ram[0x2001]]);
+    (published.0, published.1, word)
+}
+
+/// A control word rewritten before a line's DMA-clocked pixels keeps being
+/// stepped by them: Agnus advances ASH, BSH and SIGN inside the live
+/// registers. Rewriting the same value therefore publishes the same end
+/// state as not writing at all, and a chained line that reuses the control
+/// words starts from the stepped shifts.
+#[test]
+fn bltcon_rewrite_before_dma_clocked_line_pixels_keeps_stepping_shifts() {
+    // BLTCON0 (ASH) with the OR minterm.
+    let con0 = BLTCON0_USE_A | BLTCON0_USE_C | BLTCON0_USE_D | 0x00FA;
+    let control = chained_line_after_control_rewrite(con0, 0xFFFF, None);
+    assert_eq!(control.0 >> 12, 6, "six rightward pixels step ASH to 6");
+    assert_eq!(control.2, 0x0300);
+    assert_eq!(
+        chained_line_after_control_rewrite(con0, 0xFFFF, Some((0x040, con0))),
+        control
+    );
+    // A different written ASH is stepped from the written value.
+    let rewritten = chained_line_after_control_rewrite(con0, 0xFFFF, Some((0x040, con0 | 0x3000)));
+    assert_eq!(rewritten.0, con0 | 0x9000);
+
+    // BLTCON1 (BSH, SIGN) with a textured minterm and one-bit textures.
+    let con0 = BLTCON0_USE_A | BLTCON0_USE_C | BLTCON0_USE_D | 0x00CA;
+    let mut textured_pixels = 0;
+    for bit in 0..16 {
+        let texture = 1u16 << bit;
+        let control = chained_line_after_control_rewrite(con0, texture, None);
+        assert_eq!(control.1 >> 12, 10, "six pixels step BSH from 0 to 10");
+        textured_pixels += usize::from(control.2 != 0);
+        assert_eq!(
+            chained_line_after_control_rewrite(con0, texture, Some((0x042, 0x0051))),
+            control,
+            "texture {texture:#06X}"
+        );
+    }
+    assert_ne!(
+        textured_pixels, 0,
+        "the textures must reach the chained line"
+    );
+}
+
 fn advance_to_terminal_cycles(bus: &mut Bus) {
     let mut guard = 0;
     while bus.blitter.bbusy {
@@ -11706,6 +13785,60 @@ fn blithog_clear_bls_count_yields_blitter_priority_slot_to_cpu() {
     bus.blitter_slowdown_cpu_misses = BLITTER_SLOWDOWN_CPU_MISS_LIMIT;
     assert_eq!(bus.scheduled_dma_owner(true), ChipBusOwner::Idle);
     assert_eq!(bus.scheduled_dma_owner(false), ChipBusOwner::Blitter);
+}
+
+#[test]
+fn alice_final_d_precedes_a_waiting_cpu_on_gayle_and_fat_gary_boards() {
+    for (alice, gayle, gary, protected) in [
+        (true, true, false, true),
+        (true, false, true, true),
+        (true, false, false, false), // Model fallback for CD32. Its BLS timing is unverified.
+        (false, true, false, false),
+    ] {
+        let mut bus = empty_bus();
+        if alice {
+            bus.set_agnus_revision(AgnusRevision::AgaAlice);
+        }
+        if gayle {
+            bus.attach_gayle(crate::gayle::Gayle::new(0xd0));
+        }
+        if gary {
+            bus.attach_gary(crate::gary::Gary::new());
+        }
+        bus.agnus.dmacon = DMACON_DMAEN | DMACON_BLTEN;
+        bus.agnus.hpos = 0x20;
+        bus.blitter.bltcon0 = 0x09f0; // A -> D
+        bus.blitter.bltafwm = 0xffff;
+        bus.blitter.bltalwm = 0xffff;
+        bus.blitter.bltapt = 0x10;
+        bus.blitter.bltdpt = 0x20;
+        write_chip_word(&mut bus, 0x10, 0xabcd);
+        bus.blitter.start_scheduled(65, &bus.mem.chip_ram);
+        bus.blitter_slowdown_cpu_misses = BLITTER_SLOWDOWN_CPU_MISS_LIMIT;
+        for _ in 0..8 {
+            if bus.blitter.final_d_write_pending() {
+                break;
+            }
+            assert!(bus.blitter_yields_to_waiting_cpu());
+            bus.blitter.tick_scheduled_slot(&mut bus.mem.chip_ram);
+        }
+        assert!(bus.blitter.final_d_write_pending());
+        assert!(!bus.blitter.bbusy);
+        assert_eq!(
+            bus.scheduled_dma_owner(true),
+            if protected {
+                ChipBusOwner::Blitter
+            } else {
+                ChipBusOwner::Idle
+            }
+        );
+        assert_eq!(
+            bus.scheduled_dma_owner_after_fixed(true, Some(ChipBusOwner::Bitplane)),
+            ChipBusOwner::Bitplane
+        );
+        bus.blitter.tick_scheduled_slot(&mut bus.mem.chip_ram);
+        assert_eq!(&bus.mem.chip_ram[0x20..0x22], &[0xab, 0xcd]);
+    }
 }
 
 #[test]
@@ -11926,10 +14059,7 @@ fn stock_cpu_cycle_waits_before_crossing_line_end_refresh() {
     );
     bus.last_chip_bus_owner = ChipBusOwner::Copper;
     assert!(bus.cpu_cycle_crosses_line_end_refresh());
-    assert!(matches!(
-        bus.cpu_bus_denial_class(true),
-        CpuWaitClass::Refresh
-    ));
+    assert!(matches!(bus.cpu_bus_denial_class(), CpuWaitClass::Refresh));
     bus.grant_cpu_bus_access(2, CpuBusAccessKind::Read);
     let (cck, tick) = bus.take_slice_bus_advance();
     assert!(cck > 2);
@@ -13024,13 +15154,13 @@ fn unplugging_a_device_releases_its_lines_but_keeps_the_counters() {
         .set_joystick(1, true, false, false, false, true, true);
     assert_eq!(
         bus.custom_read(0x00C, 2) as u16,
-        super::digital_joydat(true, false, false, false)
+        0x1034 | super::digital_joydat(true, false, false, false)
     );
 
     // Swapping the joystick for a mouse releases fire and button 2, and
     // the chip-side quadrature counters still hold the JOYTEST value.
     bus.input.set_port_device(1, PortDevice::Mouse);
-    assert_eq!(bus.custom_read(0x00C, 2), 0x1234);
+    assert_eq!(bus.custom_read(0x00C, 2), 0x1034);
     assert_ne!(bus.cia_a_read((REG_PRA as u64) * 256, 1) & 0x80, 0);
     assert_ne!(bus.custom_read(0x016, 2) & 0x4000, 0);
 }
@@ -13071,7 +15201,8 @@ fn machine_reset_keeps_plugged_devices_and_knob_positions() {
     // A reset does not unplug anything: Ctrl-Amiga-Amiga, the CPU RESET
     // instruction, and a cold boot all leave the physical controllers
     // (and a paddle's knob position) where they are, while the chip-side
-    // counters clear and the driven lines release.
+    // counters clear. /RESET never reaches a controller's switches, so
+    // whatever the hand holds closed stays closed.
     bus.reset_for_keyboard_reset();
     assert_eq!(bus.input.device(0), PortDevice::Cd32Pad);
     assert_eq!(bus.input.device(1), PortDevice::Analogue);
@@ -13079,10 +15210,62 @@ fn machine_reset_keeps_plugged_devices_and_knob_positions() {
         bus.input.ports[1].pot_x_ohms,
         Some(crate::chipset::paula::pot_position_resistance_ohms(50))
     );
-    assert!(!bus.input.ports[0].fire, "reset released the fire line");
-    assert!(!bus.input.ports[0].up);
+    assert!(bus.input.ports[0].fire, "a held fire switch stays closed");
+    assert!(bus.input.ports[0].up, "a held direction stays closed");
     assert_eq!(bus.input.ports[0].counter_x, 0, "chip counters cleared");
     assert_eq!(bus.input.ports[0].cd32_shifter, 8, "pad shifter reloaded");
+}
+
+#[test]
+fn mouse_buttons_held_through_reset_still_read_pressed() {
+    // Kickstart 2.0+ opens its Early Startup Control when it finds both
+    // mouse buttons down: left on /FIR0 (CIA-A PRA bit 6), right on POT0Y
+    // (POTINP DATLY, bit 10). The usual way in is to hold both across
+    // Ctrl-Amiga-Amiga, so the contacts must still ground those pins once
+    // the CIAs and Paula come out of reset, with nothing re-pressed.
+    let mut bus = empty_bus();
+    bus.input.set_mouse_button(0, 0, true);
+    bus.input.set_mouse_button(0, 1, true);
+    bus.reset_for_keyboard_reset();
+    assert_eq!(
+        bus.cia_a_read((REG_PRA as u64) * 256, 1) & 0x40,
+        0,
+        "left button still grounds /FIR0 after a keyboard reset"
+    );
+    assert_eq!(
+        bus.custom_read(0x016, 2) & 0x0400,
+        0,
+        "right button still grounds POT0Y after a keyboard reset"
+    );
+
+    // The CPU RESET instruction drives the same line.
+    bus.reset_custom_chips_from_cpu_reset();
+    assert_eq!(bus.cia_a_read((REG_PRA as u64) * 256, 1) & 0x40, 0);
+    assert_eq!(bus.custom_read(0x016, 2) & 0x0400, 0);
+
+    // Letting go after the reset releases the pins as usual.
+    bus.input.set_mouse_button(0, 0, false);
+    bus.input.set_mouse_button(0, 1, false);
+    assert_ne!(bus.cia_a_read((REG_PRA as u64) * 256, 1) & 0x40, 0);
+    assert_ne!(bus.custom_read(0x016, 2) & 0x0400, 0);
+}
+
+#[test]
+fn parallel_adapter_switches_held_through_reset_stay_closed() {
+    let mut bus = empty_bus();
+    bus.input
+        .set_joystick(2, true, false, false, false, true, false);
+    bus.reset_for_keyboard_reset();
+    assert_eq!(
+        bus.input.parallel_data_pull_downs() & 0x01,
+        0x01,
+        "port 3 up still grounds D0"
+    );
+    assert_ne!(
+        bus.input.parallel_status_pull_downs() & crate::parallel::CTL_SEL,
+        0,
+        "port 3 fire still grounds SEL"
+    );
 }
 
 #[test]
@@ -13091,9 +15274,10 @@ fn empty_port_reads_like_an_idle_mouse() {
     bus.input.set_port_device(0, PortDevice::None);
     assert!(!bus.custom_write(0x036, 2, 0xABCD));
 
-    // Nothing drives the pins: JOY0DAT reports the counters, the pot
-    // pins float high, and /FIR0 stays released.
-    assert_eq!(bus.custom_read(0x00A, 2), 0xABCD);
+    // Nothing drives the pins: JOY0DAT reports the counters (JOYTEST
+    // loads their bits 7-2), the pot pins float high, and /FIR0 stays
+    // released.
+    assert_eq!(bus.custom_read(0x00A, 2), 0xA8CC);
     assert_eq!(bus.custom_read(0x016, 2) & 0x0500, 0x0500);
     assert_ne!(bus.cia_a_read((REG_PRA as u64) * 256, 1) & 0x40, 0);
 }
@@ -13294,12 +15478,14 @@ fn joydat_reports_mouse_until_joystick_engaged() {
     bus.input.ports[1].right = true;
     assert_eq!(bus.custom_read(0x00C, 2), 0x3412);
 
-    // Engaging the joystick switches JOY1DAT to the direction encoding.
+    // Engaging the joystick puts its switches on the quadrature inputs:
+    // bits 1-0 of each counter take the direction encoding, while bits
+    // 7-2 keep the count the mouse left in the chip.
     bus.input
         .set_joystick(1, false, false, false, true, false, false);
     assert_eq!(
         bus.custom_read(0x00C, 2) as u16,
-        super::digital_joydat(false, false, false, true)
+        0x3410 | super::digital_joydat(false, false, false, true)
     );
 }
 
@@ -13387,13 +15573,64 @@ fn vposw_and_vhposw_update_beam_register_reads() {
 }
 
 #[test]
-fn joytest_sets_both_mouse_counter_pairs() {
+fn joytest_loads_bits_7_to_2_of_all_four_counters() {
     let mut bus = empty_bus();
+    bus.input.set_port_device(0, PortDevice::Mouse);
+    bus.input.set_port_device(1, PortDevice::Mouse);
+
+    assert!(!bus.custom_write(0x036, 2, 0xFFFF));
+
+    // HRM appendix A: JOYTEST data bits 15-10 load Y7-Y2 and bits 7-2 load
+    // X7-X2 of both ports' counters; bits 9-8 and 1-0 are not written.
+    assert_eq!(bus.custom_read(0x00A, 2), 0xFCFC);
+    assert_eq!(bus.custom_read(0x00C, 2), 0xFCFC);
 
     assert!(!bus.custom_write(0x036, 2, 0x1234));
+    assert_eq!(bus.custom_read(0x00A, 2), 0x1034);
+    assert_eq!(bus.custom_read(0x00C, 2), 0x1034);
+}
 
-    assert_eq!(bus.custom_read(0x00A, 2), 0x1234);
-    assert_eq!(bus.custom_read(0x00C, 2), 0x1234);
+#[test]
+fn joytest_leaves_the_quadrature_bits_of_each_counter() {
+    let mut bus = empty_bus();
+    bus.input.set_port_device(0, PortDevice::Mouse);
+    // Three counts right and one down: the low two bits of each counter
+    // are the quadrature phase the mouse left its pins at.
+    bus.input.add_mouse_delta(0, 3, 1);
+    assert_eq!(bus.custom_read(0x00A, 2), 0x0103);
+
+    assert!(!bus.custom_write(0x036, 2, 0x0000));
+    assert_eq!(bus.custom_read(0x00A, 2), 0x0103);
+
+    assert!(!bus.custom_write(0x036, 2, 0xA5C3));
+    assert_eq!(bus.custom_read(0x00A, 2), 0xA5C3);
+    assert!(!bus.custom_write(0x036, 2, 0x5A3C));
+    assert_eq!(bus.custom_read(0x00A, 2), 0x593F);
+}
+
+#[test]
+fn joytest_counter_bits_read_back_behind_a_joystick() {
+    let mut bus = empty_bus();
+    bus.input.set_port_device(1, PortDevice::Joystick);
+
+    // The counters are in the chip, not in the controller: with a switch
+    // joystick plugged in, bits 7-2 still read back what JOYTEST loaded
+    // and bits 1-0 of each counter still follow the direction switches.
+    assert!(!bus.custom_write(0x036, 2, 0xFFFF));
+    assert_eq!(bus.custom_read(0x00C, 2), 0xFCFC);
+
+    bus.input
+        .set_joystick(1, false, true, false, true, false, false);
+    assert_eq!(
+        bus.custom_read(0x00C, 2) as u16,
+        0xFCFC | super::digital_joydat(false, true, false, true)
+    );
+
+    assert!(!bus.custom_write(0x036, 2, 0x0000));
+    assert_eq!(
+        bus.custom_read(0x00C, 2) as u16,
+        super::digital_joydat(false, true, false, true)
+    );
 }
 
 #[test]
@@ -13460,8 +15697,8 @@ fn clxdat_transfer_leaves_bus_tail_collision_for_next_read() {
         bus.denise.diwstrt = 0x2C83;
         bus.denise.diwstop = 0x2DC1;
         for sprite in [0, 2] {
-            bus.denise.sprpos[sprite] = pos;
-            bus.denise.sprctl[sprite] = ctl;
+            bus.denise.write_sprpos(sprite, pos);
+            bus.denise.write_sprctl(sprite, ctl);
         }
         bus.current_frame_sprite_display_enable_x_by_y[0] = Some(0);
         bus.current_frame_render_base = bus.capture_render_snapshot();
@@ -13501,12 +15738,12 @@ fn denise_write_only_reads_use_zero_bus_approximation() {
     let mut bus = empty_bus();
 
     assert!(!bus.custom_write(0x098, 2, 0x0A5A));
-    assert!(!bus.custom_write(0x104, 2, 0x1234));
+    assert!(!bus.custom_write(0x104, 2, 0x1434));
     assert!(!bus.custom_write(0x180, 2, u64::from(COLOR_TRANSPARENCY_BIT | 0x0BCD)));
     assert!(!bus.custom_write(0x1BE, 2, 0x0FED));
 
     assert_eq!(bus.denise.clxcon, 0x0A5A);
-    assert_eq!(bus.denise.bplcon2, 0x1234);
+    assert_eq!(bus.denise.bplcon2, 0x1434);
     assert_eq!(bus.denise.palette[0], COLOR_TRANSPARENCY_BIT | 0x0BCD);
     assert_eq!(bus.denise.palette[31], 0x0FED);
     assert_eq!(bus.custom_read(0x098, 2), 0);
@@ -15688,19 +17925,23 @@ fn timed_scsi_completions_cap_the_stop_horizon() {
         wd.write_data_port(0x08); // Select-with-ATN-and-Transfer
     };
 
+    use crate::zorro_device::DeviceDeadline;
     let mut bus = empty_bus();
-    assert_eq!(bus.next_storage_event_cck(), None);
+    assert!(bus.storage_deadlines().all(|d| d == DeviceDeadline::Idle));
     let mut a2091 = crate::a2091::A2091::new(vec![0u8; 0x4000]).unwrap();
     a2091.attach_drive(0, timed());
     test_unit_ready(&mut a2091.wd);
     bus.attach_devices(vec![crate::zorro_device::BoardDevice::A2091(a2091)]);
-    let horizon = bus
-        .next_storage_event_cck()
-        .expect("the A2091 reports its deadline");
+    let Some(DeviceDeadline::In(horizon)) =
+        bus.storage_deadlines().find(|d| *d != DeviceDeadline::Idle)
+    else {
+        panic!("the A2091 reports its deadline");
+    };
     assert!(
         horizon > 1000,
         "the drive's overhead, not an immediate event: {horizon}"
     );
+    assert_eq!(bus.cpu_event_horizon().cck, Some(horizon));
 
     let mut bus = empty_bus();
     let mut sdmac = crate::sdmac::Sdmac::new();
@@ -15708,7 +17949,8 @@ fn timed_scsi_completions_cap_the_stop_horizon() {
     test_unit_ready(&mut sdmac.wd);
     bus.attach_sdmac(sdmac);
     assert!(
-        bus.next_storage_event_cck().is_some(),
+        bus.storage_deadlines()
+            .any(|d| matches!(d, DeviceDeadline::In(_))),
         "the SDMAC reports its deadline"
     );
     let _ = std::fs::remove_file(path);
@@ -15717,3 +17959,190 @@ fn timed_scsi_completions_cap_the_stop_horizon() {
 mod playfield_modes;
 
 mod video_slot;
+
+fn bus_with_chip_and_slow_ram(chip: usize, slow: usize, agnus: AgnusRevision) -> Bus {
+    let mut bus = empty_bus_with_chip_ram(chip);
+    bus.mem.slow_ram = vec![0; slow];
+    bus.set_agnus_revision(agnus);
+    bus
+}
+
+/// Program BLTDPT through the registers and run a one-word D-only blit
+/// that stores $FFFF there.
+fn blit_ones_through_registers(bus: &mut Bus, dpt: u32) {
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_BLTEN;
+    bus.agnus.hpos = 0x20;
+    assert!(!bus.custom_write(0x040, 2, u64::from(BLTCON0_USE_D | 0x00FF)));
+    assert!(!bus.custom_write(0x042, 2, 0));
+    assert!(!bus.custom_write(0x054, 2, u64::from(dpt >> 16)));
+    assert!(!bus.custom_write(0x056, 2, u64::from(dpt & 0xFFFF)));
+    assert!(!bus.custom_write(0x058, 2, (1 << 6) | 1));
+    let mut guard = 0;
+    while bus.blitter.busy {
+        bus.advance_chipset(1);
+        guard += 1;
+        assert!(guard < 256, "one-word blit must complete");
+    }
+}
+
+#[test]
+fn ecs_8372a_512k_chip_dma_with_a19_reaches_trapdoor_ram() {
+    // A500 rev 6A strapped for 512 KiB chip + 512 KiB trapdoor RAM: the
+    // trapdoor RAM is the 8372A's second DRAM bank, so a blit aimed at
+    // $0A0964 stores into it ($C20964 for the CPU) instead of wrapping
+    // onto chip RAM $020964 (issue #1031).
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 512 * 1024, AgnusRevision::Ecs8372Rev4);
+    blit_ones_through_registers(&mut bus, 0x000A_0964);
+    assert_eq!(&bus.mem.slow_ram[0x2_0964..0x2_0966], &[0xFF, 0xFF]);
+    assert!(bus.mem.chip_ram.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn ecs_8372a_512k_chip_dma_with_a19_and_no_trapdoor_ram_goes_nowhere() {
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 0, AgnusRevision::Ecs8372Rev4);
+    blit_ones_through_registers(&mut bus, 0x000A_0964);
+    assert!(bus.mem.chip_ram.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn ocs_agnus_drops_a19_and_wraps_dma_onto_chip_ram() {
+    // The 8370/8371 pointer registers hold 19 bits: the same blit lands on
+    // chip RAM, as it does on an early A500.
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 512 * 1024, AgnusRevision::Ocs);
+    blit_ones_through_registers(&mut bus, 0x000A_0964);
+    assert_eq!(&bus.mem.chip_ram[0x2_0964..0x2_0966], &[0xFF, 0xFF]);
+    assert!(bus.mem.slow_ram.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn ecs_8372a_1m_chip_dma_with_a19_stays_in_chip_ram() {
+    let mut bus = bus_with_chip_and_slow_ram(1024 * 1024, 0, AgnusRevision::Ecs8372Rev4);
+    blit_ones_through_registers(&mut bus, 0x000A_0964);
+    assert_eq!(&bus.mem.chip_ram[0xA_0964..0xA_0966], &[0xFF, 0xFF]);
+    assert_eq!(&bus.mem.chip_ram[0x2_0964..0x2_0966], &[0x00, 0x00]);
+}
+
+#[test]
+fn display_and_audio_dma_with_a19_read_trapdoor_ram_on_8372a_512k() {
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 512 * 1024, AgnusRevision::Ecs8372Rev4);
+    bus.mem.slow_ram[0x10..0x12].copy_from_slice(&[0x12, 0x34]);
+    bus.mem.chip_ram[0x10..0x12].copy_from_slice(&[0x56, 0x78]);
+    assert_eq!(bus.dma_read_word_wrapping(0x0008_0010), 0x1234);
+    assert_eq!(bus.read_chip_word_for_audio_dma(0x0008_0010), 0x1234);
+    assert_eq!(bus.dma_read_word_wrapping(0x0000_0010), 0x5678);
+
+    // No trapdoor RAM: the second bank is undriven and the read floats
+    // to the chip data bus.
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 0, AgnusRevision::Ecs8372Rev4);
+    bus.mem.chip_ram[0x10..0x12].copy_from_slice(&[0x56, 0x78]);
+    bus.data_bus = 0xBEEF;
+    assert_eq!(bus.dma_read_word_wrapping(0x0008_0010), 0xBEEF);
+    assert_eq!(bus.read_chip_word_for_audio_dma(0x0008_0010), 0xBEEF);
+}
+
+#[test]
+fn undriven_blitter_read_of_empty_second_bank_floats_to_the_previous_blitter_word() {
+    // 512 KiB of chip RAM on an 8372A with no trapdoor RAM: channel A reads
+    // $ABCD from chip RAM, channel B reads the empty second bank, and D
+    // stores B. The B read floats to the word A just put on the data bus,
+    // not to whatever the bus held before the blit.
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 0, AgnusRevision::Ecs8372Rev4);
+    bus.mem.chip_ram[0x0400..0x0402].copy_from_slice(&[0xAB, 0xCD]);
+    bus.data_bus = 0x1234;
+    bus.agnus.dmacon = DMACON_DMAEN | DMACON_BLTEN;
+    bus.agnus.hpos = 0x20;
+    const USE_A: u16 = 1 << 11;
+    const USE_B: u16 = 1 << 10;
+    // D = B.
+    assert!(!bus.custom_write(0x040, 2, u64::from(USE_A | USE_B | BLTCON0_USE_D | 0x00CC)));
+    assert!(!bus.custom_write(0x042, 2, 0));
+    assert!(!bus.custom_write(0x044, 2, 0xFFFF));
+    assert!(!bus.custom_write(0x046, 2, 0xFFFF));
+    for (reg, ptr) in [
+        (0x050, 0x0000_0400u32),
+        (0x04C, 0x0008_0400),
+        (0x054, 0x0000_0800),
+    ] {
+        assert!(!bus.custom_write(reg, 2, u64::from(ptr >> 16)));
+        assert!(!bus.custom_write(reg + 2, 2, u64::from(ptr & 0xFFFF)));
+    }
+    assert!(!bus.custom_write(0x058, 2, (1 << 6) | 1));
+    let mut guard = 0;
+    while bus.blitter.busy {
+        bus.advance_chipset(1);
+        guard += 1;
+        assert!(guard < 256, "one-word blit must complete");
+    }
+    assert_eq!(&bus.mem.chip_ram[0x0800..0x0802], &[0xAB, 0xCD]);
+}
+
+#[test]
+fn frame_replay_writes_reach_every_repeat_of_smaller_chip_ram_in_the_first_bank() {
+    // 256 KiB of chip RAM repeats through the first bank of an 8372A that
+    // routes its second bank to trapdoor RAM, and the frame RAM image lays
+    // both copies out, so one CPU write is replayed into each.
+    let mut bus = bus_with_chip_and_slow_ram(256 * 1024, 512 * 1024, AgnusRevision::Ecs8372Rev4);
+    let before = bus.current_frame_chip_ram_writes.len();
+    bus.record_cpu_chip_ram_write(0x0100, 2, 0xFFFF);
+    let offsets: Vec<u32> = bus.current_frame_chip_ram_writes[before..]
+        .iter()
+        .map(|write| write.offset)
+        .collect();
+    assert_eq!(offsets, vec![0x0_0100, 0x4_0100]);
+
+    // A full first bank, or a board without the routed bank, logs one copy.
+    for (chip, agnus) in [
+        (512 * 1024, AgnusRevision::Ecs8372Rev4),
+        (256 * 1024, AgnusRevision::Ocs),
+    ] {
+        let mut bus = bus_with_chip_and_slow_ram(chip, 512 * 1024, agnus);
+        let before = bus.current_frame_chip_ram_writes.len();
+        bus.record_cpu_chip_ram_write(0x0100, 2, 0xFFFF);
+        assert_eq!(bus.current_frame_chip_ram_writes.len(), before + 1);
+    }
+}
+
+#[test]
+fn copper_disassembly_reads_a_list_in_the_routed_second_bank() {
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 512 * 1024, AgnusRevision::Ecs8372Rev4);
+    bus.mem.slow_ram[0x7_FFFE..0x8_0000].copy_from_slice(&[0x01, 0x80]);
+    bus.mem.chip_ram[0x7_FFFE..0x8_0000].copy_from_slice(&[0x12, 0x34]);
+    // The Copper fetches $0FFFFE from the trapdoor RAM; the CPU's view of
+    // that address is something else.
+    assert_eq!(bus.peek_copper_word(0x000F_FFFE), 0x0180);
+    assert_ne!(bus.peek_word_any(0x000F_FFFE), 0x0180);
+    // Elsewhere the reader matches the CPU's view.
+    assert_eq!(bus.peek_copper_word(0x0007_FFFE), 0x1234);
+    let bus = bus_with_chip_and_slow_ram(512 * 1024, 512 * 1024, AgnusRevision::Ocs);
+    assert_eq!(
+        bus.peek_copper_word(0x0007_FFFE),
+        bus.peek_word_any(0x0007_FFFE)
+    );
+}
+
+#[test]
+fn frame_ram_image_carries_trapdoor_ram_as_second_bank_for_the_renderer() {
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 256 * 1024, AgnusRevision::Ecs8372Rev4);
+    bus.mem.chip_ram[0x20] = 0x11;
+    bus.mem.slow_ram[0x20] = 0x22;
+    assert_eq!(bus.frame_ram_image_len(), 1024 * 1024);
+    let mut image = Vec::new();
+    bus.fill_frame_ram_image(&mut image);
+    assert_eq!(image.len(), 1024 * 1024);
+    assert_eq!(image[0x20], 0x11);
+    assert_eq!(image[0x8_0020], 0x22);
+    // Past the 256 KiB of trapdoor RAM fitted in the bank.
+    assert!(image[0xC_0000..].iter().all(|&b| b == 0));
+
+    // A CPU write to trapdoor RAM is replayed at its second-bank offset.
+    bus.record_cpu_second_bank_write(0x40, 2, 0xA55A);
+    let write = bus.current_frame_chip_ram_writes.last().expect("logged");
+    assert_eq!(write.offset as usize, 0x8_0040);
+
+    // Other boards keep the plain chip RAM image and log nothing extra.
+    let mut bus = bus_with_chip_and_slow_ram(512 * 1024, 512 * 1024, AgnusRevision::Ocs);
+    assert_eq!(bus.frame_ram_image_len(), 512 * 1024);
+    let before = bus.current_frame_chip_ram_writes.len();
+    bus.record_cpu_second_bank_write(0x40, 2, 0xA55A);
+    assert_eq!(bus.current_frame_chip_ram_writes.len(), before);
+}

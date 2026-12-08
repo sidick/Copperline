@@ -1,6 +1,9 @@
-# Shared cargo-deny policy for the native emulator and its shipped
-# frontends. Run with `cargo deny --all-features --locked check`; CI applies
-# the same file to each standalone manifest.
+# Shared cargo-deny policy for the native emulator, its shipped frontends
+# and the standalone crates with committed lockfiles (cputest-runner, the
+# hostsocket and zz9k WASM boards, bezel-preview). Run with
+# `cargo deny --all-features --locked check`; CI's "Dependency policy" job
+# applies this file to each of those manifests. The fuzz workspace derives
+# its lockfile in CI and is not checked here.
 
 [graph]
 all-features = true
@@ -11,32 +14,31 @@ yanked = "deny"
 # Each exception is dated, narrow, and explains why an upgrade cannot remove
 # it. Published vulnerabilities still fail the job by default.
 ignore = [
-    # 2026-10-14: Wasmtime's component-model handle-table exhaustion does
-    # not affect this build: Cargo.toml disables default features and enables
-    # only cranelift/runtime, without component-model, even with the root's
-    # --all-features. The engine is pinned for plugin save-state replay;
-    # upgrading it requires a ZORR compatibility change. Revisit by
-    # 2027-01-14; remove if component-model is enabled or the pin is upgraded.
-    "RUSTSEC-2026-0363",
-    # 2026-09-07: iroh 1.1 -> netwatch 0.19 -> netlink-packet-core 0.8
-    # uses paste 1.0.15, an unmaintained compile-time token-pasting macro.
-    # No vulnerability or compatible upgrade is available. Remove when
-    # netwatch adopts the newer netlink stack; revisit by 2026-12-07.
-    "RUSTSEC-2024-0436",
+    # 2026-11-18. All chrono releases are marked unmaintained. delharc 0.8
+    # requires it for LHA timestamps, and on Windows iroh's netwatch 0.20
+    # depends on it both directly and through wmi. Remove this exception
+    # when both paths stop pulling in chrono. Review by 2027-02-18.
+    "RUSTSEC-2026-0543",
     # 2026-08-21: unmaintained warning, not a vulnerability, and there is
     # no safe upgrade -- it arrives transitively through
     # winit -> sctk-adwaita -> ab_glyph -> owned_ttf_parser. Revisit when
     # the winit stack moves to the skrifa-based font crates.
     "RUSTSEC-2026-0192",
-    # 2026-08-21: unmaintained warning on bincode 1.x, not a published
-    # vulnerability. It decodes both
-    # the descriptor and the component stream of .clstate save states --
-    # files this project itself treats as untrusted input (see
-    # src/savestate.rs). The format is
-    # length-prefixed and bounds-checked, no known vulnerability is
-    # published against it, and migrating to bincode 2 changes the on-disk
-    # format, so that migration needs its own compatibility change rather
-    # than being hidden in a dependency-policy PR. Revisit by 2026-11-21.
+    # 2026-11-26 (first recorded 2026-08-21): unmaintained warning on
+    # bincode 1.x, not a published vulnerability. Save-state files no longer
+    # use it: .clstate chunks, the descriptor included, are MessagePack
+    # (src/savestate/chunk.rs). bincode only encodes the in-process
+    # snapshots behind reverse debugging, run-ahead and netplay rollback
+    # (M68kMachine::write_state, write_rollback_state). Only the process
+    # that wrote them reads them back, and they never come from a file or
+    # the network: netplay peers and spectators rebuild the machine from its
+    # settings, media and inputs. Those reads still go through
+    # savestate::StateReader, which never sizes a buffer from a length
+    # prefix. The advisory covers every bincode release (3.0 is a
+    # non-functional tombstone, and its authors call 1.3.3 complete), so
+    # clearing it means choosing a different snapshot encoding. As the
+    # snapshots never outlive the process, that is a code change with no
+    # file-format consequence. Review by 2027-02-26.
     "RUSTSEC-2025-0141",
 ]
 
@@ -72,7 +74,7 @@ confidence-threshold = 0.93
 # notices accompany desktop packages in THIRD_PARTY_FONTS.txt.
 [[licenses.exceptions]]
 name = "epaint_default_fonts"
-version = "0.35.0"
+version = "0.37.0"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]
 
 [bans]
@@ -87,16 +89,17 @@ deny = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Project-owned sources: mt32-rs, Coppersynth, and plmpeg-rs are
+# Project-owned sources: m68k-rs, mt32-rs, Coppersynth, and plmpeg-rs are
 # revision-pinned in the manifest; FluxBridge currently follows its
-# maintained main branch. pixels is the one upstream source: the
-# revision-pinned [patch.crates-io] carrying 0.17.2 plus the bounded
-# surface-acquire retry (parasyte/pixels#462, see Cargo.toml) until a release
-# includes it; drop it with the patch.
+# maintained main branch. pixels comes from CopperlineHQ's fork through the
+# revision-pinned [patch.crates-io]: upstream's unreleased bounded
+# surface-acquire retry (parasyte/pixels#462) plus a wgpu 30 port (see
+# Cargo.toml). Drop it with the patch once a pixels release carries both.
 allow-git = [
+    "https://github.com/CopperlineHQ/m68k-rs",
     "https://github.com/CopperlineHQ/mt32-rs",
     "https://github.com/CopperlineHQ/Coppersynth",
     "https://github.com/CopperlineHQ/plmpeg-rs",
     "https://github.com/CopperlineHQ/FluxBridge",
-    "https://github.com/parasyte/pixels",
+    "https://github.com/CopperlineHQ/pixels",
 ]

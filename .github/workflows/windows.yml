@@ -6,7 +6,7 @@ name: Windows
 # jobs produce the portable Windows ZIP plus installer and the prebuilt test
 # executables (packages use the shipping release profile; tests use the optimized ci
 # profile without fat LTO), then the checks fan out in
-# parallel against those artifacts, mirroring ci.yml: the packaged zip is
+# parallel against those artifacts: the packaged zip is
 # booted from a clean directory (and its copperline-ctl / import-uae
 # companions started), and the unit suites plus the probe golden
 # renders (pixel-exact deterministic boots on the bundled AROS ROM) run
@@ -19,9 +19,17 @@ name: Windows
 # SignPath inside the build job (the executables in the ZIP first, then the
 # installer built from that signed ZIP), so every check downstream runs
 # against the signed bytes that get released; see RELEASE.md "Code signing".
+#
+# A v* tag and a manual run build the packages with profile-guided
+# optimisation (build-zip.ps1 -Pgo, which runs tools/pgo-build.sh under Git
+# Bash): an instrumented build, training runs that need only files in this
+# repository, then the build that ships. That is about three times the build,
+# so branch and pull request runs stay plain release builds and keep their
+# cache; the AppImage workflow takes the profile-guided path on every run
+# and is where a change that breaks the training shows up first.
 on:
   push:
-    branches: [main, v1]
+    branches: [main]
     tags: ["v*"]
     paths:
       - "src/**"
@@ -32,6 +40,8 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "build.rs"
+      - "crates/**"
+      - "guest/**"
       - ".cargo/**"
       - "packaging/windows/**"
       - ".github/workflows/windows.yml"
@@ -45,6 +55,8 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "build.rs"
+      - "crates/**"
+      - "guest/**"
       - ".cargo/**"
       - "packaging/windows/**"
       - ".github/workflows/windows.yml"
@@ -64,13 +76,15 @@ on:
 
 concurrency:
   group: windows-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Seed each native build cache on main; PR copies cannot serve other PRs
 # and crowd out the shared entries when several matrices run together.
 jobs:
   build:
-    timeout-minutes: 120
+    # Room for a release's profile-guided build and its two signing
+    # requests, each of which can wait an hour for approval.
+    timeout-minutes: 300
     name: Build Windows packages (${{ matrix.arch }})
     # Compiles the release binary and packages the portable ZIP and installer;
     # the sibling test-bins job compiles the test executables in parallel on
@@ -114,13 +128,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          # llvm-profdata from the same LLVM as rustc, to merge the training
+          # profiles of a profile-guided build.
+          components: llvm-tools
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only a push saves it: a manual run on main is profile-guided,
+          # and its crates would be of no use to the plain builds.
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
           key: windows-zip-${{ matrix.target }}
       - name: Build release zip
         shell: pwsh
-        run: packaging/windows/build-zip.ps1 -Target ${{ matrix.target }}
+        env:
+          # What ships is profile-guided: release tags, and manual runs,
+          # which attach to a release or try this path on a branch.
+          COPPERLINE_PGO: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '1' || '0' }}
+        run: |
+          if ($env:COPPERLINE_PGO -eq "1") {
+            packaging/windows/build-zip.ps1 -Target ${{ matrix.target }} -Pgo
+          } else {
+            packaging/windows/build-zip.ps1 -Target ${{ matrix.target }}
+          }
       - name: Locate artifact
         id: artifact
         shell: pwsh
@@ -343,6 +371,9 @@ jobs:
             }
           }
           if (-not (Test-Path ci-bins\bin\copperline.exe)) { throw "copperline.exe was not staged" }
+          # The checkout these binaries were compiled in, for the test jobs
+          # (packaging/windows/reach-build-checkout.ps1).
+          (Get-Location).Path | Set-Content -Path ci-bins\checkout-path.txt
           Get-ChildItem ci-bins, ci-bins\bin
       - name: Upload binaries for the test jobs
         uses: actions/upload-artifact@v7
@@ -513,6 +544,12 @@ jobs:
         with:
           name: windows-test-bins-${{ matrix.arch }}
           path: ci-bins
+      - name: Reach the build job's checkout
+        shell: pwsh
+        # The binaries find fixtures and the emulator under the checkout
+        # they were compiled in, which can be on the other drive from this
+        # job's (see the script).
+        run: packaging/windows/reach-build-checkout.ps1 -RecordPath ci-bins\checkout-path.txt
       - name: Unit tests
         shell: pwsh
         # The inline #[cfg(test)] suites in the lib and binaries, prebuilt
@@ -530,8 +567,8 @@ jobs:
         shell: pwsh
         # The suites spawn copperline.exe, copperline-ctl.exe, and the other
         # ordinary binaries through compile-time CARGO_BIN_EXE_* paths under
-        # the --target build directory (the same absolute path in every job
-        # of this repo on hosted runners), so restore everything the
+        # the --target build directory of the test-bins job's checkout,
+        # which the step above makes lead here, so restore everything the
         # test-bins job staged there first.
         run: |
           $ErrorActionPreference = "Stop"
@@ -571,6 +608,12 @@ jobs:
         with:
           name: windows-test-bins-${{ matrix.arch }}
           path: ci-bins
+      - name: Reach the build job's checkout
+        shell: pwsh
+        # The binaries find fixtures and the emulator under the checkout
+        # they were compiled in, which can be on the other drive from this
+        # job's (see the script).
+        run: packaging/windows/reach-build-checkout.ps1 -RecordPath ci-bins\checkout-path.txt
       - name: Probe golden renders
         shell: pwsh
         # tests/probe_golden.rs is fully self-contained (committed probe
@@ -583,8 +626,8 @@ jobs:
         # re-bless workflow.
         #
         # The test harness spawns the emulator through the compile-time
-        # CARGO_BIN_EXE_copperline path, which on hosted runners is the same
-        # absolute path in every job of this repo -- hence the copy of the
+        # CARGO_BIN_EXE_copperline path, under the test-bins job's checkout
+        # (which the step above makes lead here) -- hence the copy of the
         # staged binaries into the --target build directory before running.
         run: |
           $ErrorActionPreference = "Stop"

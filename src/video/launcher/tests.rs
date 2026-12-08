@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn host_cd_drive_row_names_a_drive_and_never_clears_an_image() {
+    // Written the way each host names a drive, so the row recognises it
+    // without the drive having to exist on the machine running the test.
+    let drive = if cfg!(windows) { "Z:" } else { "/dev/sr9" };
+    let raw = RawConfig::parse(&format!(
+        "[machine]\nprofile = \"CD32\"\n[cd]\nimage = '{drive}'\n"
+    ))
+    .unwrap();
+    let mut setup = MachineSetup::from_raw(&raw).unwrap();
+    assert_eq!(setup.value_label(F::CdHostDrive), drive);
+    assert_eq!(
+        setup.value_label(F::CdImage),
+        drive,
+        "the whole name, not sr9"
+    );
+    assert_eq!(setup.to_raw().cd.image.as_deref(), Some(drive));
+    // The drive in force is the last option (it was added for not being
+    // found), so a step forward wraps round to Off and lets it go.
+    setup.cycle(F::CdHostDrive, true);
+    assert_eq!(setup.value_label(F::CdHostDrive), "Off");
+    assert_eq!(setup.to_raw().cd.image, None);
+
+    let raw =
+        RawConfig::parse("[machine]\nprofile = \"CD32\"\n[cd]\nimage = \"game.cue\"\n").unwrap();
+    let setup = MachineSetup::from_raw(&raw).unwrap();
+    assert_eq!(
+        setup.value_label(F::CdHostDrive),
+        "Off",
+        "an image is no drive"
+    );
+    assert_eq!(setup.value_label(F::CdImage), "game.cue");
+}
+
+#[test]
 fn host_monitor_picker_preserves_saved_and_disconnected_choices() {
     use crate::config::HostMonitor;
     let raw = RawConfig::parse("[display]\nmonitor = \"2\"\n").unwrap();
@@ -74,8 +108,6 @@ fn keys_without_launcher_rows_survive_run_and_save() {
          tv_v_centre = -2\n\
          [clipboard]\n\
          share = true\n\
-         [recording]\n\
-         clip_seconds = 5\n\
          [machine]\n\
          rtc_time = \"2005-03-18 01:58:29\"\n\
          rtc_frozen = true\n",
@@ -123,6 +155,31 @@ fn carried_keys_follow_the_edits_they_depend_on() {
     MachineSetup::from_raw(&out).expect("the edited machine still validates");
 }
 
+/// `[[tape]]` drives have no rows on the config screen: they survive a
+/// round trip untouched, and go when the edit takes their SCSI ID or the
+/// controller away.
+#[test]
+fn tape_drives_ride_through_the_config_screen() {
+    let raw: RawConfig = toml::from_str(
+        "[scsi]\ncontroller = \"a2091\"\n\n\
+         [[tape]]\nunit = 4\npath = \"backups\"\nwrite_protect = true\n\n\
+         [[tape]]\nunit = 5\npath = \"one.tar\"\n",
+    )
+    .unwrap();
+    let mut setup = MachineSetup::from_raw(&raw).unwrap();
+    assert_eq!(setup.to_raw().tape, raw.tape);
+
+    // A disk put on ID 4 displaces the tape there; the other stays.
+    setup.scsi_units[4] = Some(std::path::PathBuf::from("disk.hdf"));
+    let out = setup.to_raw();
+    assert_eq!(out.tape.len(), 1);
+    assert_eq!(out.tape[0].unit, 5);
+
+    // Without the controller there is nothing for a tape to sit on.
+    setup.scsi_controller = None;
+    assert!(setup.to_raw().tape.is_empty());
+}
+
 #[test]
 fn run_ahead_frames_survives_the_config_screen_round_trip() {
     let raw: RawConfig = toml::from_str("[emulation]\nrun_ahead_frames = 2\n").unwrap();
@@ -156,6 +213,22 @@ fn warp_boot_rows_cycle_and_round_trip() {
     let out = setup.to_raw();
     assert_eq!(out.emulation.warp_until, None);
     assert_eq!(out.emulation.warp_boot, None);
+}
+
+#[test]
+fn warp_input_yield_row_cycles_and_round_trips() {
+    let raw: RawConfig = toml::from_str("").unwrap();
+    let mut setup = MachineSetup::from_raw(&raw).unwrap();
+    // Default: on, nothing emitted.
+    assert_eq!(setup.value_label(F::WarpInputYield), "Enabled");
+    assert_eq!(setup.to_raw().emulation.warp_input_yield, None);
+    setup.cycle(F::WarpInputYield, true);
+    assert_eq!(setup.value_label(F::WarpInputYield), "Disabled");
+    assert_eq!(setup.to_raw().emulation.warp_input_yield, Some(false));
+
+    let raw: RawConfig = toml::from_str("[emulation]\nwarp_input_yield = false\n").unwrap();
+    let setup = MachineSetup::from_raw(&raw).unwrap();
+    assert_eq!(setup.to_raw().emulation.warp_input_yield, Some(false));
 }
 
 #[test]
@@ -3938,17 +4011,19 @@ fn sub_pages_of_hdd_cd() {
 fn av_emu_categories() {
     use LauncherField as F;
     // Only "A/V & Emu" (the Audio default) is a strip tab; Video, Display,
-    // Emulation and Paths are its categories.
+    // Emulation, Paths and Recording are its categories.
     assert!(TABS.contains(&LauncherTab::AvAudio));
     assert!(!TABS.contains(&LauncherTab::AvVideo));
     assert!(!TABS.contains(&LauncherTab::AvDisplay));
     assert!(!TABS.contains(&LauncherTab::AvEmulation));
     assert!(!TABS.contains(&LauncherTab::AvPaths));
+    assert!(!TABS.contains(&LauncherTab::AvRecording));
     for t in [
         LauncherTab::AvVideo,
         LauncherTab::AvDisplay,
         LauncherTab::AvEmulation,
         LauncherTab::AvPaths,
+        LauncherTab::AvRecording,
     ] {
         // They keep the A/V strip entry lit and have no Back button --
         // categories switch between each other via the top nav row.
@@ -3965,10 +4040,12 @@ fn av_emu_categories() {
             ("Display", LauncherTab::AvDisplay),
             ("Emulation", LauncherTab::AvEmulation),
             ("Paths", LauncherTab::AvPaths),
+            ("Recording", LauncherTab::AvRecording),
         ]
     );
     assert_eq!(LauncherTab::AvVideo.nav_options(), nav);
     assert_eq!(LauncherTab::AvDisplay.nav_options(), nav);
+    assert_eq!(LauncherTab::AvRecording.nav_options(), nav);
     assert!(LauncherTab::AvAudio.has_top_nav());
     assert!(LauncherTab::Storage.has_top_nav());
     assert!(!LauncherTab::System.has_top_nav());
@@ -3995,6 +4072,181 @@ fn av_emu_categories() {
     assert!(page(LauncherTab::AvEmulation)
         .iter()
         .any(|r| r.field == F::PowerOn));
+    // Recording holds the clip and video settings, and nothing else does.
+    let recording = page(LauncherTab::AvRecording);
+    for field in [
+        F::RecordingClipFormat,
+        F::RecordingClipSeconds,
+        F::RecordingClipFps,
+        F::RecordingVideoFormat,
+        F::RecordingFfmpeg,
+    ] {
+        assert!(recording.iter().any(|r| r.field == field), "{field:?}");
+        for other in [
+            LauncherTab::AvAudio,
+            LauncherTab::AvVideo,
+            LauncherTab::AvDisplay,
+            LauncherTab::AvEmulation,
+            LauncherTab::AvPaths,
+        ] {
+            assert!(page(other).iter().all(|r| r.field != field), "{field:?}");
+        }
+    }
+}
+
+/// The Recording page owns `[recording]`: a configuration's choices load
+/// into its rows, reach the machine Run starts, and come back out of Save
+/// as they went in -- while an untouched page writes nothing at all.
+#[test]
+fn recording_page_round_trips_the_recording_section() {
+    use crate::config::VideoFormat;
+    use crate::gifclip::ClipFormat;
+    assert_eq!(
+        MachineSetup::default().to_raw().recording,
+        crate::config::RawRecording::default()
+    );
+
+    let raw = RawConfig::parse(
+        "[recording]\n\
+         clip_format = \"apng\"\n\
+         clip_seconds = 30\n\
+         clip_fps = 50\n\
+         video_format = \"mp4\"\n\
+         ffmpeg = \"/opt/tools/ffmpeg\"\n",
+    )
+    .unwrap();
+    let setup = MachineSetup::from_raw(&raw).unwrap();
+    assert_eq!(setup.value_label(F::RecordingClipFormat), "APNG (lossless)");
+    assert_eq!(setup.value_label(F::RecordingClipSeconds), "30 s");
+    assert_eq!(setup.value_label(F::RecordingClipFps), "50 fps");
+    assert_eq!(setup.value_label(F::RecordingVideoFormat), "MP4 (H.264)");
+    assert_eq!(
+        setup.full_path_label(F::RecordingFfmpeg).as_deref(),
+        Some("/opt/tools/ffmpeg")
+    );
+
+    let cfg = setup.build_config().unwrap();
+    assert_eq!(cfg.recording.clip_format, ClipFormat::Apng);
+    assert_eq!(cfg.recording.clip_seconds, 30);
+    assert_eq!(cfg.recording.clip_fps, 50);
+    assert_eq!(cfg.recording.video_format, VideoFormat::Mp4);
+    assert_eq!(
+        cfg.recording.ffmpeg.as_deref(),
+        Some(Path::new("/opt/tools/ffmpeg"))
+    );
+
+    let out = setup.to_raw();
+    assert_eq!(out.recording, raw.recording);
+    let reread = RawConfig::parse(&out.to_toml_string().unwrap()).unwrap();
+    assert_eq!(reread.recording, raw.recording);
+}
+
+#[test]
+fn recording_rows_step_through_their_choices() {
+    let mut s = MachineSetup::default();
+
+    // The two formats flip between the Recording menu's own choices, and
+    // the default writes nothing.
+    assert_eq!(s.value_label(F::RecordingClipFormat), "GIF (256 cols)");
+    s.cycle(F::RecordingClipFormat, true);
+    assert_eq!(s.to_raw().recording.clip_format.as_deref(), Some("apng"));
+    s.cycle(F::RecordingClipFormat, true);
+    assert_eq!(s.to_raw().recording.clip_format, None);
+    assert_eq!(s.value_label(F::RecordingVideoFormat), "AVI (lossless)");
+    s.cycle(F::RecordingVideoFormat, false);
+    assert_eq!(s.to_raw().recording.video_format.as_deref(), Some("mp4"));
+    s.cycle(F::RecordingVideoFormat, false);
+    assert_eq!(s.to_raw().recording.video_format, None);
+
+    // The length runs from the ring off up to the longest accepted, and
+    // wraps at both ends.
+    assert_eq!(s.value_label(F::RecordingClipSeconds), "10 s");
+    s.cycle(F::RecordingClipSeconds, false);
+    assert_eq!(s.value_label(F::RecordingClipSeconds), "5 s");
+    s.cycle(F::RecordingClipSeconds, false);
+    assert_eq!(s.value_label(F::RecordingClipSeconds), "Disabled");
+    assert_eq!(s.to_raw().recording.clip_seconds, Some(0));
+    s.cycle(F::RecordingClipSeconds, false);
+    assert_eq!(s.clip_seconds, crate::gifclip::MAX_CLIP_SECONDS);
+    s.cycle(F::RecordingClipSeconds, true);
+    assert_eq!(s.value_label(F::RecordingClipSeconds), "Disabled");
+
+    // A hand-written length between two steps snaps to the nearer first.
+    let raw = RawConfig::parse("[recording]\nclip_seconds = 7\n").unwrap();
+    let mut odd = MachineSetup::from_raw(&raw).unwrap();
+    assert_eq!(odd.value_label(F::RecordingClipSeconds), "7 s");
+    odd.cycle(F::RecordingClipSeconds, true);
+    assert_eq!(odd.value_label(F::RecordingClipSeconds), "10 s");
+
+    // Automatic says what it comes to on this machine's standard.
+    assert_eq!(s.value_label(F::RecordingClipFps), "Auto (25 fps)");
+    s.cycle(F::Video, true);
+    assert_eq!(s.video, VideoStandard::Ntsc);
+    assert_eq!(s.value_label(F::RecordingClipFps), "Auto (30 fps)");
+    s.cycle(F::RecordingClipFps, true);
+    assert_eq!(s.value_label(F::RecordingClipFps), "10 fps");
+    assert_eq!(s.to_raw().recording.clip_fps, Some(10));
+    s.cycle(F::RecordingClipFps, false);
+    s.cycle(F::RecordingClipFps, false);
+    assert_eq!(s.clip_fps, crate::gifclip::MAX_CLIP_FPS);
+    MachineSetup::from_raw(&s.to_raw()).expect("every step validates");
+}
+
+/// Only an MP4 runs ffmpeg, so its row is there only for MP4. Unset, it
+/// names the ffmpeg the search found (or says there is none) without
+/// writing it; a chosen one is written whatever the format, so a spell
+/// on AVI does not forget it.
+#[test]
+fn ffmpeg_row_shows_for_mp4_and_names_the_ffmpeg_in_use() {
+    let mut s = MachineSetup::default();
+    assert!(s.row_hidden(F::RecordingFfmpeg));
+    s.cycle(F::RecordingVideoFormat, true);
+    assert_eq!(s.video_format, crate::config::VideoFormat::Mp4);
+    assert!(!s.row_hidden(F::RecordingFfmpeg));
+
+    s.ffmpeg_found = None;
+    assert_eq!(
+        s.full_path_label(F::RecordingFfmpeg).as_deref(),
+        Some("(not found)")
+    );
+    s.ffmpeg_found = Some(PathBuf::from("/usr/local/bin/ffmpeg"));
+    assert_eq!(
+        s.full_path_label(F::RecordingFfmpeg).as_deref(),
+        Some("/usr/local/bin/ffmpeg")
+    );
+    assert_eq!(s.path(F::RecordingFfmpeg), None);
+    assert_eq!(s.to_raw().recording.ffmpeg, None);
+
+    s.set_path(F::RecordingFfmpeg, PathBuf::from("/opt/ffmpeg-7/ffmpeg"));
+    assert_eq!(
+        s.full_path_label(F::RecordingFfmpeg).as_deref(),
+        Some("/opt/ffmpeg-7/ffmpeg")
+    );
+    s.cycle(F::RecordingVideoFormat, true);
+    assert!(s.row_hidden(F::RecordingFfmpeg));
+    assert_eq!(
+        s.to_raw().recording.ffmpeg.as_deref(),
+        Some("/opt/ffmpeg-7/ffmpeg")
+    );
+    s.clear_path(F::RecordingFfmpeg);
+    assert_eq!(s.to_raw().recording.ffmpeg, None);
+}
+
+/// Recording is host output, not machine: switching model resets the
+/// machine's settings and leaves these as they were, the same as when they
+/// had no rows and simply rode along.
+#[test]
+fn a_model_switch_keeps_the_recording_choices() {
+    let mut s = MachineSetup::default();
+    s.cycle(F::RecordingClipFormat, true);
+    s.cycle(F::RecordingClipSeconds, true);
+    s.cycle(F::RecordingClipFps, true);
+    s.cycle(F::RecordingVideoFormat, true);
+    s.set_path(F::RecordingFfmpeg, PathBuf::from("/opt/ffmpeg"));
+    let before = s.to_raw().recording;
+    assert_ne!(before, crate::config::RawRecording::default());
+    s.select_model(Some(MachineModel::A1200));
+    assert_eq!(s.to_raw().recording, before);
 }
 
 #[test]
@@ -4946,10 +5198,12 @@ fn the_freezer_cartridge_row_cycles_and_round_trips() {
     let mut s = MachineSetup::default();
     // No cartridge is the baseline, so nothing is written until one is
     // fitted.
+    assert!(s.row_hidden(LauncherField::CartridgeRom));
     assert_eq!(s.value_label(LauncherField::Cartridge), "None");
     assert!(s.to_raw().cartridge.model.is_none());
 
     s.cycle(LauncherField::Cartridge, true);
+    assert!(!s.row_hidden(LauncherField::CartridgeRom));
     assert_eq!(s.value_label(LauncherField::Cartridge), "HRTMon");
     let raw = s.to_raw();
     assert_eq!(raw.cartridge.model.as_deref(), Some("hrtmon"));
@@ -4963,11 +5217,26 @@ fn the_freezer_cartridge_row_cycles_and_round_trips() {
     assert_eq!(back.value_label(LauncherField::Cartridge), "HRTMon");
 
     s.cycle(LauncherField::Cartridge, true);
+    assert!(!s.row_hidden(LauncherField::CartridgeRom));
+    assert_eq!(s.value_label(LauncherField::Cartridge), "DeMoN II");
+    assert!(s.build_config().is_err());
+    s.set_path(
+        LauncherField::CartridgeRom,
+        PathBuf::from("/roms/demon.rom"),
+    );
+    let cfg = s.build_config().unwrap();
+    assert_eq!(cfg.cartridge.model, Some(CartridgeModel::Demon2));
+    assert_eq!(
+        cfg.cartridge.rom.as_deref(),
+        Some(std::path::Path::new("/roms/demon.rom"))
+    );
+    s.cycle(LauncherField::Cartridge, true);
+    assert!(s.row_hidden(LauncherField::CartridgeRom));
     assert_eq!(s.value_label(LauncherField::Cartridge), "None");
     assert!(s.to_raw().cartridge.model.is_none());
 
-    // An image of the user's own has no row of its own: it rides along
-    // while the cartridge stays fitted and goes when it is unfitted.
+    // An explicit image survives the configuration round trip and clears
+    // when the user removes the cartridge.
     let raw: RawConfig =
         toml::from_str("[cartridge]\nmodel = \"hrtmon\"\nrom = \"/roms/hrtmon.rom\"\n").unwrap();
     let mut setup = MachineSetup::from_raw(&raw).unwrap();
@@ -4976,7 +5245,7 @@ fn the_freezer_cartridge_row_cycles_and_round_trips() {
         setup.to_raw().cartridge.rom.as_deref(),
         Some("/roms/hrtmon.rom")
     );
-    setup.cycle(LauncherField::Cartridge, true);
+    setup.cycle(LauncherField::Cartridge, false);
     assert!(setup.to_raw().cartridge.model.is_none());
     assert!(setup.to_raw().cartridge.rom.is_none());
 }
@@ -5490,13 +5759,14 @@ fn shader_cycles_the_presets_and_round_trips_through_raw() {
 
     // With no user shader configured the picker offers the presets only,
     // and wraps straight back to Off.
-    for expected in ["Scanlines", "Mask", "CRT (1084)", "Disabled"] {
+    for expected in ["Scanlines", "Mask", "CRT (1084)", "CRT (TV)", "Disabled"] {
         s.cycle(LauncherField::Shader, true);
         assert_eq!(s.value_label(LauncherField::Shader), expected);
     }
     // Backwards from Off lands on the last preset, not on Custom.
     s.cycle(LauncherField::Shader, false);
-    assert_eq!(s.shader, ShaderMode::Crt);
+    assert_eq!(s.shader, ShaderMode::Tv);
+    assert_eq!(s.to_raw().display.shader.as_deref(), Some("tv"));
 
     s.cycle(LauncherField::Shader, true);
     s.cycle(LauncherField::Shader, true);
@@ -5542,7 +5812,7 @@ fn a_configured_user_shader_stays_in_the_shader_cycle() {
     // back keeps its path.
     s.cycle(LauncherField::Shader, true);
     assert_eq!(s.shader, ShaderMode::None);
-    for _ in 0..4 {
+    for _ in 0..5 {
         s.cycle(LauncherField::Shader, true);
     }
     assert_eq!(s.shader, custom);
@@ -5570,6 +5840,7 @@ fn every_shader_name_parses_back_to_its_own_mode() {
         ShaderMode::Scanlines,
         ShaderMode::Mask,
         ShaderMode::Crt,
+        ShaderMode::Tv,
         ShaderMode::Custom(PathBuf::from("shaders/Aperture.wgsl")),
     ] {
         let name = shader_name(&mode);
@@ -5969,11 +6240,11 @@ fn lide_drives_take_their_place_after_ide_and_scsi_in_the_boot_order() {
     assert_eq!(s.boot_priority_row_count(), 3);
 }
 
-/// The boot order runs onto a second page only when it outgrows the first,
-/// and a drive's page follows its position among the drives actually listed
-/// -- not its position in the table.
+/// The boot order scrolls only when it outgrows the page, a drive's place in
+/// the list is its position among the drives actually listed -- not its
+/// position in the table -- and every drive can be scrolled into view.
 #[test]
-fn a_long_boot_order_pages_and_a_short_one_does_not() {
+fn a_long_boot_order_scrolls_and_a_short_one_does_not() {
     use LauncherField as F;
     let mut s = MachineSetup::default();
     s.select_model(Some(MachineModel::A1200));
@@ -5982,20 +6253,17 @@ fn a_long_boot_order_pages_and_a_short_one_does_not() {
         s.set_path(f, PathBuf::from("lide.hdf"));
     }
 
-    // Two IDE bays and four Lide drives: six rows, one page, and the note
-    // still has room under them. No SCSI in between, so every Lide drive
-    // stays on the first page -- paging counts drives listed, not table
-    // positions.
+    // Two IDE bays and four Lide drives: six rows, all in view. No SCSI in
+    // between, so the last Lide drive ranks sixth -- drives listed, not
+    // table positions.
     assert_eq!(s.boot_priority_row_count(), 6);
-    assert!(!s.boot_priority_has_second_page());
-    assert_eq!(
-        s.boot_page_of(F::LideDrive3Boot),
-        Some(LauncherTab::BootPriority)
-    );
+    assert!(!s.boot_order_scrolls());
+    assert_eq!(s.boot_rank(F::LideDrive3Boot), Some(5));
+    assert_eq!(s.boot_rank(F::SectionHeader), None);
+    s.scroll_boot_order(3);
+    assert_eq!(s.boot_scroll(), 0, "a list that fits has nowhere to go");
 
-    // Fill the SCSI chain as well and the order outgrows one page. The
-    // first nine drives stay; the rest move over, and the note goes to
-    // make room for them.
+    // Fill the SCSI chain as well and the order outgrows the page.
     s.cycle(F::ScsiController, true);
     for f in [
         F::ScsiUnit0,
@@ -6009,39 +6277,59 @@ fn a_long_boot_order_pages_and_a_short_one_does_not() {
         s.set_path(f, PathBuf::from("scsi.hdf"));
     }
     assert_eq!(s.boot_priority_row_count(), 13);
-    assert!(s.boot_priority_has_second_page());
+    assert!(s.boot_order_scrolls());
+    let on_page = |s: &MachineSetup| -> Vec<F> {
+        rows(
+            LauncherTab::BootPriority,
+            Default::default(),
+            Default::default(),
+            false,
+            false,
+        )
+        .iter()
+        .map(|r| r.field)
+        .filter(|&f| f != F::SectionHeader && s.row_on_page(LauncherTab::BootPriority, f))
+        .collect()
+    };
+    // At the top, the two IDE bays and seven SCSI units fill the page.
+    let top = on_page(&s);
+    assert_eq!(top.len(), BOOTPRI_PAGE_ROWS);
+    assert_eq!(top.first(), Some(&F::IdeMasterBoot));
+    assert_eq!(top.last(), Some(&F::ScsiUnit6Boot));
+    // The column titles stay whatever the list is scrolled to.
+    s.scroll_boot_order(1);
+    assert!(s.row_on_page(LauncherTab::BootPriority, F::SectionHeader));
+    // A row down, the first drive goes and the next comes in.
+    let one_down = on_page(&s);
+    assert_eq!(one_down.first(), Some(&F::IdeSlaveBoot));
+    assert_eq!(one_down.last(), Some(&F::LideDrive0Boot));
+    // Scrolling stops at the end of the list, the page still full.
+    s.scroll_boot_order(100);
+    assert_eq!(s.boot_scroll(), 13 - BOOTPRI_PAGE_ROWS);
+    let bottom = on_page(&s);
+    assert_eq!(bottom.len(), BOOTPRI_PAGE_ROWS);
+    assert_eq!(bottom.last(), Some(&F::LideDrive3Boot));
+    s.scroll_boot_order(-100);
+    assert_eq!(s.boot_scroll(), 0);
 
-    // Two IDE bays and seven SCSI units fill the first page exactly; all
-    // four Lide drives fall onto the second.
-    for f in [F::IdeMasterBoot, F::IdeSlaveBoot, F::ScsiUnit6Boot] {
-        assert_eq!(s.boot_page_of(f), Some(LauncherTab::BootPriority), "{f:?}");
-    }
-    for f in [
-        F::LideDrive0Boot,
-        F::LideDrive1Boot,
-        F::LideDrive2Boot,
-        F::LideDrive3Boot,
-    ] {
-        assert_eq!(
-            s.boot_page_of(f),
-            Some(LauncherTab::BootPriorityMore(2)),
-            "{f:?}"
-        );
-    }
-    // Neither page draws more rows than one holds.
-    for tab in [LauncherTab::BootPriority, LauncherTab::BootPriorityMore(2)] {
-        let drawn = rows(tab, Default::default(), Default::default(), false, false)
-            .iter()
-            .filter(|r| s.row_on_page(tab, r.field))
-            .count();
-        assert!(drawn <= BOOTPRI_PAGE_ROWS + 1, "{tab:?} draws {drawn}");
-    }
-    assert_eq!(s.boot_priority_page_count(), 2);
+    // Revealing a drive scrolls just far enough to show it, either way.
+    // The second Lide drive is the eleventh drive listed.
+    s.reveal_boot_drive(F::LideDrive1Boot);
+    assert_eq!(s.boot_scroll(), 10 + 1 - BOOTPRI_PAGE_ROWS);
+    assert!(s.row_on_page(LauncherTab::BootPriority, F::LideDrive1Boot));
+    s.reveal_boot_drive(F::LideDrive0Boot);
+    assert_eq!(
+        s.boot_scroll(),
+        10 + 1 - BOOTPRI_PAGE_ROWS,
+        "already in view"
+    );
+    s.reveal_boot_drive(F::IdeMasterBoot);
+    assert_eq!(s.boot_scroll(), 0);
 
-    // Fill every copperhf unit too: 20 rows, and the pagination grows a
-    // third page rather than silently stranding the overflow -- the exact
-    // capacity bug the fixed two-page implementation had when copperhf's
-    // seven rows first landed.
+    // Fill every copperhf unit and the SF2000 SD card too: every slot the
+    // table has, and each of them can still be brought into view -- the
+    // capacity bug a fixed number of pages had when copperhf's seven rows
+    // first landed cannot come back.
     for f in [
         F::CopperhfUnit0,
         F::CopperhfUnit1,
@@ -6053,71 +6341,36 @@ fn a_long_boot_order_pages_and_a_short_one_does_not() {
     ] {
         s.set_path(f, PathBuf::from("copperhf.hdf"));
     }
-    // ...and the SF2000 SD card, one more row on the third page.
     s.set_path(F::Sf2000SdCard, PathBuf::from("sf2000sd.img"));
-    assert_eq!(s.boot_priority_row_count(), 21);
-    assert_eq!(s.boot_priority_page_count(), 3);
-
-    // With every slot filled, each page draws exactly its share -- the same
-    // filter the draw path uses, not a re-stated cap -- and every listed
-    // row is reachable on exactly one page.
-    let pages = [
-        LauncherTab::BootPriority,
-        LauncherTab::BootPriorityMore(2),
-        LauncherTab::BootPriorityMore(3),
-    ];
-    let per_page: Vec<usize> = pages
-        .iter()
-        .map(|&tab| {
-            BOOTPRI_ROWS
-                .iter()
-                .filter(|r| s.row_on_page(tab, r.field))
-                .count()
-        })
-        .collect();
-    assert_eq!(per_page, vec![BOOTPRI_PAGE_ROWS, BOOTPRI_PAGE_ROWS, 3]);
+    assert_eq!(s.boot_priority_row_count(), BOOTPRI_ROWS.len());
     for row in BOOTPRI_ROWS.iter() {
-        let on = pages
-            .iter()
-            .filter(|&&tab| s.row_on_page(tab, row.field))
-            .count();
-        assert_eq!(on, 1, "{:?} reachable on exactly one page", row.field);
+        s.reveal_boot_drive(row.field);
+        assert!(
+            s.row_on_page(LauncherTab::BootPriority, row.field),
+            "{:?} can be scrolled into view",
+            row.field
+        );
+        assert_eq!(on_page(&s).len(), BOOTPRI_PAGE_ROWS);
     }
 
-    // "Next Page >" walks forward through every page and stops at the last.
-    assert_eq!(
-        s.boot_priority_next_page(LauncherTab::BootPriority),
-        Some(LauncherTab::BootPriorityMore(2))
-    );
-    assert_eq!(
-        s.boot_priority_next_page(LauncherTab::BootPriorityMore(2)),
-        Some(LauncherTab::BootPriorityMore(3))
-    );
-    assert_eq!(
-        s.boot_priority_next_page(LauncherTab::BootPriorityMore(3)),
-        None
-    );
+    // A setup swapped in under the panel (Load..., Defaults) with fewer
+    // drives holds the scroll inside its own list.
+    s.scroll_boot_order(100);
+    for f in [
+        F::CopperhfUnit0,
+        F::CopperhfUnit1,
+        F::CopperhfUnit2,
+        F::CopperhfUnit3,
+        F::CopperhfUnit4,
+        F::CopperhfUnit5,
+        F::CopperhfUnit6,
+    ] {
+        s.clear_path(f);
+    }
+    assert_eq!(s.boot_priority_row_count(), 14);
+    assert_eq!(s.boot_scroll(), 14 - BOOTPRI_PAGE_ROWS);
+    assert_eq!(on_page(&s).len(), BOOTPRI_PAGE_ROWS);
 
-    // A setup swapped in under the panel (Load..., Defaults) may not have
-    // the page the session was standing on; a vanished page settles back to
-    // the first.
-    assert_eq!(
-        s.settle_tab(LauncherTab::BootPriorityMore(3)),
-        LauncherTab::BootPriorityMore(3),
-        "a full machine keeps its third page"
-    );
-    let empty = MachineSetup::default();
-    assert_eq!(
-        empty.settle_tab(LauncherTab::BootPriorityMore(2)),
-        LauncherTab::BootPriority
-    );
-    assert_eq!(empty.settle_tab(LauncherTab::Lide), LauncherTab::Lide);
-
-    // Back on a later page returns to the first, not to Storage.
-    assert_eq!(
-        LauncherTab::BootPriorityMore(2).parent_tab(),
-        Some(LauncherTab::BootPriority)
-    );
     assert_eq!(
         LauncherTab::BootPriority.parent_tab(),
         Some(LauncherTab::Storage)

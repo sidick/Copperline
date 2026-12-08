@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Animated GIF clip export: the rolling "last N seconds" ring behind the
-//! window's Save Clip as GIF item, and the streaming capture behind the
-//! headless `--gif-after` flag. Both feed the same [`GifWriter`], so a clip
-//! saved from the window and one captured headlessly are the same picture.
+//! Animated clip export: the rolling "last N seconds" ring behind the
+//! window's Save Clip item, and the streaming capture behind the headless
+//! `--gif-after` flag. Both feed the same [`ClipWriter`] -- a GIF through
+//! [`GifWriter`] or an APNG through [`ApngWriter`] (the `apng` module) --
+//! so a clip saved from the window and one captured headlessly are the
+//! same picture.
 //!
 //! Frames arrive stamped with emulated time (one timestamp per presented
 //! frame) and are thinned to the clip rate by a [`FrameSelector`] before
@@ -21,6 +23,14 @@
 //! covers, and a stretch that presented no frames (a warp burst) plays as
 //! one long delay rather than a burst of catch-up frames.
 //!
+//! Browsers show a frame whose delay is 0 or 1 cs for 10 cs, so no frame
+//! is written shorter than [`MIN_GIF_DELAY_CS`]: a frame that would be
+//! replaced sooner gives its slot to the newer picture. A clip rate above
+//! 50 fps (or 60 Hz fields thinned to more than about 45 fps) therefore
+//! drops frames instead of playing them slowly. Only the final frame can
+//! be lengthened by this, by at most a centisecond: a final frame whose
+//! slot rounds to nothing is left out unless it is the only one.
+//!
 //! Everything here is a pure function of the frames and their timestamps,
 //! so the same emulated run produces a byte-identical file.
 
@@ -32,13 +42,21 @@ use std::path::Path;
 
 use crate::chipset::agnus::VideoStandard;
 
+mod apng;
+pub use apng::{ApngWriter, MIN_APNG_DELAY_MS};
+
 /// `[recording] clip_seconds` default: the ring keeps the last ten seconds.
 pub const DEFAULT_CLIP_SECONDS: u32 = 10;
 /// Upper bound on `[recording] clip_seconds` / `--gif-seconds`.
 pub const MAX_CLIP_SECONDS: u32 = 120;
-/// Upper bound on `[recording] clip_fps`: a GIF cannot usefully exceed the
-/// field rate, and browsers clamp delays shorter than 2 cs anyway.
+/// Upper bound on `[recording] clip_fps`: a clip cannot usefully exceed
+/// the field rate. A GIF plays at most 50 frames per second (see
+/// [`MIN_GIF_DELAY_CS`]); faster rates drop frames rather than slow down.
 pub const MAX_CLIP_FPS: u32 = 60;
+/// The shortest frame delay a GIF is written with. Browsers show a frame
+/// of 0 or 1 cs for 10 cs, which would play those frames ten times too
+/// slowly, so 2 cs (50 fps) is the fastest a GIF frame can change.
+pub const MIN_GIF_DELAY_CS: i64 = 2;
 /// Memory ceiling for the interactive ring. Indexed frames of the full
 /// 716-column presentation are ~385 KiB, so ten seconds at 25 fps of
 /// constantly changing pictures is under 100 MiB; the budget only bites
@@ -377,6 +395,9 @@ pub struct GifWriter<W: Write> {
     height: usize,
     origin: Option<f64>,
     pending: Option<ClipFrame>,
+    /// Where the pending frame starts, in rounded centiseconds from the
+    /// origin. A newer frame that took over its slot keeps this start.
+    pending_start_cs: i64,
     frames_written: u32,
     /// Scratch for a frame whose size differs from the canvas.
     resample: Vec<u32>,
@@ -406,6 +427,7 @@ impl<W: Write> GifWriter<W> {
             height,
             origin: None,
             pending: None,
+            pending_start_cs: 0,
             frames_written: 0,
             resample: Vec::new(),
         })
@@ -416,25 +438,41 @@ impl<W: Write> GifWriter<W> {
     }
 
     /// Queue `frame`; the previously queued frame is written with the
-    /// delay up to this one.
+    /// delay up to this one. When that delay would be shorter than
+    /// [`MIN_GIF_DELAY_CS`], the queued frame is dropped instead and
+    /// `frame` takes over its start, so the newer picture shows a little
+    /// early rather than every frame after it running late.
     pub fn push(&mut self, frame: ClipFrame) -> Result<()> {
+        let origin = *self.origin.get_or_insert(frame.t);
+        let start = centis(frame.t - origin);
         if let Some(prev) = self.pending.take() {
-            let delay = self.delay_between(prev.t, frame.t);
+            let delay = start - self.pending_start_cs;
+            if delay < MIN_GIF_DELAY_CS {
+                self.pending = Some(frame);
+                return Ok(());
+            }
             self.write(&prev, delay)?;
         }
-        self.origin.get_or_insert(frame.t);
+        self.pending_start_cs = start;
         self.pending = Some(frame);
         Ok(())
     }
 
     /// Write the last queued frame -- shown until `end` (default: one clip
-    /// period after it) -- and the trailer, returning the sink and the
-    /// number of frames written.
+    /// period after it), and for at least [`MIN_GIF_DELAY_CS`] -- and the
+    /// trailer, returning the sink and the number of frames written. A
+    /// last frame whose slot rounds to no time at all (the clip ends
+    /// within half a centisecond of its start) is left out when an earlier
+    /// frame was written, since holding it for the minimum would only
+    /// lengthen the loop.
     pub fn finish(mut self, end: Option<f64>) -> Result<(W, u32)> {
         if let Some(last) = self.pending.take() {
             let end = end.unwrap_or(last.t + 1.0 / f64::from(self.fps));
-            let delay = self.delay_between(last.t, end);
-            self.write(&last, delay)?;
+            let origin = self.origin.unwrap_or(last.t);
+            let delay = centis(end - origin) - self.pending_start_cs;
+            if delay > 0 || self.frames_written == 0 {
+                self.write(&last, delay)?;
+            }
         }
         let out = self
             .encoder
@@ -443,16 +481,10 @@ impl<W: Write> GifWriter<W> {
         Ok((out, self.frames_written))
     }
 
-    /// Centiseconds between two timestamps as the difference of their
-    /// cumulative rounded offsets from the clip's origin, never below 1.
-    fn delay_between(&self, from: f64, to: f64) -> u16 {
-        let origin = self.origin.unwrap_or(from);
-        let a = ((from - origin) * 100.0).round();
-        let b = ((to - origin) * 100.0).round();
-        (b - a).clamp(1.0, f64::from(u16::MAX)) as u16
-    }
-
-    fn write(&mut self, frame: &ClipFrame, delay: u16) -> Result<()> {
+    /// Write `frame` shown for `delay_cs` centiseconds, held within what a
+    /// GIF delay can carry and browsers honour.
+    fn write(&mut self, frame: &ClipFrame, delay_cs: i64) -> Result<()> {
+        let delay = delay_cs.clamp(MIN_GIF_DELAY_CS, i64::from(u16::MAX)) as u16;
         let fitted;
         let pixels = if frame.width == self.width && frame.height == self.height {
             &frame.pixels
@@ -490,8 +522,114 @@ impl<W: Write> GifWriter<W> {
     }
 }
 
-/// Write `frames` (oldest first, ending at `end`) to `path` as a GIF whose
-/// canvas is the first frame's size. Returns the number of frames written.
+/// The file an animated clip is written as (`[recording] clip_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipFormat {
+    /// GIF89a: 256 colours a frame, and plays wherever images do. The
+    /// default.
+    #[default]
+    Gif,
+    /// Animated PNG: lossless whatever the colour count, smaller on most
+    /// footage, and shown animated by every current browser.
+    Apng,
+}
+
+impl ClipFormat {
+    /// Every format, in the order a picker offers them.
+    pub const MENU_ORDER: [ClipFormat; 2] = [ClipFormat::Gif, ClipFormat::Apng];
+
+    /// The config name (round-trips through [`ClipFormat::parse`]).
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipFormat::Gif => "gif",
+            ClipFormat::Apng => "apng",
+        }
+    }
+
+    /// Parse a config name, case-insensitively.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gif" => Some(ClipFormat::Gif),
+            "apng" => Some(ClipFormat::Apng),
+            _ => None,
+        }
+    }
+
+    /// What a picker shows the user.
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            ClipFormat::Gif => "GIF (256 colours)",
+            ClipFormat::Apng => "APNG (lossless)",
+        }
+    }
+
+    /// The short form a menu row shows as its value.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ClipFormat::Gif => "GIF",
+            ClipFormat::Apng => "APNG",
+        }
+    }
+
+    /// The file extension a clip of this format is saved with.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ClipFormat::Gif => "gif",
+            ClipFormat::Apng => "png",
+        }
+    }
+
+    /// The format a clip written to `path` takes: APNG for a `.png` or
+    /// `.apng` file, GIF for anything else.
+    pub fn for_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("png" | "apng") => ClipFormat::Apng,
+            _ => ClipFormat::Gif,
+        }
+    }
+}
+
+/// A clip being written in either format: frames go in with
+/// [`push`](Self::push) and the file is completed by
+/// [`finish`](Self::finish), whichever writer is behind it.
+pub enum ClipWriter<W: Write> {
+    Gif(GifWriter<W>),
+    Apng(ApngWriter<W>),
+}
+
+impl<W: Write> ClipWriter<W> {
+    /// Start a `width` x `height` clip in `format` at `fps`.
+    pub fn new(format: ClipFormat, out: W, width: usize, height: usize, fps: u32) -> Result<Self> {
+        Ok(match format {
+            ClipFormat::Gif => Self::Gif(GifWriter::new(out, width, height, fps)?),
+            ClipFormat::Apng => Self::Apng(ApngWriter::new(out, width, height, fps)?),
+        })
+    }
+
+    pub fn push(&mut self, frame: ClipFrame) -> Result<()> {
+        match self {
+            Self::Gif(writer) => writer.push(frame),
+            Self::Apng(writer) => writer.push(frame),
+        }
+    }
+
+    /// Complete the file with the last frame shown until `end`, returning
+    /// the sink and the number of frames written.
+    pub fn finish(self, end: Option<f64>) -> Result<(W, u32)> {
+        match self {
+            Self::Gif(writer) => writer.finish(end),
+            Self::Apng(writer) => writer.finish(end),
+        }
+    }
+}
+
+/// Write `frames` (oldest first, ending at `end`) to `path` as a clip
+/// whose canvas is the first frame's size, in the format its extension
+/// names ([`ClipFormat::for_path`]). Returns the number of frames written.
 pub fn write_clip(path: &Path, frames: &[ClipFrame], fps: u32, end: Option<f64>) -> Result<u32> {
     let first = frames
         .first()
@@ -500,7 +638,8 @@ pub fn write_clip(path: &Path, frames: &[ClipFrame], fps: u32, end: Option<f64>)
         .with_context(|| format!("creating the directory for {}", path.display()))?;
     let file =
         std::fs::File::create(path).with_context(|| format!("creating clip {}", path.display()))?;
-    let mut writer = GifWriter::new(
+    let mut writer = ClipWriter::new(
+        ClipFormat::for_path(path),
         std::io::BufWriter::new(file),
         first.width,
         first.height,
@@ -515,9 +654,14 @@ pub fn write_clip(path: &Path, frames: &[ClipFrame], fps: u32, end: Option<f64>)
     Ok(written)
 }
 
-/// Pick a default filename for an interactive clip.
-pub fn auto_filename() -> std::path::PathBuf {
-    crate::paths::clip_file()
+/// `secs` rounded to whole centiseconds, the unit of a GIF frame delay.
+fn centis(secs: f64) -> i64 {
+    (secs * 100.0).round() as i64
+}
+
+/// Pick a default filename for an interactive clip in `format`.
+pub fn auto_filename(format: ClipFormat) -> std::path::PathBuf {
+    crate::paths::clip_file(format.extension())
 }
 
 /// Index `rgba` against its own colours in first-seen order, or None once
@@ -784,6 +928,95 @@ mod tests {
         assert_eq!(delays.iter().map(|&d| u32::from(d)).sum::<u32>(), 100);
     }
 
+    /// One second of 60 Hz fields thinned to `fps`, each frame a new
+    /// picture, written as a GIF ending at 1.0 s; returns the delays.
+    fn ntsc_second_delays(fps: u32) -> Vec<u16> {
+        let mut selector = FrameSelector::new(fps);
+        let frames: Vec<ClipFrame> = (0..60u32)
+            .filter(|&i| selector.take(f64::from(i) / 60.0))
+            .map(|i| ClipFrame::new(f64::from(i) / 60.0, 2, 2, &solid(2, 2, rgba(i as u8, 0, 0))))
+            .collect();
+        let (bytes, _) = encode(&frames, fps, Some(1.0));
+        decode(&bytes).iter().map(|f| f.delay).collect()
+    }
+
+    #[test]
+    fn no_frame_is_shorter_than_two_centiseconds() {
+        // 60 fps on 60 Hz fields is 1.67 cs a frame: cumulative rounding
+        // alone gives 2, 1, 2, 2, 1, ... and browsers would hold every
+        // 1 cs frame for 10 cs. 50 fps on 60 Hz fields lands on uneven
+        // fields and has the same problem.
+        for fps in [50, 60] {
+            let delays = ntsc_second_delays(fps);
+            assert!(
+                delays.iter().all(|&d| d >= 2),
+                "{fps} fps: delays {delays:?}"
+            );
+            assert_eq!(
+                delays.iter().map(|&d| u32::from(d)).sum::<u32>(),
+                100,
+                "{fps} fps keeps the clip's length"
+            );
+        }
+        // At 60 fps two frames in three survive, alternating 2 and 3 cs.
+        assert_eq!(&ntsc_second_delays(60)[..4], &[2, 3, 2, 3]);
+        // 30 fps on the same fields never needed it.
+        assert_eq!(ntsc_second_delays(30).len(), 30);
+    }
+
+    #[test]
+    fn a_frame_replaced_too_soon_gives_its_slot_to_the_newer_picture() {
+        let red = rgba(255, 0, 0);
+        let green = rgba(0, 255, 0);
+        let blue = rgba(0, 0, 255);
+        let frames = vec![
+            ClipFrame::new(0.0, 2, 2, &solid(2, 2, red)),
+            ClipFrame::new(0.02, 2, 2, &solid(2, 2, green)),
+            // One centisecond after green: green is dropped and blue
+            // starts where green would have.
+            ClipFrame::new(0.03, 2, 2, &solid(2, 2, blue)),
+        ];
+        let (bytes, written) = encode(&frames, 50, Some(0.06));
+        assert_eq!(written, 2);
+        let decoded = decode(&bytes);
+        assert_eq!(
+            decoded.iter().map(|f| f.delay).collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert_eq!(&decoded[1].buffer[..4], &blue.to_le_bytes());
+    }
+
+    #[test]
+    fn the_final_frame_is_held_for_at_least_two_centiseconds() {
+        let frames = vec![
+            ClipFrame::new(0.0, 2, 2, &solid(2, 2, rgba(1, 1, 1))),
+            ClipFrame::new(0.02, 2, 2, &solid(2, 2, rgba(2, 2, 2))),
+        ];
+        // The clip ends a centisecond after the last frame: the frame is
+        // kept and held for the minimum instead.
+        let (bytes, _) = encode(&frames, 60, Some(0.03));
+        let delays: Vec<u16> = decode(&bytes).iter().map(|f| f.delay).collect();
+        assert_eq!(delays, vec![2, 2]);
+    }
+
+    #[test]
+    fn a_final_frame_with_no_time_left_is_left_out() {
+        let frames = vec![
+            ClipFrame::new(0.0, 2, 2, &solid(2, 2, rgba(1, 1, 1))),
+            ClipFrame::new(0.04, 2, 2, &solid(2, 2, rgba(2, 2, 2))),
+        ];
+        // The clip ends a millisecond after the last frame, so both round
+        // to 4 cs: holding that frame for the minimum would make a 41 ms
+        // clip loop every 60 ms.
+        let (bytes, written) = encode(&frames, 25, Some(0.041));
+        let delays: Vec<u16> = decode(&bytes).iter().map(|f| f.delay).collect();
+        assert_eq!((delays, written), (vec![4], 1));
+        // A clip's only frame is still written, held for the minimum.
+        let (bytes, written) = encode(&frames[..1], 25, Some(0.0));
+        let delays: Vec<u16> = decode(&bytes).iter().map(|f| f.delay).collect();
+        assert_eq!((delays, written), (vec![MIN_GIF_DELAY_CS as u16], 1));
+    }
+
     #[test]
     fn selector_thins_pal_fields_and_skips_gaps() {
         let mut s = FrameSelector::new(25);
@@ -918,6 +1151,54 @@ mod tests {
         assert_eq!(decode(&bytes).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(write_clip(&path, &[], 25, None).is_err());
+    }
+
+    #[test]
+    fn the_clip_format_follows_the_file_extension() {
+        for (path, format) in [
+            ("clip.gif", ClipFormat::Gif),
+            ("clip.GIF", ClipFormat::Gif),
+            ("clip.png", ClipFormat::Apng),
+            ("clip.PNG", ClipFormat::Apng),
+            ("clip.apng", ClipFormat::Apng),
+            ("clip", ClipFormat::Gif),
+            ("dir.png/clip.out", ClipFormat::Gif),
+        ] {
+            assert_eq!(ClipFormat::for_path(Path::new(path)), format, "{path}");
+        }
+        for format in ClipFormat::MENU_ORDER {
+            assert_eq!(ClipFormat::parse(format.label()), Some(format));
+            // A saved clip's own extension selects its format again.
+            let name = format!("clip.{}", format.extension());
+            assert_eq!(ClipFormat::for_path(Path::new(&name)), format);
+        }
+        assert_eq!(ClipFormat::parse(" GIF "), Some(ClipFormat::Gif));
+        assert_eq!(ClipFormat::parse("webp"), None);
+        assert_eq!(ClipFormat::default(), ClipFormat::Gif);
+    }
+
+    #[test]
+    fn write_clip_to_a_png_path_writes_an_animated_png() {
+        let dir = std::env::temp_dir().join(format!(
+            "copperline-apngclip-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("clip.png");
+        let frames = vec![
+            ClipFrame::new(0.0, 4, 4, &solid(4, 4, rgba(3, 3, 3))),
+            ClipFrame::new(0.04, 4, 4, &solid(4, 4, rgba(4, 4, 4))),
+        ];
+        assert_eq!(write_clip(&path, &frames, 25, None).unwrap(), 2);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes[..]));
+        let reader = decoder.read_info().expect("APNG parses");
+        let actl = reader.info().animation_control().expect("animated");
+        assert_eq!((actl.num_frames, actl.num_plays), (2, 0));
     }
 
     #[test]

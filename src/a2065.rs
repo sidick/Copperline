@@ -118,6 +118,7 @@ pub struct A2065 {
     /// Synthesized station MAC (locally administered).
     mac: [u8; 6],
     /// 32 KiB on-board RAM (LANCE address space and CPU window share it).
+    #[serde(with = "crate::bytes_serde")]
     ram: Vec<u8>,
     /// Which host backend to bring up (recorded so a save state is
     /// self-contained); the live backend is a non-serialized host resource.
@@ -161,6 +162,12 @@ impl A2065 {
         let mac = [0x02, 0x00, 0x10, 0x00, 0x00, 0x01];
         let mut net =
             make_backend(&net_config, Some(mac)).context("bringing up A2065 network backend")?;
+        if net.is_some() {
+            crate::hostbind::opened_named(
+                crate::hostbind::Kind::Network,
+                &format!("{net_config:?}"),
+            );
+        }
         if let Some(backend) = net.as_mut() {
             backend.set_guest_mac(mac);
         }
@@ -194,6 +201,12 @@ impl A2065 {
     pub(crate) fn reattach_backend(&mut self) -> Result<()> {
         let backend = make_backend(&self.net_config, Some(self.mac))
             .context("restoring A2065 network backend")?;
+        if backend.is_some() {
+            crate::hostbind::restored_named(
+                crate::hostbind::Kind::Network,
+                &format!("{:?}", self.net_config),
+            );
+        }
         self.attach_backend(backend);
         Ok(())
     }
@@ -586,6 +599,17 @@ impl ZorroDevice for A2065 {
 
     fn int2_line(&self) -> bool {
         self.int_line()
+    }
+
+    fn next_deadline(&self) -> crate::zorro_device::DeviceDeadline {
+        // A running LANCE with a backend takes frames from the host network
+        // whenever they arrive; nothing predicts that. Stopped, or with no
+        // backend, the board does nothing until a register write.
+        if self.running && self.net.is_some() {
+            crate::zorro_device::DeviceDeadline::Unknown
+        } else {
+            crate::zorro_device::DeviceDeadline::Idle
+        }
     }
 
     fn take_activity(&mut self) -> bool {

@@ -23,8 +23,8 @@
 class Copperline < Formula
   desc "Cycle-driven Amiga emulator (OCS/ECS/AGA) written in Rust"
   homepage "https://copperline.dev/"
-  url "https://github.com/CopperlineHQ/Copperline/archive/refs/tags/v1.1.0.tar.gz"
-  sha256 "6f52268649c85b722c6635e6625880c9e9e8b98e685139b8a4aaa3aef592e554"
+  url "https://github.com/CopperlineHQ/Copperline/archive/refs/tags/v1.3.0.tar.gz"
+  sha256 "5fe04744c04bfa9fe81bb62a9f7ace664f1033bd03f08a6383475fc6e10a84a8"
   license "GPL-3.0-or-later"
   head "https://github.com/CopperlineHQ/Copperline.git", branch: "main"
 
@@ -46,14 +46,27 @@ class Copperline < Formula
   end
 
   resource "skick" do
-    url "https://aminet.net/util/boot/skick346.lha", using: :nounzip
+    url "https://copperline.dev/assets/third-party/skick/3.46/skick346.lha", using: :nounzip
     sha256 "02b4d01852d12ab391c6469064f917221a0f7319fd0b3ba6c359403ec1d59f96"
   end
 
   def install
     # Cargo.lock is committed; std_cargo_args passes --locked so the build
     # uses the pinned dependency graph.
-    system "cargo", "install", *std_cargo_args
+    #
+    # Only the programs every other package ships (the macOS disk image, the
+    # Windows ZIP, the AppImage and its tools tarball). The release profile
+    # links each binary with fat LTO and one codegen unit, a link can take
+    # close to 8 GB, and Cargo runs them side by side, so every extra binary
+    # costs time and memory. A bare `cargo install` would also link the
+    # other default-feature binaries (flyer-convert, a second GUI program,
+    # flyerclip, and copperline-net-helper, which only does anything on
+    # Linux); with them this build ran past an hour on the 7 GB GitHub
+    # runner.
+    system "cargo", "install", *std_cargo_args,
+           "--bin", "copperline",
+           "--bin", "copperline-ctl",
+           "--bin", "copperline-import-uae"
 
     # Older stable source archives predate the shared inspector UI.
     if (buildpath/"assets/egui/THIRD_PARTY_FONTS.txt").exist?

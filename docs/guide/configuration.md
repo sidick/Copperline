@@ -27,7 +27,8 @@ is not in the working directory is looked for in the matching media folder
 started from.
 
 `--factory` ignores the saved default and a `copperline.toml` beside the
-executable, and starts from Copperline's own settings. `--config` and
+executable, and starts from Copperline's own settings. It also leaves the
+CDTV's default bookmark RAM file alone (see `[cd]` below). `--config` and
 `./copperline.toml` always win over it anyway. With neither default
 present, the flag changes nothing.
 
@@ -113,7 +114,8 @@ with several arguments, the inline value is its first argument:
 any further `=` characters. Switches such as `--factory` and `--noaudio`
 take no value; `--noaudio=false` is an error.
 
-`--help` and `--version` print to stdout and exit successfully. Invalid
+`--help` (or `-h`) and `--version` (or `-V`) print to stdout and exit
+successfully; `-c` is short for `--config`. Invalid
 arguments print to stderr and exit with status 1. A mistyped long option
 suggests a close, unambiguous match when one is available.
 
@@ -124,7 +126,7 @@ range checks as the equivalent TOML fields:
 
 | Flag | Overrides | Accepts |
 |---|---|---|
-| `--model NAME` | `[machine] profile` | `A1000`, `A500`, `A500OCS`, `A500Plus`, `A600`, `A1200`, `A3000`, `A4000`, `CDTV`, `CD32` |
+| `--model NAME` | `[machine] profile` | `A1000`, `A500`, `A500OCS`, `A500Plus`, `A2000`, `A600`, `A1200`, `A3000`, `A4000`, `CDTV`, `CD32` |
 | `--chipset NAME` | `[chipset] revision` | `OCS`, `ECS`, `AGA` |
 | `--video STANDARD` | `[chipset] video` | `PAL`, `NTSC` |
 | `--cpu MODEL` | `[cpu] model` | `68000`, `68010`, `68EC020`, `68020`, `68EC030`, `68030`, `68EC040`, `68040`, `68EC060`, `68060` |
@@ -133,7 +135,8 @@ range checks as the equivalent TOML fields:
 | `--jit` / `--no-jit` | `[cpu] jit` | experimental fast batch/trace-JIT CPU execution (68020+; not cycle-exact) |
 | `--cpu-speed MODE` | `[cpu] speed` | `fixed` (default) or `fastest`: the JIT clock adapts to the host while paced (needs `--jit`; not reproducible) |
 | `--clipboard` / `--no-clipboard` | `[clipboard] share` | share the host clipboard with the guest's `clipboard.device`; fits an extra autoconfig board, so it is opt-in (default: off) |
-| `--cartridge MODEL` | `[cartridge] model` | `none` (default) or `hrtmon`, the bundled HRTMon freezer cartridge |
+| `--cartridge MODEL` | `[cartridge] model` | `none` (default), `hrtmon` or `demon2` |
+| `--cartridge-rom PATH` | `[cartridge] rom` | EPROM image for DeMoN II, or a replacement HRTMon image |
 | `--chip SIZE` | `[memory] chip` | `512K`, `1M`, `2M`, ... |
 | `--fast SIZE` | `[memory] fast` | `0`, `1M`, `4M`, `8M`, ... |
 | `--slow SIZE` | `[memory] slow` | `0`, up to `512K` |
@@ -195,7 +198,7 @@ range checks as the equivalent TOML fields:
 | `--exit-on-return` | (none) | with `--run`: exit with the program's AmigaDOS return code ([Run](run.md#exit-on-return)) |
 | `--pcmcia-cf PATH` | `[pcmcia] card = "cf"`, `path` | a CompactFlash card over a hard-disk image in the A600/A1200 slot |
 | `--pcmcia-sram SIZE` | `[pcmcia] card = "sram"`, `size` | a session-only SRAM card in the slot, `64K` to `4M` |
-| `--gif-after SECS PATH` | (none) | write an animated GIF clip of the display from SECS emulated seconds, then exit (see [](headless.md#capturing-gif-clips)) |
+| `--gif-after SECS PATH` | (none) | write an animated clip of the display from SECS emulated seconds, then exit: an APNG when PATH ends in `.png` or `.apng`, a GIF otherwise (see [](headless.md#capturing-gif-clips)) |
 | `--gif-seconds N` | (none) | length of each `--gif-after` clip in emulated seconds; defaults to `[recording] clip_seconds` |
 | `--terminal` | (none) | show and drive the machine in a Kitty-protocol terminal instead of a window, also over SSH ([Terminal display](terminal.md)) |
 | `--terminal-fps N` | (none; needs `--terminal`) | send at most N frames a second to the terminal |
@@ -216,7 +219,10 @@ profile in a config file.
 The serial and parallel ports have further per-run flags -- `--midi-in`,
 `--midi-out`, `--mt32-control-rom`, `--mt32-pcm-rom`, `--mt32-panel`,
 `--sampler-audio-input`, and `--sampler-input-gain` -- described with their
-`[serial]` and `[parallel]` keys below.
+`[serial]` and `[parallel]` keys below. Non-configuration setup and session
+flags (such as `--run`, `--calibrate-gamepad`, `--install-net-helper`,
+`--profile-live-audio`, and the `--netplay-*` options) are covered in
+`copperline --help` and their matching guide chapters.
 
 ## Top level
 
@@ -249,7 +255,7 @@ hard-resets the machine. Machine profiles that need an extended ROM (CDTV,
 CD32) will tell you if it is missing.
 
 The Kickstart and extended-ROM keys accept images in either byte order.
-Besides plain CPU-order dumps, Copperline recognises the byte-swapped images
+Besides plain CPU-order dumps, Copperline recognizes the byte-swapped images
 prepared for EPROM programmers from their header and restores them on load,
 so either file boots identically. (The single-chip `.bin` ROM files in
 Hyperion's Kickstart 3.1.4/3.2 releases, such as
@@ -344,7 +350,7 @@ instead of the search.
 # traces = "traces"          # debugger traces and waveform captures
 # configs = "configs"        # configurations saved from the launcher
 # roms = "roms"              # the rest are media folders (see below):
-# mt32_roms = "roms/mt32"    # MT-32 control and PCM ROMs
+# mt32_roms = "roms/mt32"    # MT-32 control and PCM ROMs (default: mt32 inside roms)
 # floppies = "floppies"
 # harddrives = "harddrives"
 # cds = "cds"
@@ -379,12 +385,12 @@ written and never consult this section.
 
 ```toml
 [machine]
-profile = "A1200" # A1000, A500, A500OCS, A500Plus (A500+), A600, A1200, A3000, A4000, CDTV, CD32
-rtc = true        # add a battery RTC (default: only A500+/CDTV/A3000/A4000 ship with one)
+profile = "A1200" # A1000, A500, A500OCS, A500Plus (A500+), A2000, A600, A1200, A3000, A4000, CDTV, CD32
+rtc = true        # add a battery RTC (default: only A500+/A2000/CDTV/A3000/A4000 ship with one)
 # rtc_chip = "RP5C01"              # MSM6242 (default) or RP5C01 (A3000/A4000 default)
 # rtc_time = "2005-03-18 01:58:29" # seed the clock; it then ticks in emulated time
 # rtc_frozen = true                # stop the seeded clock at rtc_time exactly
-# battmem = "battmem.nvram"        # RP5C01 battery-RAM backing file (default when fitted)
+# battmem = "battmem.nvram"        # RP5C01 battery-RAM backing file (default when fitted: in the [paths] nvram folder)
 # mem_controller = "ramsey-07"     # none, ramsey-04 (A3000), ramsey-07 (A4000)
 # rom_scsi_device_disable = true   # skip the ROM's scsi.device (default: when its bus has no drives)
 ```
@@ -404,8 +410,9 @@ gives a plain 8371/8362 OCS machine.
 |---|---|---|---|---|---|
 | `A1000` | OCS (8361/8367 Agnus, OCS Denise) | 68000 @ 7.09 MHz | 256K | 0 | WCS, boot ROM + Kickstart disk |
 | `A500` | Rev 6A: ECS 8372A Agnus, OCS 8362 Denise | 68000 @ 7.09 MHz | 512K (up to 1M) | 512K | -- |
-| `A500OCS` | OCS (8371 Fat Agnus, OCS Denise) | 68000 @ 7.09 MHz | 512K | 512K | early A500 / A2000 |
+| `A500OCS` | OCS (8371 Fat Agnus, OCS Denise) | 68000 @ 7.09 MHz | 512K | 512K | early A500 (Rev 3/5) |
 | `A500Plus` | ECS (8375 Agnus, ECS Denise) | 68000 @ 7.09 MHz | 1M | 0 | RTC |
+| `A2000` | Rev 6.x: ECS 8372A Agnus, OCS 8362 Denise | 68000 @ 7.09 MHz | 1M | 0 | RTC, Zorro II slots |
 | `A600` | ECS (8375 Agnus, ECS Denise) | 68000 @ 7.09 MHz | 1M | 0 | Gayle IDE |
 | `A1200` | AGA (Alice/Lisa) | 68EC020 @ 14.18 MHz | 2M | 0 | Gayle IDE |
 | `A3000` | ECS | 68030 @ 25 MHz | 2M | 0 | Ramsey-04 with 4M motherboard RAM, RP5C01 RTC, SCSI, Z3660 RTG |
@@ -415,14 +422,15 @@ gives a plain 8371/8362 OCS machine.
 
 `rtc` exists because most Amigas shipped without a battery-backed clock. The
 `A500Plus` (an OKI RTC soldered to the Rev 8A
-board), `CDTV`, `A3000`, and `A4000` fit one by default; the base
+board), `A2000`, `CDTV`, `A3000`, and `A4000` fit one by default; the base
 A500/A500OCS, A600, A1200, A1000, and CD32 have none. Set `rtc = true` to add
 one -- for an A600HD or a clock-equipped A1200, say -- so the Workbench clock
 keeps time.
 
 `rtc_chip` names the part in that socket, because Commodore used two with
 different register protocols: the OKI **MSM6242** on the small boxes, the
-CDTV, and the aftermarket clock expansions, and the Ricoh **RP5C01** on the
+A2000, the CDTV, and the aftermarket clock expansions, and the Ricoh
+**RP5C01** on the
 A3000/A4000 motherboards (the Ricoh also carries 26 nibbles of battery RAM,
 which AmigaOS uses via `battmem.resource` on those machines). The default
 follows the profile -- `RP5C01` on `A3000`/`A4000`, `MSM6242` everywhere else
@@ -463,12 +471,27 @@ with `rtc.get` / `rtc.set` (see [the control protocol](../debugger/control.md)).
 
 Two guest-side notes: Kickstart 2.0+ loads the system time from the battery
 clock automatically at boot, while Kickstart 1.3 only does so when the
-startup-sequence runs `SetClock LOAD`; and the chip's two-digit year registers
-mean AmigaOS applies its usual century window, so seeds outside 1978-2077
-will not read back as the year you set. A host-initiated reset or power
+startup-sequence runs `SetClock LOAD`; and the chip holds only two year
+digits. The MSM6242 counts them as years since 1900, the form AROS writes
+and Kickstart 1.3's `SetClock` reads, using its four-bit ten-years digit to
+hold 2000-2059 as 100-159. That form ends at 2059: from 2060 the chip holds
+the year within its century (60 for 2060), as the RP5C01 always does, and a
+clock running past the end of 2059 carries into that form. AROS reads digits
+below 78 as 20xx, so it reads either chip correctly up to 2077. Whichever
+chip is fitted, Kickstart (1.3 and 3.1 alike) reads the right date only up
+to 19 January 2046, where its signed 32-bit count of seconds since 1978
+overflows and `Date` fails. A host-initiated reset or power
 cycle restarts the emulated timeline and therefore restarts a seeded clock
 from `rtc_time`; a guest-initiated reboot (the 68000 `RESET` instruction)
 leaves it ticking, like real battery-backed hardware.
+
+The guest can set the clock: the chip's counters are read/write, so
+`SetClock SAVE` (or the Time preferences editor, or another OS's `hwclock`)
+takes effect and the clock counts on from the written time. That time
+belongs to the running machine: it counts on through a guest reboot and a
+keyboard reset, and travels in save states, but the host clock is never
+changed, and the next power cycle starts again from the host time or from
+`rtc_time`.
 
 The `A3000` and `A4000` profiles are the big-box machines. They carry a
 Ramsey memory controller (`mem_controller`), whose two registers answer at
@@ -476,7 +499,7 @@ Ramsey memory controller (`mem_controller`), whose two registers answer at
 no Gayle IDE.
 
 - The **A3000** has its motherboard SCSI: a Super DMAC at `$DD0000` driving a
-  WD33C93, which Kickstart's own `scsi.device` initialises at boot. Attach
+  WD33C93, which Kickstart's own `scsi.device` initializes at boot. Attach
   drives to it with `[scsi] controller = "a3000"` (the default controller on
   an A3000; see the `[scsi]` section below).
 - The **A4000** has its motherboard IDE interface at `$DD2020`; attach drives
@@ -490,7 +513,10 @@ turns the driver back on automatically (it is the boot path for those
 drives), and setting the flag explicitly wins in either direction. The ROM
 file itself is never modified.
 
-Both profiles fit their stock 4M of Ramsey-controlled motherboard fast RAM;
+Both profiles fit their stock 4M of Ramsey-controlled motherboard fast RAM.
+In precise mode, guest changes to Ramsey page and burst mode affect the speed
+of accesses to this memory. For the register details see [Fat Gary and Ramsey](../internals/peripherals.md).
+
 `[memory] motherboard` resizes it up to 16M, and on the A4000 up to 64M
 via the motherboard RAM expansion space (see the `[memory]` section).
 `[memory] accelerator` adds CPU-slot RAM at `$08000000` on any 32-bit
@@ -519,6 +545,60 @@ rejected because the 8372A cannot address it. Booting with no `[machine]`
 section uses the same Rev 6A defaults; select `A500OCS` or set
 `[chipset] revision = "OCS"` for the older 8371/8362 machine.
 
+Copperline fits the DIP Buster to the A2000, Super Buster revision 7 to
+the A3000, and revision 11 to the A4000. To model an upgraded A3000 or
+an early A4000, set the physical revision in the machine configuration.
+
+```toml
+[machine]
+profile = "A3000"
+buster_revision = 11
+```
+
+| Revision | Expansion hardware |
+|---|---|
+| A2000 DIP | Five Zorro II request inputs, fixed slot priority and 16-bit transfers |
+| 7 | Zorro II DMA and Zorro III slave cards, including Zorro III RAM |
+| 9 | Zorro III masters, burst reads and vectored interrupts, with a registration race at the start of a slave cycle |
+| 11 | Zorro III masters, burst reads and vectored interrupts, with one active Zorro III registration at a time |
+
+For an A4091 on an A3000, select revision 11. The motherboard SCSI
+controller uses the local DMA input and works with the stock revision 7.
+A WebAssembly card with the `dma` capability uses the same revision rules
+as a physical card of its configured Zorro generation. The configuration
+loader rejects Zorro III cards on the A2000 and Zorro III bus masters on
+revision 7. The A2000 has five Zorro connectors and the desktop A3000
+and A4000 have four. Chained functions share their card's connector.
+Built-in fast and Z3 RAM, ID, services, CopperHF, MHI and HostSocket
+leave those connectors available, as do the Z3660 RTG and SF2000 SD
+functions on their accelerator boards.
+See [expansion bus timing](../internals/timing.md#buster-and-super-buster).
+
+The `A2000` profile models the B2000 Rev 6.x motherboard, the revision most
+A2000s are: the same chip pair as the A500 Rev 6A (the 8372A Agnus with the
+OCS 8362 Denise), a 68000 at 7.09 MHz, the board's 1 MiB of soldered RAM all
+addressed as chip RAM, nothing at `$C00000`, and the battery-backed OKI
+MSM6242 clock on the motherboard. Its Gary is the A500's part, so the
+motherboard address decode is the A500's. The board's five Zorro II slots are
+the autoconfig chain every profile has: `[memory] fast`, `[scsi]` (an A2091
+makes it an A2000HD), `[[zorro]]` and the other Zorro II boards configure on
+it with no further setup. Buster grants a requesting A2091 the bus in physical
+slot order. Chained functions share one connector. The following settings
+select other motherboard revisions on the same profile.
+
+| Board | Settings on top of `profile = "A2000"` |
+|---|---|
+| Rev 4.x (8371 Fat Agnus, 512K chip plus 512K at `$C00000`) | `[chipset] revision = "OCS"`, `[memory] chip = "512K"`, `slow = "512K"` |
+| Rev 6.x (the default) | none |
+| Late Rev 6 with the ECS Denise | `[chipset] revision = "ECS"` (or `denise = "ECS"`) |
+| With an accelerator in the CPU slot | `[cpu] model`, plus `[memory] accelerator` for its RAM |
+
+`revision = "OCS"` on its own is refused, because the 8371 cannot address
+the Rev 6.x board's megabyte as chip RAM. The original German A2000-A (an
+A1000-derived design without Gary) is not modelled. The profile boots the
+bundled AROS ROM like every other, and Commodore's A500/A2000 Kickstarts
+(1.2, 1.3, 2.0x and 3.1) as the `A500` profile does.
+
 ## `[emulation]`
 
 ```toml
@@ -528,6 +608,7 @@ auto_launch = false        # true = the launcher runs this file at once
 pacing_budget = "cycles"   # "cycles" (hardware-accurate) or "instructions"
 realtime_priority = false  # true = raise the pacer/audio thread priority
 warp_speed = "max"         # turbo limit: "2x", "4x", "8x", "16x", or "max"
+warp_input_yield = true    # warp drops to real time while you hold keys/buttons
 warp_boot = false          # warp the boot until storage goes idle
 warp_boot_idle = 10        # ...for this many emulated seconds
 # warp_until = 12.0        # or warp until an absolute emulated time
@@ -547,7 +628,7 @@ carried no information.)
 
 - `power_on = false` starts the machine powered off showing a test screen
   until you click the status-bar power button -- useful for arming video
-  capture first. The power button cold-boots (reinitialising RAM according to
+  capture first. The power button cold-boots (reinitializing RAM according to
   `[memory] init`).
 - `auto_launch = true` makes the launcher run this configuration as soon as
   it opens it, including when it is loaded from the launcher. Set in the
@@ -588,6 +669,15 @@ carried no information.)
   frequency depends on host throughput. Adjust it live from the **Warp Limit**
   menu item or `Cmd+Shift+W` / `Alt+Shift+W` (see [The window and its
   controls](ui.md)).
+- `warp_input_yield = true` (default) makes warp drop to real-time speed while
+  you hold a host key or a button on the guest's mouse, and for 0.75 s after
+  you let go. Under warp a short key press or click would otherwise last
+  seconds of emulated time: keys repeat, and the two clicks of a double-click
+  land too far apart to count. Scheduled and control-protocol input never
+  slows warp. Set it to `false` to keep warp at full speed while you use the
+  mouse and keyboard. The **Warp Settings -> Yield to Input** menu item and
+  the launcher's **Warp yields to input** row (*A/V & Emu*, *Emulation*) change
+  it too.
 - `warp_boot = true` accelerates boot sequences: from power-on, the machine
   runs unthrottled in warp mode (with audio muted) until storage activity
   (floppy and hard disk) remains idle for `warp_boot_idle` emulated seconds
@@ -646,13 +736,15 @@ carried no information.)
 
   Run-ahead stays inactive when a speculative frame could observe or change
   host state that the snapshot cannot restore. This includes warp and
-  headless capture, RTG output, rewind/reverse debugging, debugger stops,
-  injected faults, validation/SMC/heat-map/frame-analyzer observers,
-  instruction or waveform traces, a connected control client, video
-  recording, loaded save states, live serial or parallel devices, writable
-  or physical floppy media, mounted CDs, hard-drive and host-directory
-  storage, host networking or plugin boards, MHI decoding, and a live or
-  persistent RTC/NVRAM. Offline WAV and stem capture are supported:
+  headless capture, `[cpu] speed = "fastest"`, RTG output, rewind/reverse
+  debugging, debugger stops, injected faults,
+  validation/SMC/heatmap/frame-analyzer observers, instruction or waveform
+  traces, a connected control client, video recording, loaded save states,
+  live serial or parallel devices, a video-slot card (Video Toaster),
+  writable or physical floppy media, mounted
+  CDs, hard-drive, PCMCIA, physical host-disk, and host-directory storage,
+  host networking or plugin boards, MHI decoding, and a live or persistent
+  RTC/NVRAM. Offline WAV and stem capture are supported:
   speculative audio is discarded at the mixer before any sink receives it.
   The **Run Ahead** item under Emulation Settings adjusts the level live and
   reports the current blocking reason.
@@ -671,9 +763,9 @@ clock_mhz = 14.0    # optional; defaults to the model's stock speed
 #                   # interface, so not valid on a 68000/68010/68EC040/
 #                   # 68EC060). The full 68040's and 68060's on-die FPUs
 #                   # are on by default.
-# unimplemented = "trap"  # 68060/68EC060 only: "trap" (faithful; the OS needs
-#                   # 68060.library) or "native" (execute the removed
-#                   # instructions directly)
+# unimplemented = "trap"  # 68040 and 68060 only: "trap" (faithful; the OS
+#                   # needs 68040.library / 68060.library) or "native"
+#                   # (execute the instructions left to software directly)
 # jit = true        # experimental: fast batch/trace-JIT CPU execution
 #                   # (68020+; not cycle-exact)
 # speed = "fastest" # with jit: adapt the JIT clock to the host while the
@@ -711,15 +803,28 @@ clock_mhz = 14.0    # optional; defaults to the model's stock speed
   modelled. The data cache covers expansion RAM/ROM only, since chip and
   slow RAM are DMA-visible and cache-inhibited as on real Amigas. Set
   either key to `false` to opt out.
-- `unimplemented` (68060/68EC060 only) picks what happens on the instructions the
-  68060 dropped from silicon: MOVEP, CHK2/CMP2, CAS2, misaligned CAS,
-  64-bit MUL/DIV, and most of the FPU beyond basic arithmetic
-  (transcendentals, FMOVECR, packed decimal). `"trap"` (the default) is
+- `unimplemented` (68040 and 68060 only) picks what happens on the
+  instructions those chips leave to software. The 68060 dropped MOVEP,
+  CHK2/CMP2, CAS2, misaligned CAS, 64-bit MUL/DIV, and most of the FPU
+  beyond basic arithmetic (transcendentals, FMOVECR, packed decimal) from
+  silicon. `"trap"` (the default) is
   what the chip does -- they raise the unimplemented-instruction exceptions
   and the OS-side `68060.library` emulates them, as on a real CyberStorm or
   Blizzard board, so software using them needs that library installed.
   `"native"` executes them directly for systems without it. Kickstart 3.1
-  itself boots under `"trap"`. The 68060's FPU is not 68040-compatible
+  itself boots under `"trap"`. On a 68040 with its FPU the same key covers
+  what that FPU leaves to Motorola's floating-point software package: the
+  transcendental instructions, FMOD/FREM/FSCALE, FGETEXP/FGETMAN,
+  FINT/FINTRZ, FMOVECR, packed decimal, and any denormalized or
+  unnormalized operand of the instructions it does have. Under `"trap"`
+  they take the Line-F and unsupported-data-type exceptions and
+  `68040.library` (loaded by SetPatch from `LIBS:`) emulates them from the
+  FPU state frames, as on an A4000/040 or A3640; without the library the
+  first such instruction ends in the OS's exception handler, exactly as
+  on the real machine. `"native"` computes them in the emulator instead.
+  Kickstart 3.1 and the bundled AROS ROM boot under either setting; the
+  68EC040 and a 68040 with `fpu = false` have no FPU and are unaffected.
+  The 68060's FPU is not 68040-compatible
   (its FPU state frames are a different size from the ones Kickstart
   builds), so, as a real 060 board's boot ROM does, Copperline disables
   it (PCR.DFP) on every reset and `68060.library` enables it once it has
@@ -738,6 +843,11 @@ clock_mhz = 14.0    # optional; defaults to the model's stock speed
   behaves like an ideal accelerator running at `clock_mhz`: one
   instruction per CPU clock with zero-wait fast RAM and ROM, so a 50 MHz
   68040 delivers on the order of 50 MIPS (raise `clock_mhz` for more).
+  On A2000, A3000 and A4000 profiles, Zorro RAM and board ROM use the
+  Buster bus path so each transfer observes the card width and wait states.
+  Motherboard RAM, accelerator RAM and Kickstart retain their direct JIT
+  windows while the bus is idle. A pending DMA grant or locked CPU operand
+  suspends those windows. Other profiles also accelerate plain board ROMs.
   The CPU runs ahead of the chipset in batches that end at the next
   hardware event or chip-bus access, and interrupts are recognized only
   there, so chip-level races and cycle-counted effects no longer line up;
@@ -821,11 +931,18 @@ z3   = "0"           # Zorro III RAM (needs a 32-bit CPU): 64K..1G, power of two
 Sizes take a `K`, `M`, or (for Zorro III) `G` suffix -- `KB`/`KiB` and so
 on work too -- or a plain byte count, and must be multiples of 4 KiB.
 
+On a machine with the ECS 8372A Agnus (the `A500` and `A2000` profiles)
+and 512K of chip RAM, `slow` RAM is the Agnus's second DRAM bank, as on
+the real boards: the CPU sees it at `$C00000`, and the custom chips reach
+it by DMA at `$080000`-`$0FFFFF`. A program whose blitter, bitplane or
+audio pointers stray above 512K therefore behaves as on that hardware
+([Chipset](../internals/chipset.md)).
+
 `init` controls cold power-on contents for writable system RAM. The default,
 `"zero"`, preserves Copperline's normal compatibility behaviour. `"random"`
 fills chip, slow, motherboard, accelerator, A1000 WCS, and RAM-backed Zorro
 boards with deterministic pseudo-random bytes, which helps expose guest code
-that reads memory before initialising it. The fixed default seed is identical
+that reads memory before initializing it. The fixed default seed is identical
 across hosts and repeated cold resets; `"random:SEED"` selects another decimal
 or `0x` hexadecimal 64-bit seed for test matrices. `"pattern:WORD"` instead
 repeats one decimal or `0x` hexadecimal 16-bit word in big-endian Amiga byte
@@ -892,7 +1009,9 @@ for example):
 - `denise`: `OCS`/`8362`, `ECS`/`8373`, `LISA`/`4203`.
 
 The ECS preset picks an 8372A for up to 1M chip RAM and an 8375 above; the
-`A500Plus` and `A600` profiles always use the 8375, as the real boards did.
+`A500Plus` and `A600` profiles always use the 8375, as the real boards did,
+and the `A500` and `A2000` profiles the 8372A with the OCS Denise until a
+`revision` says otherwise.
 The AGA preset resolves to Alice and Lisa: 8 bitplanes, the 256-entry
 25-bit palette with BPLCON3 BANK/LOCT banking, HAM8, FMODE wide bitplane and
 sprite fetch (DMA and manual sprites), SSCAN2/BSCAN2 scan doubling, 35 ns
@@ -910,6 +1029,290 @@ genlock probe also finds the genlock, so the OS hides the programmable 31 kHz
 modes that a genlock cannot follow. A [video-slot card](../internals/video)
 that supplies its own sync sets this for as long as it is fitted.
 
+(video-slot)=
+## `[video_slot]`
+
+```toml
+[video_slot]
+card = "toaster"          # "none" (default) or "toaster"
+media = "C:/Toaster/Amiga Toaster Files"   # the card's host folder
+# monitors = true         # Preview and Program monitor windows (default true)
+# preview_overlay = false # the switcher interface over Preview (default false)
+# volume = "ToasterFiles"  # also mount media in the Amiga as ToasterFiles:
+# flyer = false           # also fit a Video Flyer (needs card = "toaster")
+# converter = true        # with a Flyer, open the clip converter window too
+```
+
+`card = "toaster"` fits an emulated NewTek Video Toaster 4000 in the
+A4000's video slot: a card that watches the digital RGB output line by line
+and answers on the parallel port, as the real one does. The NewTek switcher
+(Toaster 4.x) then starts, passes its own card tests and runs; the Toaster
+software and the Kickstart ROM are not included and must be supplied. The
+card supplies genlock sync while fitted (see `[chipset] genlock`).
+
+`media` is the folder that stands in for the card's connectors (default:
+`Amiga Toaster Files` in Copperline's own folder). It is created with these
+subfolders on first use:
+
+- `Input 1` .. `Input 4`: what is plugged into each video input. Drop
+  video files or still pictures in; several play one after another in name
+  order and loop (a still among several shows for five emulated seconds),
+  and an empty folder is an unplugged input. Changes are picked up while
+  the machine runs. A file plays in emulated time: the machine waits for
+  the decoder, so the same files give the same output on a fast or a slow
+  host, headless or windowed. Stills (PNG, JPEG, BMP) need nothing
+  else; video files are decoded by ffmpeg: the program the
+  `COPPERLINE_FFMPEG` environment variable names, else `ffmpeg.exe` (or
+  `ffmpeg`) in the folder itself, beside Copperline, on the `PATH`, or in
+  the usual package-manager folders (see [MP4 recordings](ui.md#recording-mp4)).
+- `Output`: recordings of the Program output (MP4 or AVI, see below).
+- `Flyer`: the Video Flyer's drives, `Flyer/FA0` and so on (see `flyer`
+  below).
+
+A video file's sound comes along with its picture and follows the switcher:
+what is on Program is what you hear, through the emulator's sound output,
+mixed by how much of each input Program shows (a dissolve crossfades the
+sound, a wipe by area, framestores and mattes are silent). Recordings carry
+the same sound. The real card handles picture only; this stands in for the
+audio-follow-video mixer beside it.
+
+Until the switcher first drives the card, while the machine boots, both
+outputs are black and silent and the input folders are not read yet; the
+inputs start playing once the switcher is up.
+
+The switcher's own screen is an NTSC overscan display, taller and wider
+than the standard TV picture, so the default TV framing leaves its bottom
+rows (the AUTO/TAKE row and the version line) and its left edge off the
+glass. `[display] overscan = "smart"` with `autocrop = true` crops the
+window to the display window the switcher programs instead, which shows
+the whole screen; **Video Settings -> Framing** and **Autocrop** in the
+menu switch the same settings live.
+
+With `monitors` on, the card's two outputs open as windows of their own,
+each on a picture monitor: **Preview** and **Program**. Closing one only
+hides it; **Recording -> Show Toaster Monitors** brings both back.
+
+The monitors' front-panel buttons work, as on a studio monitor:
+
+- **POWER** switches the tube on or off. Switched on (and when the
+  windows open), the degaussing coil thumps and hums and the picture comes
+  up as the tube warms; switched off, the picture collapses to a line, then
+  a dot that fades. The sounds are made by Copperline and played on the
+  host's output only: they are not part of the machine's sound, its WAV
+  capture or a recording. A recording carries on with the monitor off.
+- **APERTURE**, **BRIGHT**, **CHROMA**, **PHASE** and **CONTRAST** (up on
+  the top row, down below; hold to repeat) adjust the picture on the
+  monitor only: peaking, black level, saturation, hue and gain. The level
+  shows on the screen for a moment. **RESET** puts them back to their
+  presets, which leave the picture exactly as the card made it (the lamp
+  above RESET is lit at the presets).
+- **VOL** on the Program monitor is the level of the card's sound on the
+  host's speakers (switched off, the Program monitor is silent); recordings
+  keep the sound as made. On the Preview monitor it only shows its level.
+- **BLUE ONLY** drives the blue gun alone, **UNDER SCAN** shows the whole
+  raster inside the glass, and **H-V DELAY** shows the blanking and sync
+  across the middle of the picture. **INPUT B** and **C** select inputs
+  with nothing connected (a dark screen; **A** is the card).
+  **ANALOG/DIGITAL** only lights.
+
+The settings are kept per monitor in the media folder's
+`.copperline/monitors.json`.
+
+In the Program window, the **REC** button on the monitor's top edge (or
+`R`) starts and stops recording the Program output, picture and sound,
+into `Output` (its lamp lights red while it runs); **Recording -> Record
+Toaster Program** does the same. **SETUP** beside it opens the
+recording setup over the picture: the format, MP4 (H.264 video with square
+pixels and AAC sound; the default) or the recorder's lossless AVI, the
+MP4's quality (Standard, CRF 18 and 192 kb/s, or High, CRF 12 and 320
+kb/s), and a button that opens the `Output` folder. An MP4 is recorded
+into an AVI beside it first and made from it with ffmpeg when the
+recording stops (the button reads SAVING and the title says so until it
+is done; the AVI is then removed, or kept if ffmpeg is missing or fails).
+The setup is kept in the media folder's `.copperline/recording.json`. The
+monitor artwork can be replaced by a `monitor-program.png` or
+`monitor-preview.png` in the media folder (or `monitor.png` for both):
+the tube is found as the area around the picture's centre enclosed by a
+near-black gap. A replaced artwork has no working front panel.
+
+**Effect sounds.** Some transitions carry sounds (8SVX samples in the
+effect, such as Shatter, Falling Sheep or Camera Iris) that the switcher
+plays through the Amiga's own audio, which Copperline mixes into its sound
+output and the recordings. NewTek's switcher skips them when a Flyer is
+fitted (`animfxhandler.a`: "dont do sound if flyer!"), so with `flyer =
+true` they are silent, as they were on a real Toaster-Flyer; without the
+Flyer they play.
+
+`volume` also mounts the media folder in the Amiga as a volume of that
+name (like a `[[filesys]]` entry, never a boot candidate), so the Toaster
+software can load framestores from the input folders and save into
+`Output`, and so the control link below can reach the Amiga. The usual
+name is `ToasterFiles`.
+
+**Control link.** With `volume` set and `S:Copperline-Link.rexx` (from
+Copperline's `assets/toaster`) started by `S:User-Startup`
+(`Run >NIL: SYS:Rexxc/RX S:Copperline-Link.rexx`), an MCP client can drive
+the Toaster software itself: the bridge drops ARexx jobs into the media
+folder's `.copperline` subfolder and the script runs them inside the Amiga
+(see [MCP server](#mcp-server) in the control-protocol reference: tools
+`toaster_switcher`, `toaster_project`, `toaster_program`, `toaster_rexx`,
+next to `toaster_status`, `toaster_capture`, `toaster_record`,
+`toaster_input`, and the Flyer clip tools `flyer_import`, `flyer_export`,
+`flyer_list`). A job puts the switcher's and the editor's ARexx hosts
+on ARexx's shared list of function hosts only while it runs: left there
+(an `addlib` with no `remlib`, in any script), they take the calls of the
+CG's own macros and hang them.
+
+**Assigns.** The Toaster software expects what NewTek's installer adds to
+`S:User-Startup`: `Assign Toaster:` on the `NewTek` folder, `Assign REXX:
+Toaster:Arexx ADD` (the CG runs its start-up macro, which loads the fonts
+it starts with, and its Alt-F keys from `REXX:CG`), `Assign HIIP:
+Toaster:Programs/Hiip_Support` (the image loaders and savers) and, for
+ToasterPaint and older CG pages, `Assign ToasterFonts: Toaster:PSFonts`.
+
+**Flyer clips.** The `flyerclip` program (built with Copperline from
+source) converts
+between video files and NewTek Video Flyer clips, the Flyer's own format:
+VTASC-coded NTSC composite fields and 16-bit stereo sound
+(`crates/flyerclip`, transcribed from NewTek's Flyer sources; the format is
+written up in `crates/flyerclip/FORMAT.md`). `flyerclip import movie.mp4`
+writes `movie.clip` onto the Flyer's first drive, the media folder's
+`Flyer/FA0` folder; `flyerclip export movie.clip` writes `movie.mp4`
+beside it; `flyerclip info` describes
+a clip. Dropping a file on the program does the right one. `--hq5`/`--hq6`
+give each field a larger budget, `--no-audio` drops the sound and `--seconds
+N` stops early. ffmpeg does the decoding and encoding.
+
+How a source becomes a clip: ffmpeg squares its pixels first (anamorphic
+video keeps its shape), fits it to 4:3 (letterboxed or pillarboxed, like a
+Toaster input, unless the converter below says crop or stretch) and scales
+it to the Flyer's 752 samples by 480 lines. Each field is its own moment,
+59.94 a second, as a camera records: an interlaced source is split into its
+fields, a progressive one sampled at the field rate (24 frame film comes out
+with 3:2 pulldown, 60 frame video keeps every frame), and the four fields
+of each colour frame take the lines of four pictures in turn. The sound is
+resampled to the Flyer's 44.056 kHz.
+
+**The clip converter.** `flyer-convert` (built with Copperline from source;
+invoked standalone as `flyer-convert [--media DIR] [FILE|FOLDER...]`)
+is the same conversion in a window of its own, drawn in the Toaster's style. With a
+Flyer fitted, a windowed Copperline starts it beside the machine, pointed
+at `media` (`converter = false` stops that); it runs on its own, can stay
+open after the machine quits, and a second copy started while one runs
+just exits. Drop video files, still pictures, folders or a folder of
+numbered pictures (one sequence) on it, or use Add Files / Add Folder;
+choose the Flyer drive, quality (Standard, HQ5, HQ6), motion (fields at
+59.94 or frames at 29.97), the fit, how long stills last and how fast a
+sequence plays, the sound (stereo, mono or none) and its gain per channel,
+and Convert. Each clip lands on the drive with its crouton icon
+(`<clip>.I`, a frame a second in), so the Grazer shows it with a picture
+straight away; a `.clip` file dropped on it is copied over as it is. The
+preview shows the selected source as the clip will carry it, fitted, and
+follows the conversion while it runs. Its settings are kept in
+`flyer-convert.json` beside the program.
+
+**Video Flyer.** `flyer = true` (with `card = "toaster"`) also fits a
+NewTek Video Toaster Flyer, the Zorro II card that records and plays clips
+into the Toaster's inputs 3 and 4. The Toaster software finds it as
+NewTek's board (manufacturer 2191, product 0) and loads it as on a real
+machine: `FlyerInit` (or the switcher at start-up) downloads the Flyer's
+firmware and chip files from `NewTek:Programs/Flyer_Support` and reports
+"Okay", and the switcher then starts with its Flyer controls. The card's
+own processor is not emulated: the window is its shared memory, and the
+commands the software leaves there are answered by Copperline as the
+Flyer's firmware would (the board's serial number is in the 2CC range of
+the installed `chipset.dat`; its EEPROM settings last until the emulator
+quits). `COPPERLINE_DIAG_FLYER=1` logs every command it is sent.
+
+The Flyer's SCSI drives are folders in `media`'s `Flyer` folder: `FA0` (bus
+A, unit 0; created when missing), and `FB0`, `FC0`, ... when those folders
+exist. Files are the clips' bytes as the Flyer stores them (what
+`flyerclip import` and the converter write, or a clip copied off a real
+Flyer drive); a
+`.flyervol` file whose first line is a name renames the volume, which is
+otherwise `FlyerA0`, `FlyerB0`, ... With the Toaster's `FA0` DOS driver
+mounted (copy `NewTek/Programs/System_Support/Devs/DOSDrivers/FA0` into
+`DEVS:DOSDrivers`), the drive is the `FlyerA0:` volume, which lists, reads
+and copies like any other. Clips are read-only (they cannot be overwritten,
+extended or deleted from the Amiga, and nothing records into the drives
+yet, though Process Clip below makes new ones from them); other files, such
+as the crouton icons below, are written straight into the folder. A name the
+Amiga gives a new or renamed file or drawer must be one ordinary host file
+name: one that starts with a dot or holds a backslash is refused (as is a DOS
+device name such as `NUL` on a Windows host), so nothing is written outside
+the drive's folder or hidden from its own listing. Clips put
+into the folder while the machine runs show up the next time the Grazer
+lists the drive.
+
+A typical start-up, as in the Toaster's own installation: `S:Toaster-Auto`
+(or `S:User-Startup`) runs `NewTek:Programs/System_Support/c/FlyerInit`
+before `rx Toaster:Programs/StartToaster`, so the Flyer is set up when the
+switcher starts.
+
+**Playing clips.** Clips go into a project like any crouton: from the
+Grazer (the `FlyerA0:` drive), or with the Editor's ARexx
+`CROUTONLOAD('FlyerA0:movie.clip')`. A clip's crouton shows a picture from
+the clip once it has an icon: the Editor's `MAKEICON('FlyerA0:movie.clip',
+field)` (or the Flyer controls) has the switcher read that field off the
+drive and write `movie.clip.I` beside the clip, as on a real Flyer. Playing
+the project (or `PROJECTPLAY`) hands the clips to the Flyer as a sequence;
+the Flyer plays them at the right fields on its channels A and B, which
+take over the Toaster's inputs 3 and 4 while it plays (the switcher routes
+them with the Flyer's `ToasterMux`), so the project's transitions run
+between the clips as on the real system. A clip crouton run on its own
+(`CROUTONRUN`, or from the switcher) plays the same way; `CROUTONSTOP`
+stops it. In/out points, audio volume, pan, attack and decay and audio
+envelopes come from the croutons' settings, as the Editor sends them.
+
+The Flyer's sound is the system's sound: its eight-channel mixer's output
+(735 samples a field, about 44.056 kHz, locked to the video) goes to the
+emulator's sound output and into the Program recording, whatever the
+switcher shows. The input folders' sound keeps following Program as
+described above (it stands in for what would reach the Flyer's line
+inputs); an input the Flyer has taken over is silent there.
+
+Jog and shuttle work as on the real card: opening a clip's controls puts
+the clip on Program (through input 3 or 4), and dragging its in/out
+sliders, jogging with the mouse or the arrow keys (Shift for 30 frames),
+or holding a shuttle arrow moves the picture through the clip a colour
+frame at a time, with the sound of each frame heard as it goes. While the
+position stands still the frame's sound repeats as a short loop, as on
+the real Flyer, until the next move or until the controls close (the
+Editor's own quieting after a pause does not happen yet). The shuttle
+moves at the speeds the switcher asks for rather than racing to the end.
+
+Process Clip (the cutting room) works: mark the pieces of a clip with
+their in and out points and names, choose picture, sound or both, and
+Perform makes each piece a clip of its own on the drive, copied from the
+original's coded frames (whole colour frames, so a piece starts on the
+colour frame holding its in point), with its icon. Without Destructive the
+original stays. A destructive cut takes the original off the drive as the
+Flyer would, but its file is moved into a `Trash` folder beside the drive
+folders rather than deleted, so it can be put back. Not emulated yet:
+recording into the Flyer, SMPTE time code and the TBC module.
+
+Flyer clips are decoded ahead of time on worker threads (two to four), so
+playback does not hold up the emulated machine; the picture is the same
+whatever the host's speed. `[cpu] jit = true` runs the switcher, the
+Editor and Flyer playback correctly but does not make them faster: while a
+project plays, the switcher's time goes on chip-bus and CIA accesses,
+which the JIT runs at the same speed as the precise core.
+
+`preview_overlay` lets the switcher draw its interface over the Preview
+output when its own preference asks for it, as a one-monitor Toaster setup
+does. It is off by default because the interface has a window of its own.
+
+Headless screenshots (`--screenshot-after`) also save each output on its
+monitor beside the capture (`shot-preview.png`, `shot-program.png`).
+`COPPERLINE_DIAG_TOASTER=1` logs what the card decodes and the bus state it
+outputs; `=fields` also dumps one field's line headers in forty; `=perf`
+logs, once an emulated second, the host time each stage of the card's work
+took (`toaster perf:` lines: painting the field, scanning its headers,
+each source, the key, the mix, publishing, the Flyer's decodes and waits),
+most of it on the card's own compose thread, with `submit` and
+`compose_wait` the emulation thread's share. How the card works is
+described in [](../internals/video) and in `src/toaster/`.
+
 ## `[display]`
 
 ```toml
@@ -922,7 +1325,7 @@ scaling = "smooth"    # "smooth" (default, aspect fit) or "integer" (whole multi
 autocrop = false      # crop the window to the programmed display window (default false)
 deinterlace = true    # motion-adaptive interlace weaving (default true)
 phosphor = 0.0        # CRT persistence fraction, 0.0 (off) to 0.95
-shader = "none"       # "none" (default), "scanlines", "mask", "crt", or a .wgsl file
+shader = "none"       # "none" (default), "scanlines", "mask", "crt", "tv", or a .wgsl file
 shader_strength = 1.0 # how strongly the shader is mixed in, 0.0-1.0
 bezel = "off"         # monitor front: "off" (default), "1084", or "classic"
 # bezel_stickers = "stickers"  # folder of PNG stickers for the bezel (default: none)
@@ -932,11 +1335,12 @@ menu_scale = "1x"     # size of the pop-up menu: "1x" (default) or "2x"
 full_screen = false   # open borderless fullscreen at start (default false)
 maximized = false     # maximize with title bar and desktop taskbar (default false)
 monitor = "auto"      # host display: auto, primary, one-based number, or exact name
+# position = [100, 80] # window top-left in logical pixels relative to monitor
 window_scale = 1.0    # initial window width and height multiplier, 0.5-4.0
 # title = "{app} {version} · {machine} · {rom}"
 status_bar = true     # show the status bar at start (default true)
 track_display = "track"  # floppy counter: "track" (default) or "cylinder" (CYL.SIDE)
-vsync = true          # synchronise desktop presentation to vblank (default true)
+vsync = true          # synchronize desktop presentation to vblank (default true)
 hidpi_texture = true  # draw the presentation texture at device-pixel density (default true)
 ```
 
@@ -945,11 +1349,11 @@ layout, set `title` with `{app}`, `{version}`, `{machine}` (or `{m}`), `{rom}`
 (or `{r}`), and `{hash}` (eight hexadecimal digits of the loaded ROM). Other
 text is literal; `{{` and `}}` insert braces. For example,
 `title = "Workbench test · {m} · {r}"` gives an instance a visible name.
-Known Kickstarts use their checksum-identified version; AROS and unrecognised
+Known Kickstarts use their checksum-identified version; AROS and unrecognized
 ROMs include the short hash. The title follows ROM changes and loaded states.
 
 `vsync` controls desktop presentation. On uses strict FIFO vsync to prevent
-tearing. Off requests unsynchronised presentation where the graphics backend
+tearing. Off requests unsynchronized presentation where the graphics backend
 supports it; it may reduce latency but can tear. **Video Settings -> VSync**
 changes it live without restarting or changing normal emulation speed. The
 choice carries into the configuration screen when saving a config. Headless
@@ -966,8 +1370,10 @@ upload (and of the CPU copy, when a menu or overlay makes the frame
 compose on the CPU) -- worth trying on a slow host that falls short of
 real time in a high-density window. Integer scaling looks the same either
 way (its whole-number blocks are point-sampled from the 1x texture); the
-smooth fit selects rows at canvas resolution instead of the finer texture
-grid, which fine interlaced detail can show. Captures are never affected.
+smooth fit samples at canvas resolution instead of the finer texture grid,
+which only shows where the canvas resamples the field (super-hires detail,
+the 4:3 canvas behind a monitor bezel, a programmable scan). Captures are
+never affected.
 
 The emulated framebuffer always carries the full overscan field Denise
 produces; `overscan` picks how much of it is presented. `"tv"` presents
@@ -1015,8 +1421,8 @@ set whose picture sat a little right of centre. Glass the nudge
 exposes beyond the captured raster is unscanned and shows black. The
 knobs move the TV aperture, so `overscan = "full"` ignores them; captures
 (screenshots, frame dumps) follow them like the live window. The menu's
-*Screen Centring* rows (under Video Settings) step the same knobs live
-without touching the config.
+*Screen Centring* rows (under Video Settings) step the same knobs live;
+the change is [remembered like any menu setting](ui.md#menu-settings-persist).
 
 `pixel_aspect` selects how emulated scanlines map to host rows. The default
 `"tv"` presents the field with the non-square pixel aspect of a 4:3 CRT:
@@ -1027,14 +1433,26 @@ scanline instead, so every low-resolution pixel is an integer 2x2 square
 and a 320x256 PAL screen occupies precisely 640x512 window pixels --
 slightly taller than a real CRT picture, but exact for side-by-side pixel
 comparison with square-pixel emulators. The menu's *Pixel Aspect* item
-flips the mode live without touching the config, and
+flips the mode live ([remembered like any menu setting](ui.md#menu-settings-persist)), and
 `COPPERLINE_PIXEL_ASPECT=tv|square` overrides it for a single run.
 
 `scaling` selects how that presentation canvas reaches the window, which is
 a separate question from what the canvas is. The default `"smooth"` fits the
 canvas to the window preserving its aspect ratio and interpolates, so the
 picture always uses the full window height (or width) whatever fraction the
-scale works out to. `"integer"` instead draws the canvas at whole-number
+scale works out to. Under the TV aspect the smooth fit draws from the
+unresampled canvas too (one host row per woven scanline) and squeezes it
+onto the 4:3 picture in that one interpolation step. It used to resample
+the field onto the 4:3 canvas first, picking whole rows, which dropped
+some scanlines and left a program's own one-line pattern (alternate black
+lines as a scanline effect, line-by-line dithering) uneven in the window.
+Every scanline now reaches the window, and such a pattern stays even in a
+window at least the picture's 1x size in physical pixels (716x537 plus the
+status bar). A smaller window has fewer pixel rows than the pattern has
+lines, so some lines blend into their neighbours whatever the scaler. The
+window keeps the size and shape of the 4:3 picture. While a host menu or
+panel is open the picture is drawn from the resampled 4:3 canvas, so the
+menu keeps its shape and the picture does not move. `"integer"` instead draws the canvas at whole-number
 multiples -- the largest that fits the window, measured in physical device
 pixels, and under the TV aspect a separate whole number per axis (below)
 -- centred in black borders and point-sampled: every canvas pixel becomes
@@ -1081,11 +1499,26 @@ enough for an 8:7 ratio. Odd scanline multiples stay crisp on progressive
 displays because woven line pairs are identical. `pixel_aspect = "square"`
 with `"integer"` keeps the multiples uniform and square, for side-by-side
 pixel comparisons. Switching integer scaling on in TV mode resizes the
-window to the unresampled canvas; interactive screenshots follow it, while
-scheduled captures keep the configured aspect geometry. Monitor bezels (`bezel`) use the resampled TV canvas under
-both scaling modes. Programmable (ECS/AGA VARBEAMEN) and RTG displays scale
-by uniform integer multiples. The menu's *Video Settings -> Scaling* item
-switches modes at runtime.
+window from the 4:3 picture to the unresampled canvas; interactive
+screenshots follow it, while scheduled captures keep the configured aspect
+geometry. Monitor bezels (`bezel`) use the resampled TV canvas under
+both scaling modes. The menu's *Video Settings -> Scaling* item switches
+modes at runtime.
+
+Programmable (ECS/AGA VARBEAMEN) displays, such as the 31 kHz DblNTSC,
+DblPAL and Productivity modes, are drawn at their own pixels under integer
+scaling. Smooth scaling stretches the mode's picture area (the part of the
+scan the mode leaves unblanked) across the whole display; integer scaling
+instead draws that area with one block of display pixels per Amiga pixel
+and per line, a whole number on each axis, picked as above to keep the
+area close to the aspect's shape (4:3 under the TV aspect). A DblNTSC
+640x400 screen, whose picture area is 784 super-hires pixels by 456 lines
+with its borders, draws at 2x2 blocks on a 1080p display (1568x912) and
+3x4 on 4K. A picture area wider or taller than the canvas (more than 570
+lines, say) is stretched onto it and scaled by a uniform whole number
+instead, as is everything while a bezel is drawn or a menu, panel or file
+drag is open over the display. Screenshots, frame dumps and recordings
+keep the stretched picture whichever way the window draws it.
 
 `autocrop` (default off) crops the window display to the active raster
 window the hardware programs rather than showing the entire TV aperture.
@@ -1148,7 +1581,7 @@ default so screenshots and frame dumps stay frame-exact.
 `COPPERLINE_PHOSPHOR=0.4` overrides the config for a single run.
 
 `shader` runs a GPU shader pass over the window's picture, for the tube
-look a phosphor trail on its own cannot give. Three presets are built in:
+look a phosphor trail on its own cannot give. Four presets are built in:
 
 - `"scanlines"` -- the line structure a 15 kHz set leaves between beam
   passes: a raised-cosine gap at the pitch of the emulated lines, with the
@@ -1172,6 +1605,17 @@ look a phosphor trail on its own cannot give. Three presets are built in:
   outline deepening the crop toward the rounded corners. A faint glass
   glow (the room light a real tube reflects) lifts on-face black, so the
   face keeps its silhouette even when the picture is dark.
+- `"tv"` -- an Amiga on a living-room television, through its RF modulator
+  or composite output: a less clean picture than the RGB monitor's. The
+  set rebuilds colour from a single signal, giving the colour-difference
+  channels about a third of the luma's bandwidth, so detail softens
+  slightly and colour runs a couple of pixels past its edges. The beam
+  swells with brightness, so the scanlines show in dark areas and all but
+  close up in bright ones. A slot mask replaces the grille, and light
+  scattered inside the thick face glass leaves a soft glow around anything
+  bright (halation, the "bloom" of a real tube). It draws the same bowed
+  glass as `"crt"`, so both bezels fit it, and like it keeps the raster
+  straight.
 
 `"none"` (the default; `"off"` is accepted for the same thing) presents the
 picture untouched, and any value ending in `.wgsl` is the path of a shader
@@ -1196,9 +1640,10 @@ texel-snapped pass-through the window otherwise uses at magnification.
 `"none"` skips the pass altogether and is the only truly zero-cost setting.
 
 The menu's *Video Settings -> CRT Shader* and *Shader Strength* items change
-the preset and the mix live for the rest of the session without touching the
-config file; the launcher's *A/V & Emu* tab (*Video* category) has
-*CRT shader* and *Shader strength* rows that do write it.
+the preset and the mix live, and the change is
+[remembered like any menu setting](ui.md#menu-settings-persist); the launcher's
+*A/V & Emu* tab (*Video* category) has *CRT shader* and *Shader strength*
+rows for the same.
 `COPPERLINE_SHADER=crt|scanlines|mask|none|PATH.wgsl` and
 `COPPERLINE_SHADER_STRENGTH=0.0..1.0` override the config for a single run.
 There is no command-line flag.
@@ -1237,11 +1682,12 @@ rounded corners crop into that border instead of into the picture, which
 the extra border keeps clear of the arcs.
 
 The bezel is independent of `shader` and composes with any preset: with
-`"crt"` the bowed tube face sits inside the opening for the full monitor
-look. Cmd+M (macOS) / Alt+M turns it off and back on to whichever front is
-chosen, for the rest of the session and without touching the config;
-*Video Settings -> Monitor Bezel* picks the front, the launcher's *Monitor
-bezel* row (*A/V & Emu*, *Video*) writes it, and `COPPERLINE_BEZEL` (a
+`"crt"` (or `"tv"`) the bowed tube face sits inside the opening for the
+full monitor look. Cmd+M (macOS) / Alt+M turns it off and back on to whichever front is
+chosen and *Video Settings -> Monitor Bezel* picks the front, both
+[remembered like any menu setting](ui.md#menu-settings-persist); the
+launcher's *Monitor bezel* row (*A/V & Emu*, *Video*) sets it too, and
+`COPPERLINE_BEZEL` (a
 style name, or the old `1`/`0`) overrides the config for a single run.
 
 Interactive screenshots include the bezel; scheduled captures bypass it.
@@ -1290,11 +1736,12 @@ overrides the config for a single run.
 
 `perf_overlay` (default `false`) shows the performance overlay at start: a
 live readout of emulated fps, speed factor, per-frame emulation cost, host
-utilisation, audio health, and pacer slips in the top-right corner of the
+utilization, audio health, and pacer slips in the top-right corner of the
 display, one line per data point (see
 [the window chapter](ui.md#performance-overlay) for what each line means).
-Cmd+P (macOS) / Alt+P toggles it live for the rest of the session without
-touching the config, `--perf-overlay` shows it for one run, and
+Cmd+P (macOS) / Alt+P toggles it live
+([remembered like any menu setting](ui.md#menu-settings-persist)),
+`--perf-overlay` shows it for one run, and
 `COPPERLINE_PERF_OVERLAY=1|0` overrides the config for a single run; the
 launcher's *Perf overlay* row (*A/V & Emu*, *Display*) writes it. Like the
 transient message overlay it is presentation only. Interactive screenshots
@@ -1311,15 +1758,16 @@ Interactive screenshots include the tint. Scheduled screenshots, frame dumps,
 recordings and headless runs stay untinted; the status bar and overlay
 menus keep their colours, and RTG board scanout (the monitor on the
 board's own output, not the Amiga's video output) is never tinted. The
-menu's *Screen Tint* item changes the tint live for the rest of the
-session without touching the config file; the launcher's *A/V & Emu* tab
-(*Video* category) has a *Screen tint* row that does write it.
+menu's *Screen Tint* item changes the tint live, and the change is
+[remembered like any menu setting](ui.md#menu-settings-persist); the launcher's
+*A/V & Emu* tab (*Video* category) has a *Screen tint* row for the same.
 `COPPERLINE_TINT=bw|green|...` overrides the config for a single run.
 
 `menu_scale` draws the pop-up menu at `"1x"` (the default) or `"2x"` -- the
-whole menu, rows and text together. It is a start-up preference:
-*Video Settings -> Menu Size* changes it live without altering the saved
-value, `--menu-scale` sets it on the command line, and the launcher's A/V &
+whole menu, rows and text together.
+*Video Settings -> Menu Size* changes it live
+([remembered like any menu setting](ui.md#menu-settings-persist)),
+`--menu-scale` sets it on the command line, and the launcher's A/V &
 Emu page (Display category) has a *Menu size* picker for the same.
 
 `window_scale` multiplies the normal window width and height in logical host
@@ -1348,10 +1796,11 @@ Track Display* switches it live, and the launcher's Display category has a
 *Track display* row for the start-up value.
 
 `full_screen` opens the window fullscreen at start (borderless), and
-`status_bar` chooses whether the status bar starts visible. Both are start-up
-preferences; the runtime toggles -- `Cmd+F` / `Alt+F` for fullscreen and
-`Cmd+Shift+F` / `Alt+Shift+F` for the status bar, plus their menu items --
-still flip either live without changing the saved value. On the command line
+`status_bar` chooses whether the status bar starts visible. The runtime
+toggles -- `Cmd+F` / `Alt+F` for fullscreen and `Cmd+Shift+F` /
+`Alt+Shift+F` for the status bar, plus their menu items -- flip either live,
+and the new state is
+[remembered like any menu setting](ui.md#menu-settings-persist). On the command line
 `--full-screen` / `--windowed` set the fullscreen state and `--show-status-bar` /
 `--hide-status-bar` set the status bar; the launcher's A/V & Emu page (Display
 category) has *Start fullscreen* and *Status bar* toggles for the same. Left
@@ -1415,10 +1864,10 @@ runs on a second worker, so the main thread's redraw ends at hand-off;
 
 Pointing `shader` at a `.wgsl` file loads a fragment shader of your own into
 the same pass. The quickest start is to copy one of the presets --
-`src/video/window/shaders/scanlines.wgsl`, `mask.wgsl` or `crt.wgsl` in the
-source tree -- and edit its `fs_main`. The block between the
-`--- begin shared contract ---` and `--- end shared contract ---` markers in
-those files is the contract, and is byte-identical in all three.
+`src/video/window/shaders/scanlines.wgsl`, `mask.wgsl`, `crt.wgsl` or
+`tv.wgsl` in the source tree -- and edit its `fs_main`. The block between
+the `--- begin shared contract ---` and `--- end shared contract ---`
+markers in those files is the contract, and is byte-identical in all four.
 
 A shader must declare exactly these bindings and both entry points:
 
@@ -1431,7 +1880,8 @@ struct CrtUniforms {
     // x: strength, 0 (no-op) to 1 (full). y: scanline count across the
     // display height. zw: preset-internal, do not rely on them.
     params: vec4<f32>,
-    // Preset-internal and reserved; zero for a custom shader.
+    // y: hi-res pixels across the display rect. x and zw: preset-internal
+    // and reserved, zero for a custom shader.
     params2: vec4<f32>,
 };
 
@@ -1492,9 +1942,14 @@ Notes:
   half-texel inset is what keeps the status bar's separator hairline out of
   the bottom of a magnified picture.
 - Of the uniforms, a custom shader can count on `src_rect`, `size`,
-  `params.x` (strength) and `params.y` (scanline count). `params.z`,
-  `params.w` and `params2` carry the built-in presets' own look parameters,
-  are zero for a custom shader, and are reserved for future use.
+  `params.x` (strength), `params.y` (scanline count) and `params2.y` (the
+  picture's width in hi-res pixels, which `size.z` is not on a
+  high-density screen, where the window supersamples the texture).
+  `params.z`, `params.w`, `params2.x` and `params2.zw` carry the built-in
+  presets' own look parameters, are zero for a custom shader, and are
+  reserved for future use. A copy of `crt.wgsl` or `tv.wgsl` therefore
+  draws a flat face with no corner falloff; write the curvature and
+  vignette into the copy as constants to keep them.
 - Making strength `0.0` a visual no-op is a convention, not something the
   loader enforces, but the *Shader strength* control and
   `COPPERLINE_SHADER_STRENGTH` are only useful if you honour it.
@@ -1527,6 +1982,7 @@ channel_mode = "stereo"     # "stereo" (default) or "mono"
 stereo_separation = 100     # 0-100; 100 = hardware panning, 0 = mono
 audio_filter = "auto"       # Paula filter: "auto" (guest-driven), "on", or "off"
 # stem_granularity = "master,source"  # default --audio-stems-mode; see below
+# live_lead_ms = 150        # sound kept ahead of the output device, 50-1000; see below
 ```
 
 The drive sounds are generated from scratch: motor hum with spin-up/down
@@ -1545,8 +2001,9 @@ empty-drive poll just as they do on real hardware.
 `floppy_sounds` is the switch for all drive sounds: with it `false` the
 drives are silent whatever `floppy_sounds_set` names. While it is on,
 `floppy_sounds_set` replaces the synthesis with a recorded sample set -- the
-drive sound packs WinUAE and FS-UAE use (FS-UAE's `floppy_drive_N_sounds`). A
-set is up to five WAV files sharing a name:
+drive sound packs WinUAE and FS-UAE use (FS-UAE's `floppy_drive_N_sounds`).
+Leaving the key out, or setting it to `""` or `"synthesized"`, keeps the
+synthesized sounds. A set is up to five WAV files sharing a name:
 
 | File | Plays |
 |---|---|
@@ -1615,22 +2072,65 @@ Windows select each device directly.
 repeated on every invocation; the CLI flag still wins when both are given.
 It has no effect without `--audio-stems DIR` on the command line.
 
+(audio-live-lead)=
+### Live output lead
+
+`live_lead_ms` is how much sound the live output keeps queued ahead of the
+host's audio device, 50 to 1000 milliseconds (default 150). The real-time
+pacer runs the machine that far ahead of the wall clock, playback starts
+once that much is queued, and the sound stops when the queue runs dry
+until it holds that much again, so the lead is how long the machine may
+run slower than real time before the sound breaks up. A backlog past twice
+the lead (the machine catching up after a stall) is trimmed back to it,
+and the pacer's own catch-up limit grows with the lead. The picture is
+shown as the machine makes it, so it runs ahead of the sound by the lead,
+which is why the default is short: for a machine that runs near the
+host's limit (a Video Toaster with its Flyer playing a project, a
+transition under way) `400` keeps the sound continuous through a second
+or two of lost ground, at the cost of the sound trailing the picture by
+that much. Headless runs and `--audio-wav` captures are not affected.
+
 (recording-config)=
 ## `[recording]`
 
 ```toml
 [recording]
-clip_seconds = 10   # emulated seconds kept for Save Clip as GIF; 0 = off
-clip_fps = 0        # GIF frame rate; 0 = 25 on PAL, 30 on NTSC
+clip_seconds = 10      # emulated seconds kept for Save Clip; 0 = off
+clip_fps = 0           # clip frame rate; 0 = 25 on PAL, 30 on NTSC
+clip_format = "gif"    # what Save Clip writes: "gif" or "apng"
+video_format = "avi"   # what Record Video writes: "avi" or "mp4"
+# ffmpeg = "/opt/ffmpeg/bin/ffmpeg"   # the ffmpeg MP4 recordings are made with
 ```
 
 The window keeps a rolling ring of the last `clip_seconds` (up to 120) of
-the presented picture for [Save Clip as GIF](ui.md#saving-a-gif-clip);
+the presented picture for [Save Clip](ui.md#saving-a-gif-clip);
 `0` switches the ring and the menu item off. `clip_fps` (1 to 60) is the
-rate every GIF clip is written at, the interactive one and headless
+rate every clip is written at, the interactive one and headless
 `--gif-after` captures alike; the default `0` picks half the field rate,
-25 fps on PAL and 30 on NTSC. Clips land in the `[paths] recordings`
-folder.
+25 fps on PAL and 30 on NTSC. A GIF frame changes at most 50 times a
+second (browsers hold a shorter frame for a tenth of a second), so a
+faster rate, or more than about 45 fps on NTSC, drops frames from a
+GIF clip instead of playing slowly; an APNG keeps every frame up to
+60 fps. `clip_format` is what Save Clip writes:
+`"gif"` (the default) or `"apng"`, a lossless animated PNG; the Recording
+menu's **Clip Format** sets it too, and keeps the choice for the next
+launch. A headless `--gif-after` clip takes its format from its file's
+extension instead (`.png` or `.apng` for an APNG). Clips land in the
+`[paths] recordings` folder.
+
+`video_format` is what [Record Video](ui.md#recording-video) writes:
+`"avi"` (the default), the recorder's lossless ZMBV and PCM AVI, or
+`"mp4"`, H.264 and AAC made from that AVI by ffmpeg once the recording
+stops (see [MP4 recordings](ui.md#recording-mp4)). The Recording menu's
+**Video Format** sets it too, and keeps the choice for the next launch.
+`ffmpeg` names the ffmpeg to make MP4s with, for one Copperline would not
+find by itself; left out (the default), it looks beside Copperline, on the
+`PATH` and in the usual package-manager folders. The `COPPERLINE_FFMPEG`
+environment variable outranks it for one run.
+
+The configuration screen's **A/V & Emu -> Recording** page edits every key
+in this section (see [the configuration screen](ui.md#machine-configuration-screen)), and
+writes it out with the rest of the configuration.
 
 The camera button and `Cmd+S` / `Alt+S` save the displayed picture with its
 current effects. Native screenshots use `Cmd+Option+S` on macOS or
@@ -1680,7 +2180,7 @@ Either port accepts any device, as on real hardware:
   past it, and on the board that pin is also Agnus's `LP` input: while
   `BPLCON0` `LPEN` is set, `VPOSR`/`VHPOSR` then read the latched beam
   position instead of the live counters (ECS/AGA `BEAMCON0` `LPENDIS`
-  holds the latch off). Only one game port is wired to `LP`: port 1 on
+  switches the readback to the live counters). Only one game port is wired to `LP`: port 1 on
   the A1000, port 2 on the A500 and every later Amiga -- a pen in the
   other port has a working switch but its pulses reach nothing, and
   Copperline logs a warning at start-up. The pen's tip switch (a gun's
@@ -1757,6 +2257,7 @@ deterministic. Set it from the launcher's *Input* tab or
 `--mouse-sensitivity N`, and adjust it live with `Cmd+Shift+>` / `Cmd+Shift+<`
 (`Alt+Shift+>` / `Alt+Shift+<` on Linux and Windows), which ramp while held.
 
+(mouse-capture)=
 ### Mouse capture
 
 Capturing the mouse confines the host pointer to the window and hides the
@@ -1765,7 +2266,11 @@ decides when that grab is taken:
 
 - `click` (the default) -- clicking the display grabs it. That click is a
   window action and is not passed to the Amiga, so the first click the guest
-  sees is the first one aimed at it.
+  sees is the first one aimed at it. In a fullscreen window with the status
+  bar hidden and no keyboard, MT-32 or Coppersynth strip under the display,
+  every click would land on the display, so there the grab is taken as in
+  `auto`: on focus, on entering fullscreen or hiding the status bar there,
+  and when a menu or panel closes or a machine starts.
 - `auto` -- grab as soon as the window has the focus, and again whenever it
   regains it, so no host cursor is ever loose over the display. Entering
   fullscreen grabs too. This suits a mouse-driven game or a fullscreen
@@ -1781,7 +2286,7 @@ closes.
 Set `middle_click_release = true` to release capture with the middle mouse
 button. This is off by default, so middle click reaches the guest as usual.
 While captured, the release click is consumed and any held guest mouse
-buttons are released. An uncaptured middle click keeps its usual behavior.
+buttons are released. An uncaptured middle click keeps its usual behaviour.
 The launcher's *Input* tab has the same *Middle to release* setting.
 
 Uncaptured, host cursor motion over the display still drives the emulated
@@ -1820,6 +2325,46 @@ other mapping, so the two controllers can never fight over one key. Deleting
 the file restores the built-in layouts, as does the panel's **Defaults**
 button.
 
+(remapping-amiga-keys)=
+### Remapping Amiga keys
+
+A host key types the Amiga key in the same place on the keyboard, whatever
+the host layout prints on it, so the guest's own keymap decides what it
+types. Copperline reads the key's position (its scancode), not the symbol
+the host keymap gives it, so remapping a key in the host keymap --
+`xmodmap`, or an XKB option such as `ctrl:nocaps` -- does not reach the
+Amiga. The same `keymap.toml` carries a `[keyboard]` table that
+does: each entry moves one host key to another Amiga key, or to none at
+all. The **Amiga Keys** tab of the **Input Mapping...** panel edits it (see
+[Input mapping](ui.md#input-mapping)), and the file can be written by hand:
+
+```toml
+[keyboard]
+CapsLock = "ctrl"       # Caps Lock types Ctrl
+ControlLeft = "caps"    # and Left Ctrl types Caps Lock: a swap
+Insert = "help"         # a home for the Help key
+NumLock = "kplparen"    # and for the keypad brackets a PC keypad lacks
+ScrollLock = "kprparen"
+F11 = "none"            # F11 (Help by default) types nothing
+```
+
+Host keys are named as the [winit `KeyCode`](https://docs.rs/winit/0.30/winit/keyboard/enum.KeyCode.html)
+spells them (`CapsLock`, `ControlLeft`, `IntlBackslash`, `Numpad7`). The
+Amiga key is any name or raw key code `--press-after` takes (see
+[Scripted input events](headless.md#scripted-input-events)), or `none`.
+Host keys with no entry keep their own place. Entries a build does not recognise are skipped
+with a warning, and a file holding only a `[keyboard]` table keeps the
+built-in controller layouts.
+
+A key bound to a keyboard-controller control still drives the controller
+while that mapping drives a port, and types its Amiga key otherwise. The
+host shortcuts keep the host's own modifiers: `Cmd`/`Alt` shortcuts need the
+real key, whatever it types on the Amiga. On macOS the system reports the
+Caps Lock key only as a lock state, never as a press and release, so a
+`CapsLock` entry has no effect there. The remap is the desktop window's
+and `--terminal`'s; the libretro core and the web player take their keys
+from their own host's input mapping.
+
 ## `[serial]` -- serial port and MIDI
 
 ```toml
@@ -1830,7 +2375,8 @@ mode = "stdout"          # off, stdout, midi, tcp, tcp-connect, pty, modem, or d
 # listen = "127.0.0.1:1234"  # tcp mode: bind address; modem mode: incoming-call address
 # connect = "bbs.example.com:1337"  # tcp-connect mode: remote to dial
 # device = "/dev/tty.usbserial-1420"  # device mode: the host serial port (COM3 on Windows)
-# telnet = true            # modem mode: start with AT*T1 telnet NVT translation on (default off)
+# telnet = true            # modem mode: start with AT*T1 telnet NVT translation on (unset: the
+#                          # stored AT&W profile decides; off without one)
 # session = "bbs-demo.session"  # modem mode: replay a scripted session instead of TCP
 # mt32_control_rom, mt32_pcm_rom, mt32_panel, mt32_lcd    # the emulated MT-32 (see below)
 # coppersynth_soundfont, coppersynth_mt32_mode, coppersynth_panel  # Coppersynth (see below)
@@ -1881,14 +2427,16 @@ Paula's serial in/out is connected:
   through -- the guest (or its S0 register, if auto-answer is configured)
   has to `ATA` to pick up, as a real modem waits for the terminal program
   to answer. `telnet = true` switches on `AT*T1`, the WiModem-style telnet
-  NVT translation layer, at power-on (it is off otherwise, and the guest
-  can still toggle it with `AT*T1`/`AT*T0`). Turn it on when the far end is
+  NVT translation layer, at power-on, and `telnet = false` switches it off.
+  With the key left out the setting comes from the profile a previous
+  session stored with `AT&W`, and is off when there is none. Either way the
+  guest can still toggle it with `AT*T1`/`AT*T0`. Turn it on when the far end is
   a real telnet server (a BBS) rather than a raw TCP byte service, so IAC
   option negotiation and CR handling are answered instead of leaking into
   the data stream.
   `[serial.phonebook]` maps a dialable number to a `host:port` (or a bare
   host, which dials the modem's default port), so an `ATD<number>` from a
-  terminal program's dialing directory resolves to a real address without
+  terminal program's dialling directory resolves to a real address without
   the guest ever typing one:
   ```toml
   [serial.phonebook]
@@ -1913,7 +2461,7 @@ Paula's serial in/out is connected:
   reset that ignores both.
 
   `session = "path"` replays a scripted dial-out session from a file
-  instead of dialing out over TCP. That makes a modem-using headless run
+  instead of dialling out over TCP. That makes a modem-using headless run
   or test case deterministic; live network traffic, like MIDI, is
   otherwise outside Copperline's replay guarantees. See
   [the modem chapter](modem.md#scripted-sessions) for the
@@ -2191,6 +2739,8 @@ profile = "A600"             # IDE needs a machine with an IDE port
 [ide]
 master = "AmigaSYS.hdf"      # raw flat HDF, read/write
 # slave = "scratch.hdz"      # gzip-compressed hardfile, writes not kept
+# timing = "period"          # period drive mechanics (see Drive timing)
+# spin_up = true             # also model power-on spin-up
 ```
 
 Images are opened read/write. Both kinds of HDF work directly:
@@ -2204,8 +2754,17 @@ Images are opened read/write. Both kinds of HDF work directly:
   partition go back to the image file; writes to the synthesized RDB area
   (re-partitioning) live only for the session.
 
+An IDE drive reports the geometry its disk was partitioned with: the heads
+and sectors per track the Rigid Disk Block records for the physical drive
+(for example 16 x 63 for an image prepared in another emulator or on a
+real drive). Every block the partition table describes is then reachable
+by cylinder/head/sector addressing, which is all a Kickstart 2.x/3.x
+`scsi.device` uses. A disk with no RDSK block, or one whose recorded
+geometry an ATA drive cannot present (more than 16 heads, or describing
+more sectors than the image holds), gets 16 heads x 32 sectors per track.
+
 A **gzip-compressed hardfile** attaches too -- the `.hdz` convention, or a
-plainly gzipped `.hdf`. Like the floppy formats it is recognised by content
+plainly gzipped `.hdf`. Like the floppy formats it is recognized by content
 and not by name, so the extension is free. Deflate cannot be read a sector
 at a time, so the image is unpacked into memory when the drive opens: the
 guest sees an ordinary writable disk of either kind above, but the writes
@@ -2217,7 +2776,7 @@ plain hardfile and attach it instead.
 A **CHD hard-disk image** attaches too: MAME's compressed CHD container as
 `chdman createhd -i disk.hdf -o disk.chd` writes it (v5, LZMA/Deflate-
 compressed hunks, `GDDD` geometry metadata; `chdman` ships in MAME's tools,
-`brew install rom-tools` on macOS). It is recognised by content like the
+`brew install rom-tools` on macOS). It is recognized by content like the
 gzip form, and both kinds of hardfile convert -- an RDB image stays an RDB
 image, a bare partition hardfile still gets its synthesized RDB. Sectors
 are decompressed on demand, so nothing is held in memory and the image can
@@ -2238,7 +2797,7 @@ chdman first.
 
 A **VHD** attaches too: the Microsoft Virtual Hard Disk container WinUAE
 creates hardfiles in (and Windows Disk Management, Virtual PC, VirtualBox
-and `qemu-img` write). It is recognised by content, like the forms above,
+and `qemu-img` write). It is recognized by content, like the forms above,
 and both kinds of hardfile work inside it. A **fixed** VHD is a raw image
 with a 512-byte footer on the end; the footer is not part of the disk the
 guest sees. A **dynamic** VHD only holds the parts of the disk that have
@@ -2355,7 +2914,8 @@ fits one of two card types:
 
 - **`card = "cf"`** -- a CompactFlash card, which is a PCMCIA ATA device.
   `path` is any image the `[ide]` drive backend accepts (an RDB HDF, a bare
-  partition hardfile, a `.hdz`, or a host directory). The card presents the
+  partition hardfile, a `.hdz`, a hard-disk `.chd`, a `.vhd`, or a host
+  directory). The card presents the
   CF register layout: memory-mapped at power-on, then contiguous I/O or
   PC-style primary/secondary I/O once a driver writes the card's
   Configuration Option Register -- the layouts the Aminet CF drivers
@@ -2404,6 +2964,7 @@ unit1 = "data.hdf"
 unit2 = "game.cue"           # .cue/.iso/.nrg/.chd attaches a CD-ROM drive
 # unit3..unit6 = ...
 # timing = "period"          # period drive mechanics (see Drive timing)
+# spin_up = true             # also model power-on spin-up
 ```
 
 The `[scsi]` section attaches a SCSI host adapter with up to **seven
@@ -2458,6 +3019,9 @@ form that overrides a directory mount's volume name, filesystem, and the
 synthesized partition's boot priority. The HDD activity LED covers SCSI
 traffic too.
 
+A SCSI ID can also hold a tape drive; those are configured with
+[`[[tape]]`](#tape-drives) entries rather than a `unitN` path.
+
 A `unitN` path ending in `.cue`, `.iso`, `.nrg`, or a `.chd` holding a CD
 (a hard-disk CHD attaches as a hard disk; the metadata decides) attaches a
 **SCSI CD-ROM drive** at that ID instead of a hard disk: a read-only removable
@@ -2478,7 +3042,8 @@ emulated time (as if the drive's analogue output were cabled to the
 machine), the sub-channel reports the live playback position, and the
 debugger's Audio tab shows the stream on its CD-DA row with the play
 state, track, and position. Discs swap at runtime like CDTV/CD32 media:
-the status bar's CD load/eject buttons, dropping a `.cue`/`.iso`/`.nrg`/`.chd`
+the status bar's CD load/eject buttons, the menu's **CD Drive** category (a
+disc in a host drive), dropping a `.cue`/`.iso`/`.nrg`/`.chd`
 on the window, the scheduled `--insert-cd-after SECS PATH` flag, or the
 control protocol's `media.cd.insert` all eject the current disc, run the
 tray for a second of emulated time, and mount the new one with a
@@ -2539,6 +3104,8 @@ register protocol, and the boot ROM's current behaviour in full.
 drive0 = "workbench.hdf"   # channel 0 master
 drive1 = "data.hdf"        # channel 0 slave
 # drive2, drive3           # channel 1 master/slave (ripple only)
+# timing = "period"        # period drive mechanics (see Drive timing)
+# spin_up = true           # also model power-on spin-up
 ```
 
 `[lide]` fits a Zorro II IDE board compatible with LIV2's open-source
@@ -2676,8 +3243,8 @@ owner reports and reviews:
 | A1200 (`[ide]`) | `conner-cp2064` | the A1200HD's Conner "60 meg" |
 | A4000 (`[ide]`) | `seagate-st3144a` | the early A4000/040's 120 MB drive |
 | A3000 (`[scsi]`, `controller = "a3000"`) | `quantum-lps-52s` | the A3000's 52 MB Quantum |
-| A2091 in a big-box machine (`[scsi]`) | `quantum-lps-52s` | the A2000HD's 52 MB Quantum |
-| A2091 on an A500, A500+, A1000 or CDTV (`[scsi]`) | `seagate-st125n` | the A590 side-car's 20 MB Seagate |
+| A2091 in an A2000 or another big-box machine (`[scsi]`) | `quantum-lps-52s` | the A2000HD's 52 MB Quantum |
+| A2091 on an A500, A500OCS, A500+, A1000 or CDTV (`[scsi]`) | `seagate-st125n` | the A590 side-car's 20 MB Seagate |
 | A4091 (`[scsi]`, `controller = "a4091"`) | `seagate-st31200n` | a 1 GB SCSI-2 drive, the class the A4000T shipped with |
 | any machine (`[lide]`) | `wd-ac2120` | a period 3.5" IDE drive |
 
@@ -2699,13 +3266,13 @@ Built-in drives (`copperline --list-drive-profiles` prints this table):
 | `conner-cp30104` | Conner CP30104, 120 MB 3.5" ATA, 1991 | 3400 | 19 | 1131 KB/s | 64 KB |
 | `wd-ac2120` | WD Caviar AC2120, 120 MB 3.5" ATA, 1992 | 3605 | 15 | 1.23-1.48 MB/s | 32 KB |
 | `quantum-fireball-1080at` | Quantum Fireball 1080AT, 1.08 GB 3.5" ATA, 1995 | 5400 | 12 | 4.1-8.2 MB/s | 128 KB |
-| `seagate-st125n` | Seagate ST125N, 21 MB 3.5" SCSI, 1987 | 3600 | 38 | 799 KB/s | none |
-| `seagate-st157n` | Seagate ST157N, 49 MB 3.5" SCSI, 1987 | 3600 | 38 | 799 KB/s | none |
+| `seagate-st125n` | Seagate ST125N, 21 MB 3.5" SCSI, 1987 | 3600 | 38 | 799 KB/s | 1 KB (no read-ahead) |
+| `seagate-st157n` | Seagate ST157N, 49 MB 3.5" SCSI, 1987 | 3600 | 38 | 799 KB/s | 1 KB (no read-ahead) |
 | `quantum-prodrive-40s` | Quantum ProDrive 40S, 42 MB 3.5" SCSI, 1988 | 3662 | 19 | 0.87-1.09 MB/s | 64 KB |
 | `quantum-prodrive-80s` | Quantum ProDrive 80S, 84 MB 3.5" SCSI, 1988 | 3662 | 19 | 0.87-1.09 MB/s | 64 KB |
 | `quantum-lps-52s` | Quantum ProDrive LPS 52S, 52 MB 3.5" SCSI, 1990 | 3660 | 17 | 1.03-1.59 MB/s | 64 KB |
 | `quantum-lps-105s` | Quantum ProDrive LPS 105S, 105 MB 3.5" SCSI, 1990 | 3660 | 17 | 1.03-1.59 MB/s | 64 KB |
-| `seagate-st31200n` | Seagate Hawk 1LP ST31200N, 1.05 GB 3.5" SCSI, 1995 | 5411 | 9.3 | 2.9-5.0 MB/s | 256 KB |
+| `seagate-st31200n` | Seagate Hawk 1LP ST31200N, 1.05 GB 3.5" SCSI, 1995 | 5411 | 9.3 | 2.9-5.0 MB/s | 240 KB (usable) |
 | `quantum-fireball-1080s` | Quantum Fireball 1080S, 1.08 GB 3.5" SCSI, 1995 | 5400 | 12 | 4.1-8.2 MB/s | 128 KB |
 
 Any profile works on any interface. A profile describes the mechanism, not
@@ -2738,8 +3305,19 @@ buffer_kib = 96
 id = "quick-conner"
 base = "conner-cp2064"        # every figure from the built-in...
 seek_ms = [4, 15, 30]         # ...except these
-``` `HDD-TIMING-PLAN.md` in the source tree records
-each profile's sources and the figures that had to be estimated.
+```
+
+A table without `base` must give `rpm`, `heads` and `seek_ms`, plus its
+geometry as `zones` or as `cylinders` and `sectors_per_track`. `id` cannot be
+`instant`, `off`, `none` or `period`, which `timing` already uses. A profile
+the model cannot use is rejected with the configuration: `rpm` must be 1 to
+20000, `heads` 1 to 64, each zone's `sectors_per_track` 1 to 1024 with at
+least two cylinders in all, `buffer_kib` at least 1, and the three seek times
+must rise (track-to-track < average < full stroke). Millisecond figures may
+not exceed 600000 and second figures 600.
+
+`HDD-TIMING-PLAN.md` in the source tree records each profile's sources and
+the figures that had to be estimated.
 
 The model runs in emulated time, so a timed machine is as reproducible as
 any other: headless runs repeat byte for byte, a save state resumes
@@ -2761,7 +3339,7 @@ card = "workbench.hdf"
 controller: a 64K I/O window over an SPI-mode SD card that autoconfigures on
 the chain like `[lide]`'s boards. `card` takes the same bare-path/table
 drive form as `[copperhf]`'s units (RDB images, bare partition hardfiles,
-`.hdz`, host directories, and the
+`.hdz`, hard-disk `.chd`, `.vhd`, host directories, and the
 `{ path = "...", name = "...", bootpri = N, filesystem = "..." }` table) --
 **hard disks only**: unlike `[lide]`, a CD image path is rejected, since the
 controller speaks the SD card command set, not ATAPI/SCSI-CDROM.
@@ -2817,10 +3395,110 @@ the current run: `--host-disk DEVICE [ATTACH]` is read-write, while
 slot empty and the machine starts anyway.
 
 The disk this computer is running from is never offered and never opened,
-whatever is written here, and no RDB is synthesised over a disk that has
+whatever is written here, and no RDB is synthesized over a disk that has
 none. Opening a real disk asks for permission the first time, and the host's
 volumes on it are unmounted while the machine has it. Attach read-only the
 first time: [](host-disks.md) covers the whole of it.
+
+(tape-drives)=
+
+## `[[tape]]` -- SCSI tape drives
+
+```toml
+[scsi]
+controller = "a2091"
+
+[[tape]]
+unit = 4                  # SCSI ID 0-6 on the [scsi] controller
+path = "backups"          # a directory, or a single file
+# kind = "file"           # "directory" or "file"; default: what path is
+# capacity = "150M"       # how much data the tape holds; default: no end
+# write_protect = true    # the cartridge's write-protect tab
+```
+
+Each `[[tape]]` entry puts a **SCSI tape drive** on the `[scsi]` controller
+at SCSI ID `unit`: a SCSI-2 sequential-access device (INQUIRY device type
+1) with a cartridge in it. It needs a SCSI controller, so the machine must
+have one: a `[[tape]]` entry by itself fits the default controller with its
+bundled ROM, exactly as a `[scsi] unitN` would (an A2091 on most machines,
+the motherboard controller on an A3000), and a `[scsi]` section chooses
+another. A SCSI ID holds one device: a `[[tape]]` on an ID that a
+`[scsi] unitN` or a `[[host_disk]]` already uses is an error. The guest
+reaches the drive through the controller's `scsi.device` and the unit
+number, with whatever tape software it would use on real hardware.
+
+`path` is the cartridge, used as written (relative paths are relative to
+the directory Copperline is started from), and what it is on the host
+decides what kind. A path with nothing at it yet is made a directory;
+`kind = "file"` asks for a blank single-file tape instead, and a `kind`
+that contradicts what is at the path is an error when the machine starts:
+
+- **A directory** is a tape with one host file per tape file, in name
+  order. Put `tar` archives in it and the guest finds them as tape files 0,
+  1, 2... separated by filemarks; what the guest writes appears as new
+  files named `00000.tape`, `00001.tape`... When a file already in the
+  directory would sort after such a name, the new files are named
+  `~00001.tape`, `~00002.tape`... instead, so that they still come last. A
+  directory holds up to 10000 tape files; past that the tape is full.
+  Hidden files (a leading `.`) and subdirectories are not part of the tape;
+  a symbolic link to a file is a tape file like any other, and the guest's
+  writes go through it. The directory is read when the machine starts and
+  again at every LOAD, so files added from the host show up after the guest
+  unloads and reloads the tape.
+- **A file** is a tape holding exactly one tape file: the host file
+  itself. The file is a tape file whenever it exists, even empty, and a
+  blank tape when it does not; writing creates it and a long erase from the
+  beginning of the tape removes it. There is no room on it for a second
+  tape file, so data written after the first filemark fails as the end of
+  the tape would (VOLUME OVERFLOW, with the end-of-medium bit). Further
+  filemarks are accepted, so software that closes a backup with two of them
+  finishes cleanly.
+
+`capacity` gives the tape an end: a size such as `"150M"` or `"2G"`,
+counting the data in all its tape files. Near the end (the last 1/32nd of
+the tape, at most 1 MiB) a write is still carried out but reports
+end-of-medium, which is the early warning backup software uses to close the
+tape; at the end, a write stops with VOLUME OVERFLOW and the number of
+blocks it could not place. Without `capacity` the tape has no end and a
+guest can write until the host disk is full.
+
+Either way the host files hold nothing but the data: a tape file the guest
+writes with `tar` is a `tar` archive on the host, and the other way round.
+
+That also means the cartridge does not record how the data was blocked.
+The drive's block length decides: with a fixed block length (512 bytes at
+power-on, changed with MODE SELECT) a tape file is read as blocks of that
+length, and a last block that is shorter is reported as an incorrect-length
+block; in variable-block mode (block length 0) each read takes as many
+bytes as it asks for, up to the end of the tape file. Every tape file ends
+in a filemark, whether or not the guest wrote one after its data, and
+writing anywhere on the tape discards everything from there to the end, as
+on a real tape.
+
+A save state holds the drive -- where the head is, the block length, which
+cartridge -- but not the cartridge's contents, which stay in the host files
+whatever state is loaded. Loading a state reads the cartridge again as it is
+now; if it no longer matches what the state was saved with (a tape file
+missing, added, or shorter than the head position), Copperline logs a
+warning and puts the head at the nearest position the tape still has. A
+state whose cartridge path this session has not opened is reported like any
+other state that reaches for a new host file.
+
+`write_protect = true` slides the cartridge's write-protect tab: writes,
+filemarks and erases fail with a DATA PROTECT error and MODE SENSE reports
+the tape as protected.
+
+The drive implements TEST UNIT READY, REWIND, REQUEST SENSE, READ BLOCK
+LIMITS, READ(6), WRITE(6), WRITE FILEMARKS, SPACE (blocks, filemarks and
+end-of-data, in both directions), INQUIRY, MODE SENSE(6) and MODE SELECT(6)
+(the block descriptor and the device configuration page), RESERVE/RELEASE,
+ERASE, LOAD/UNLOAD, SEND DIAGNOSTIC and PREVENT/ALLOW MEDIUM REMOVAL.
+Setmarks, partitions, READ POSITION and LOCATE are not implemented. The
+transport takes no emulated time: there is no tape-motion model, so a
+rewind or a space across the whole tape completes at once.
+
+Netplay sessions have no tape drives: a cartridge is a writable host file,
+which two machines cannot share.
 
 (filesys-mounts)=
 
@@ -2866,11 +3544,36 @@ the guest has no way to create one, so a symlink is treated as the host
 user deliberately grafting a directory into the mount, the same trust
 model as the UAE family.
 
+A name the guest creates has to be one ordinary file name to the host as
+well. Names containing `:`, `/`, `\` or a NUL, the names `.` and `..`, and
+names ending in `.uaem` are refused, so a created file, directory or rename
+target always lands inside the mount. On a Windows host the DOS device
+names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, with or
+without an extension) and names ending in a dot or a space are refused too,
+because Windows would open a device or a differently named file instead.
+
+A file named `copperline.toml` (in any letter case, in any directory of the
+mount) is read-only to the guest: it cannot be created, written, truncated or
+renamed onto. A Copperline run started from a directory that holds one loads
+it as its configuration without being asked, so a guest that could write one
+would choose the host directories and devices of that later machine.
+
+A mount keeps at most 96 files open at once; a further `Open()` fails with
+"not enough memory" until one is closed. The volume's root directory cannot
+be deleted, and a `Read()` or `Write()` with a negative length fails.
+
 `volume` sets the AmigaDOS volume name (up to 30 characters, no `:` or
 `/`). `bootpri` enters the volume in the boot-device vote (-128..127;
 the default -128 means mounted but never booted from): hard-disk boot
 partitions typically sit at priority 0 and DF0: at 5, so a bootable
 Workbench directory with `bootpri = 6` boots ahead of both.
+
+To the guest each volume is an FFS hard disk (disk type `DOS\1`, as the
+UAE family reports its directory volumes), with the host disk's size and
+free space. Some software checks the type before it will use a volume:
+the Video Toaster's file browser (its load and save requesters) lists
+only volumes of a DOS type it knows, and C:Info calls any other an
+unreadable disk.
 
 Kickstart 1.3 and newer get the full feature set, booting included: a
 `bootpri` above the competition boots the machine from the host
@@ -2940,11 +3643,6 @@ Challenge hangs on one layout where the data decodes as a `MOVE` to
 `INTENA` that clears the master interrupt enable. A host convenience should
 not change the guest's memory map unless asked to.
 
-Up to and including 0.20.0 `share` defaulted on for windowed sessions
-(the launcher's machines too), which is what made that Lotus hang look
-like an emulation bug. It is off everywhere now; turn it back on with
-`share = true` or `--clipboard`.
-
 Headless, `share = true` is still safe for determinism: the bridge is then
 reachable only through the control protocol's `clipboard.get`/`clipboard.set`
 (see [Control](../debugger/control.md)), never through the host clipboard
@@ -2998,6 +3696,7 @@ of boot volume around an ordinary Amiga executable and warp-boots into
 it. It is command-line only by design (no config section) and is covered in
 [](run.md).
 
+(cd-config)=
 ## `[cd]` -- CDTV and CD32
 
 ```toml
@@ -3008,12 +3707,16 @@ profile = "CD32"
 image = "disc.cue"        # cue sheet, bare .iso, Nero .nrg, or CHD .chd
 insert_delay = 0.0        # emulated seconds after power-on to insert
 # nvram = "cd32-nvram.bin" # CD32 save-game EEPROM backing file
+                          # (on a CDTV: the bookmark RAM, "cdtv-bookmark.bin")
 ```
 
 `image` takes a cue sheet, a bare `.iso` (single data track), a Nero
 `.nrg`, or a `.chd` -- MAME's compressed CHD CD format (v5, as chdman's
 `createcd` writes: LZMA/Deflate/FLAC-compressed hunks with data and audio
-tracks).
+tracks). It also takes one of the host's CD or DVD drives, named as the host
+names it (`D:`, `/dev/sr0`, `/dev/disk4`), to play the real disc in it; see
+[Host CD and DVD drives](host-cd.md). The same goes for a CD slot on
+`[scsi]`, `[ide]` or `[lide]`, and for `--insert-cd-after`.
 The disc mounts on the machine's CD controller: Akiko on CD32, the DMAC on
 CDTV.
 
@@ -3022,6 +3725,20 @@ formats, with DAO (`CUES`/`DAOI`, `CUEX`/`DAOX`) or TAO (`ETNF`/`ETN2`)
 track layouts. MODE1/2048, MODE1/2352, MODE2/2336, MODE2/2352, and CD-DA
 tracks are supported; multi-session discs and images with stored subchannel
 bytes are rejected explicitly.
+
+Subcode: every image delivers its Q-channel position to the machine. The
+R-W channels, which carry CD+G graphics, exist only in images that stored
+them, and Copperline reads three forms: a CloneCD-style `.sub` file with the
+same name as the image file (`game.bin` + `game.sub`, or `game.img` +
+`game.sub` next to the cue sheet that names it; 96 bytes per sector), a cue
+sheet track of type `CDG` (2448-byte sectors: the audio followed by its
+subcode), and a CHD created with raw subcode (`SUBTYPE:RW_RAW` in its track
+metadata). The
+`.sub` file must match a single-file image sector for sector; one that does
+not is reported in the log and ignored, and a save state made with a `.sub`
+file still loads after the file has gone, with the regenerated subcode. None
+of the three forms has been checked against a real CD+G disc yet. Both the CD32 and the CDTV receive
+the data while the disc plays.
 
 CDXL video discs need no special setting: mount the image on a `CD32`
 profile and launch it as on the console. For a bare ISO, Copperline promotes
@@ -3076,6 +3793,25 @@ inserted after the boot screen appears. CD32 NVRAM persists to
 `[cd] nvram`; a `cd32-nvram.bin` already in the working directory from an
 earlier Copperline keeps being used from there.
 
+On a CDTV the same key names the backing file of the battery-backed
+bookmark RAM, the 16 KiB of memory at `$DC8000` where `bookmark.device`
+keeps title saves, high scores and the player's preferences. It defaults to
+`cdtv-bookmark.bin` in the `[paths]` nvram folder (a `cdtv-bookmark.bin` in
+the working directory is used from there instead), and `nvram = ""` keeps
+the bookmark RAM session-only, as on a player with a flat battery. A run
+started with `--factory` has no default file either, so it neither picks up
+an earlier session's saves nor leaves any; a file named with `[cd] nvram`
+is used whatever the flags. The file is a raw image of the memory. A
+shorter file fills the start of the RAM; a file longer than 16 KiB is not
+a bookmark image, so Copperline reports it, leaves it untouched and keeps
+the RAM session-only for that run. A change reaches the file a quarter of
+an emulated second after the guest makes it, on a reset, and when Copperline
+closes; each save writes a new file beside the old one and renames it into
+place, so an interrupted save leaves the previous one intact. Loading a save state restores the bookmark RAM the state holds and
+writes that to the session's file, so the file always matches the machine;
+keep a copy of the file if a state from before a save is about to be loaded
+over it. Netplay sessions never use a backing file.
+
 ## `[[zorro]]` -- expansion boards
 
 ```toml
@@ -3112,7 +3848,11 @@ host network backend:
   virtual gateway with no host privileges or setup, identically on Linux,
   macOS, and Windows. Configure the guest's TCP/IP stack with IP
   `10.0.2.15`, netmask `255.255.255.0`, gateway `10.0.2.2`, DNS `10.0.2.3`
-  (or let it BOOTP/DHCP). Outbound only, IPv4 only.
+  (or let it BOOTP/DHCP). Outbound only, IPv4 only. "Outbound" includes the
+  host itself: a connection to the gateway address `10.0.2.2` reaches the
+  host's loopback interface on the same port, so guest software can talk to
+  services listening on `127.0.0.1`. Do not enable NAT for a guest you would
+  not let connect to those.
 - `"bridge"` -- attaches complete Ethernet frames directly to `interface`, so
   the Amiga is a separate station on the physical LAN and can accept inbound
   connections from LAN peers. Use `copperline --list-net-interfaces` for exact
@@ -3300,6 +4040,10 @@ reason for wanting bridge mode, with none of its setup. `interface`,
 no interface of its own to configure. Raw ICMP (ping) is unaffected:
 `"host"` only handles TCP and UDP, and ICMP still goes through the board's
 smoltcp interface, which is fixed to `"loopback"` under `"host"`.
+Because the sockets are the host's own, guest software under `"host"` can
+connect to anything the host can, including services on `127.0.0.1`, and a
+guest server that binds the wildcard address listens on every host
+interface, where other machines on the network can reach it.
 
 `address` and `gateway` matter only under `"bridge"`. The defaults
 (`10.0.2.15/24` and `10.0.2.2`) are Copperline NAT's own virtual addresses:
@@ -3438,7 +4182,7 @@ back to the native screen. On a single-window emulator you usually want
 
 ```toml
 [cartridge]
-model = "hrtmon"                # "none" (the default) or "hrtmon"
+model = "hrtmon"                # "none" (default), "hrtmon" or "demon2"
 # rom = "/roms/hrtmon.rom"      # an HRTMon cartridge image of your own
 ```
 
@@ -3451,14 +4195,21 @@ running software at any time.
   [Where bundled files are found](#bundled-assets)), built from upstream
   source (`hrtmon-rom/README.md`) under GPL-2.0-or-later. `"none"` (the
   default) leaves the slot empty.
-- `rom` replaces the bundled image with an HRTMon-compatible cartridge image
-  of your own, recognised by its `HRT!` tag at offset 0 or 4. It applies
-  only with `model = "hrtmon"`; setting it without a model is an error.
+- `model = "demon2"` fits the A500/A500+ sidecar with 1 MiB of cartridge
+  RAM. It boots in stealth mode with a read-only EPROM and a disconnected
+  USB port. The monitor can enter on reset, on the freeze button, or on
+  its programmed CIA triggers.
+- `rom` requires a fitted cartridge model. For HRTMon, it optionally
+  replaces the bundled image with a compatible one bearing the `HRT!` tag
+  at offset 0 or 4. For DeMoN II, supply the board's 256 KiB EPROM image,
+  such as the DeMoN II hardware build of Action Replay 5. Select it with
+  `--cartridge demon2 --cartridge-rom PATH` or the launcher's
+  **Cartridge ROM** row.
 
 `--cartridge hrtmon` fits the cartridge from the command line, and the
 launcher's **System -> Freezer cartridge** row sets it.
 
-The cartridge maps a 1 MiB bank at `$A10000` and keeps live snapshots of the
+HRTMon maps a 1 MiB bank at `$A10000` and keeps live snapshots of the
 write-only custom and CIA registers. A freeze -- the menu's
 **Freeze (HRTMon)** item, `Cmd+Shift+B` / `Alt+Shift+B`, headless
 `--freeze-after SECS`, or the control protocol's `cartridge.freeze` method --
@@ -3512,7 +4263,7 @@ drive that could not serve it at that moment -- no media, or the motor
 still off, the class behind the classic loader dead-spins -- and a
 keyboard handshake pulse too narrow to count as one while the MCU was
 waiting for it, which costs a key and stalls input until the keyboard
-resynchronises after 143 ms. Each finding names the PC (or Copper
+resynchronizes after 143 ms. Each finding names the PC (or Copper
 address) that made the access and the beam position, is deduplicated by
 (kind, register, writer) with a repeat count, and is logged the first time
 it is seen. It also arms

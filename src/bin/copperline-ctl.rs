@@ -50,6 +50,9 @@ struct Options {
     dap: bool,
     dap_listen: Option<String>,
     allow_remote_debugging: bool,
+    /// `--mcp --attach-on-use FILE`: attach to the session in this
+    /// `--control-info` file when a tool first needs one.
+    attach_on_use: Option<std::path::PathBuf>,
     method: Option<String>,
     params: Value,
 }
@@ -57,7 +60,7 @@ struct Options {
 fn usage() -> &'static str {
     "usage: copperline-ctl (--info FILE | --connect ADDR --token TOKEN) \
      [--repl | METHOD [JSON-PARAMS]]\n       \
-     copperline-ctl --mcp [--info FILE | --connect ADDR --token TOKEN]\n       \
+     copperline-ctl --mcp [--info FILE | --connect ADDR --token TOKEN | --attach-on-use FILE]\n       \
      copperline-ctl --dap [--info FILE | --connect ADDR --token TOKEN]\n       \
      copperline-ctl --dap-listen ADDR [--allow-remote-debugging] [--info FILE | --connect ADDR --token TOKEN]\n       \
      copperline-ctl profile STATE [--rom ROM] --out PATH [--frames N] [--format native|bartman]\n       \
@@ -74,6 +77,10 @@ fn usage() -> &'static str {
 }
 
 fn parse_options() -> Result<Options, String> {
+    parse_options_from(std::env::args().skip(1))
+}
+
+fn parse_options_from(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut connect = None;
     let mut token = None;
     let mut repl = false;
@@ -81,9 +88,10 @@ fn parse_options() -> Result<Options, String> {
     let mut dap = false;
     let mut dap_listen = None;
     let mut allow_remote_debugging = false;
+    let mut attach_on_use = None;
     let mut method = None;
     let mut params = Value::Null;
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--connect" => {
@@ -108,6 +116,11 @@ fn parse_options() -> Result<Options, String> {
                     .and_then(Value::as_str)
                     .map(String::from)
                     .or(token);
+            }
+            "--attach-on-use" => {
+                attach_on_use = Some(std::path::PathBuf::from(
+                    args.next().ok_or("--attach-on-use requires a file path")?,
+                ));
             }
             "--repl" => repl = true,
             "--mcp" => mcp = true,
@@ -139,12 +152,23 @@ fn parse_options() -> Result<Options, String> {
         if connect.is_some() && token.is_none() {
             return Err(format!("{mode} --connect needs --token\n{}", usage()));
         }
+        if attach_on_use.is_some() && (dap || connect.is_some()) {
+            return Err(format!(
+                "--attach-on-use is for --mcp without --info/--connect\n{}",
+                usage()
+            ));
+        }
     } else {
         if connect.is_none() {
             return Err(format!("no server address\n{}", usage()));
         }
         if !repl && method.is_none() {
             return Err(format!("no method\n{}", usage()));
+        }
+        // The REPL reads its requests from standard input; a method on the
+        // command line would be dropped without a word.
+        if repl && method.is_some() {
+            return Err(format!("--repl takes no method\n{}", usage()));
         }
     }
     Ok(Options {
@@ -155,6 +179,7 @@ fn parse_options() -> Result<Options, String> {
         dap,
         dap_listen,
         allow_remote_debugging,
+        attach_on_use,
         method,
         params,
     })
@@ -360,7 +385,7 @@ fn run_mcp(options: &Options) -> ExitCode {
         },
         _ => None,
     };
-    match copperline::control::mcp::run_stdio(attach) {
+    match copperline::control::mcp::run_stdio_with(attach, options.attach_on_use.clone()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("copperline-ctl: mcp transport: {e}");
@@ -1139,6 +1164,20 @@ mod tests {
         assert!(encode_amiga_name("snowman-\u{2603}").is_err());
         assert!(encode_amiga_name("").is_err());
         assert!(encode_amiga_name(&"x".repeat(31)).is_err());
+    }
+
+    #[test]
+    fn repl_refuses_a_method_it_would_not_run() {
+        let parse = |args: &[&str]| parse_options_from(args.iter().map(|s| s.to_string()));
+        let repl = parse(&["--connect", "127.0.0.1:1", "--repl"]).expect("--repl alone parses");
+        assert!(repl.repl && repl.method.is_none());
+        let one_shot =
+            parse(&["--connect", "127.0.0.1:1", "status"]).expect("a one-shot method parses");
+        assert_eq!(one_shot.method.as_deref(), Some("status"));
+        let err = parse(&["--connect", "127.0.0.1:1", "--repl", "status"])
+            .err()
+            .expect("--repl with a method is refused");
+        assert!(err.contains("--repl takes no method"), "{err}");
     }
 
     #[test]

@@ -5,7 +5,6 @@
 use super::*;
 
 impl App {
-    #[cfg(feature = "game-library")]
     pub(super) fn scroll_launcher_with_wheel(&mut self, delta: MouseScrollDelta) -> bool {
         let target = self
             .cursor_pos
@@ -13,8 +12,8 @@ impl App {
             .and_then(|pos| crate::video::ui::launcher_wheel_control(&self.ui, pos))
             .and_then(scroll_arrow_of)
             .map(|(_, list)| list);
-        if self.library_wheel.0 != target {
-            self.library_wheel = (target, 0.0);
+        if self.launcher_wheel.0 != target {
+            self.launcher_wheel = (target, 0.0);
         }
         let Some(list) = target else {
             return false;
@@ -24,9 +23,9 @@ impl App {
             MouseScrollDelta::PixelDelta(pos) => -pos.y / 14.0,
         };
         if rows.is_finite() {
-            self.library_wheel.1 += rows;
-            let whole = self.library_wheel.1.trunc() as isize;
-            self.library_wheel.1 -= whole as f64;
+            self.launcher_wheel.1 += rows;
+            let whole = self.launcher_wheel.1.trunc() as isize;
+            self.launcher_wheel.1 -= whole as f64;
             if whole != 0 {
                 self.activate_ui_control_with_event_loop(scroll_arrow_for(list, whole), None);
                 self.request_redraw();
@@ -113,6 +112,11 @@ impl App {
             self.launcher_browse_save(field, "printer.txt");
             return;
         }
+        // A program, not media: no media folder to remember or open in.
+        if field == LauncherField::RecordingFfmpeg {
+            self.launcher_browse_ffmpeg();
+            return;
+        }
         // Beside whatever the field already holds; failing that, wherever
         // the last picker for that kind of media was answered; failing
         // that, the directory kept for it. A field with a value is the best
@@ -174,6 +178,7 @@ impl App {
                 LauncherField::Rom
                 | LauncherField::ExtendedRom
                 | LauncherField::FmvRom
+                | LauncherField::CartridgeRom
                 | LauncherField::ScsiRom
                 | LauncherField::ScsiRomOdd
                 | LauncherField::LideRom
@@ -283,6 +288,7 @@ impl App {
             }
             LauncherField::Rom
             | LauncherField::ExtendedRom
+            | LauncherField::CartridgeRom
             | LauncherField::ScsiRom
             | LauncherField::ScsiRomOdd => crate::paths::roms_dir(),
             LauncherField::Df0Image
@@ -325,6 +331,7 @@ impl App {
             LauncherField::Rom
             | LauncherField::ExtendedRom
             | LauncherField::FmvRom
+            | LauncherField::CartridgeRom
             | LauncherField::ScsiRom
             | LauncherField::ScsiRomOdd
             | LauncherField::LideRom
@@ -358,6 +365,34 @@ impl App {
             .or_else(crate::paths::harddrives_dir);
         let dialog = PickRequest::folder("Select host directory").directory(start_dir);
         self.pick_path(dialog, move |app, picked| {
+            let Some(path) = picked else { return };
+            if let Some(state) = app.launcher_state_mut() {
+                state.edit_cancel();
+                state.setup.set_path(field, path);
+                state.status = None;
+            }
+        });
+    }
+
+    /// File picker for the Recording page's ffmpeg, opened beside the one
+    /// the row shows -- the one chosen, else the one the search found -- so
+    /// a second ffmpeg next to the first is one click away.
+    fn launcher_browse_ffmpeg(&mut self) {
+        let field = LauncherField::RecordingFfmpeg;
+        let start_dir = self
+            .launcher_state()
+            .and_then(|s| s.setup.ffmpeg_shown())
+            .and_then(std::path::Path::parent)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf);
+        let dialog = PickRequest::file("Select ffmpeg");
+        // Elsewhere a program has no extension to filter on.
+        let dialog = if cfg!(windows) {
+            dialog.filter("Programs", &["exe", "EXE"])
+        } else {
+            dialog
+        };
+        self.pick_path(dialog.directory(start_dir), move |app, picked| {
             let Some(path) = picked else { return };
             if let Some(state) = app.launcher_state_mut() {
                 state.edit_cancel();
@@ -747,6 +782,7 @@ impl App {
             #[cfg(feature = "game-library")]
             ScrollList::Favourites => &mut state.library.favourite_scroll_rate,
             ScrollList::HostDisks => state.setup.host_disk_scroll_rate(),
+            ScrollList::BootOrder => state.setup.boot_scroll_rate(),
         })
     }
 
@@ -1209,9 +1245,6 @@ impl App {
                     // launcher showing the loaded setup and the error.
                     run_at_once = setup.auto_launch();
                     state.setup = setup;
-                    // The page being looked at may not exist under the
-                    // loaded machine (the second boot page, emptied).
-                    state.tab = state.setup.settle_tab(state.tab);
                     // Re-read host device lists so the loaded setup's pickers
                     // are populated, not stuck on "Default"/"None".
                     state.setup.refresh_host_devices();
@@ -1594,6 +1627,10 @@ impl App {
         // predecessor still owns, and is told it is in use.
         #[cfg(feature = "fluxbridge")]
         self.emu.bus_mut().floppy.release_bridges();
+        // Likewise battery-backed memory the outgoing machine has not
+        // written out yet: the new machine reads the same file as it is
+        // built, and must find the last save in it.
+        self.emu.bus_mut().flush_battery_ram();
         // This path boots a fresh machine, never a save state, so a real
         // ROM is required here.
         let guest = options
@@ -1611,6 +1648,11 @@ impl App {
                 if let Some(session) = session {
                     self.attach_netplay(session);
                 }
+                // The launcher has gone from over the display, so this is
+                // a moment to take the grab unasked, whether Run was
+                // clicked or pressed from a pad. Asked after netplay is
+                // attached, which decides the port the mouse drives.
+                self.apply_auto_mouse_capture();
                 Ok(())
             }
             Err(e) => {
@@ -1672,6 +1714,7 @@ impl App {
         // and its automatic rate (the video standard) are that machine's.
         self.clip_settings = cfg.recording.clip_settings();
         self.clip_ring = None;
+        self.set_video_recording(&cfg.recording);
         self.apply_pixel_aspect(crate::config::resolve_pixel_aspect(cfg.pixel_aspect));
         // The bezel before the scaling: the canvas rule reads both, and
         // adopting them in this order moves the canvas at most once.
@@ -1698,18 +1741,12 @@ impl App {
         if selected_monitor.is_some() || position.is_some() {
             self.clear_saved_play_position();
         }
-        let is_fullscreen = self
-            .render
-            .as_ref()
-            .map(|r| r.window.fullscreen().is_some());
+        let is_fullscreen = self.render.is_some().then(|| self.window_fullscreen());
         if is_fullscreen == Some(!cfg.full_screen) {
             self.toggle_fullscreen();
         } else if is_fullscreen == Some(true) && cfg.full_screen {
             // A new configuration can change the monitor while staying fullscreen.
-            if let Some(r) = &self.render {
-                r.window
-                    .set_fullscreen(Some(Fullscreen::Borderless(selected_monitor.clone())));
-            }
+            self.set_window_fullscreen(Some(Fullscreen::Borderless(selected_monitor.clone())));
         }
         if crate::video::status_bar_hidden() == cfg.status_bar {
             self.toggle_status_bar();
@@ -1739,6 +1776,7 @@ impl App {
             r.window.set_maximized(cfg.maximized && !cfg.full_screen);
         }
         self.warp_speed = cfg.emulation.warp_speed;
+        self.warp_yields_to_input = cfg.emulation.warp_input_yield;
         // Reset the host joystick source to the new machine's configured
         // start-up mode (a previous live Cmd+J toggle does not carry over).
         self.joystick_input_mode = cfg.joystick_input_mode;
@@ -1759,16 +1797,20 @@ impl App {
         }
         // Rewind history belongs to the machine that recorded it, so the new
         // machine starts a fresh ring under its own config (or none at all).
+        // The other holders of the ring and the PC history -- open
+        // inspectors, remote debugging clients -- belong to the host, not
+        // to the machine that was just dropped: both are armed again on
+        // this one for whoever still holds them.
         self.rewind_budget_mb = cfg.emulation.rewind_budget_mb;
         self.rewind_interval_frames = cfg.emulation.rewind_interval_frames;
         self.rewind_armed = cfg.emulation.rewind;
         if self.rewind_armed {
-            self.arm_rewind_ring();
-        } else if !self.debugger_wants_time_travel() {
-            self.emu.disable_time_travel();
+            self.ring_holds.insert(app_session::CaptureSource::Rewind);
+        } else {
+            self.ring_holds.remove(app_session::CaptureSource::Rewind);
         }
-        // Inspectors left open belong to the host, not to the machine that
-        // was just dropped: re-arm what they capture with on this one.
+        self.rearm_capture_holds();
+        // Inspectors left open re-arm what else they capture with.
         self.rearm_tool_panels();
         self.keyboard_joy_held = [keymap::HeldKeys::default(); keymap::MAPPING_COUNT];
         self.about_machine_lines = crate::config::about_machine_lines(cfg);

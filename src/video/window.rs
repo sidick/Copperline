@@ -2,8 +2,8 @@
 
 //! winit + pixels integration. The emulator core runs synchronously on the
 //! main thread inside `about_to_wait`; by default a worker renders the
-//! completed frame while the main thread advances the next frame. winit and
-//! wgpu presentation stay on the main thread.
+//! completed frame while the main thread advances the next frame. Window events
+//! stay on the main thread. A second worker owns ordinary GPU presentation.
 
 use super::deinterlace::{Deinterlacer, OUT_HEIGHT};
 #[cfg(feature = "game-library")]
@@ -264,6 +264,13 @@ const HOST_MOUSE_COUNTS_PER_FRAME: i32 = 63;
 /// the hand, inside the guest's double-click window.
 const WARP_INPUT_YIELD_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// The on-screen note the first time warp yields to live input after it
+/// was engaged. The message box does not wrap, and autocrop narrows it to
+/// the guest's playfield, so the hint has a short form for a playfield too
+/// narrow for the whole line.
+const WARP_INPUT_YIELD_HINT: &str = "Warp at 1x while you click or type";
+const WARP_INPUT_YIELD_HINT_SHORT: &str = "Warp at 1x for input";
+
 /// One port's controls currently held by `--joy-after` scripting.
 #[derive(Debug, Default, Clone, Copy)]
 struct AutoJoyHeld {
@@ -315,15 +322,34 @@ const MAX_INTEGER_TEXTURE_SCALE: usize = 4;
 const STATUS_BAR_HEIGHT: usize = 44;
 /// How long the pointer rests on a menu category before it opens.
 const MENU_SUBMENU_DWELL: std::time::Duration = std::time::Duration::from_millis(500);
-/// Logical window height: the presentation canvas for the active pixel aspect,
-/// plus the status bar below it unless it is hidden (in which case the display
-/// scales to fill the whole window).
+/// Canvas height of the backing texture's rows: the presentation canvas for
+/// the active pixel aspect, plus the panels and the status bar below it
+/// unless hidden (in which case the display scales to fill the whole
+/// window). Canvas coordinates -- the texture, the overlays, the cursor
+/// mapping -- run over these rows; the window is sized from
+/// [`window_canvas_height`].
 fn window_present_height() -> usize {
-    present_height()
-        + mt32_panel_height()
-        + csynth_panel_height()
-        + keyboard_panel_height()
-        + status_bar_height()
+    present_height() + chrome_height()
+}
+
+/// Logical window height at a window scale of 1: the rows the window gives
+/// the display ([`crate::video::display_height`]) plus the chrome below
+/// them. It is [`window_present_height`] except under a smooth fit of the
+/// tv aspect, where the square canvas is drawn at the 4:3 glass's height
+/// and the window keeps the tv canvas's size.
+fn window_canvas_height() -> usize {
+    crate::video::display_height() + chrome_height()
+}
+
+/// Both heights a canvas change can move, `(window, texture)`: a mode
+/// toggle resyncs the texture and the window when either one changed.
+fn canvas_geometry() -> (usize, usize) {
+    (window_canvas_height(), window_present_height())
+}
+
+/// Canvas rows below the display region: the panels and the status bar.
+fn chrome_height() -> usize {
+    mt32_panel_height() + csynth_panel_height() + keyboard_panel_height() + status_bar_height()
 }
 
 /// Scanlines the CRT pass draws across the display rect: the emulated field
@@ -549,6 +575,11 @@ const DISK_SHUTTER: u32 = rgba(184, 191, 196);
 const DISK_SHUTTER_DARK: u32 = rgba(83, 91, 98);
 const DISK_LABEL: u32 = rgba(238, 240, 232);
 const DISK_LABEL_LINE: u32 = rgba(130, 139, 150);
+// A drive's own activity LED is its disk button's label, lit in the
+// front-panel floppy LED's amber while that drive's motor is latched on,
+// so the drive number printed on it says which drive is busy.
+const DISK_LABEL_LIT: u32 = FDD_LED_ON;
+const DISK_LABEL_LINE_LIT: u32 = rgba(150, 84, 16);
 const CD_BODY: u32 = rgba(186, 193, 202);
 const CD_SHEEN: u32 = rgba(240, 244, 250);
 const CD_HUB: u32 = rgba(120, 124, 130);
@@ -602,6 +633,82 @@ fn logical_size_is_canvas(
 }
 
 const CANVAS_SNAP_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A fullscreen change asked of the host window that the window has not
+/// reported back yet. winit on Wayland answers `Window::fullscreen` from
+/// the compositor's last configure, so for a frame or more after
+/// `set_fullscreen` the window still reads its old state; macOS does the
+/// same while its fullscreen animation runs. X11 and Windows report the
+/// request at once.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FullscreenRequest {
+    fullscreen: bool,
+    /// The window's report when last looked at, starting with the one it
+    /// gave just before the request was sent.
+    reported: bool,
+    at: Instant,
+}
+
+/// What the window's latest report means for a [`FullscreenRequest`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FullscreenReport {
+    /// Not answered yet; the request still stands.
+    Pending,
+    /// The window has moved to the requested state.
+    Confirmed,
+    /// No answer within [`FULLSCREEN_REQUEST_TIMEOUT`]: the compositor
+    /// refused it, or never had to move, and the window's word stands.
+    Expired,
+}
+
+impl FullscreenRequest {
+    /// A request sent while the window reported `reported`.
+    fn new(fullscreen: bool, reported: bool, at: Instant) -> Self {
+        Self {
+            fullscreen,
+            reported,
+            at,
+        }
+    }
+
+    /// Take in the window's latest report. Only a report that moves to the
+    /// requested state answers the request. One that already matched when
+    /// it was sent proves nothing: entering and then leaving before the
+    /// compositor answered either leaves the window reading windowed, and
+    /// the answer to the enter can still arrive first.
+    fn observe(&mut self, reported: bool, now: Instant) -> FullscreenReport {
+        if reported != self.reported {
+            self.reported = reported;
+            if reported == self.fullscreen {
+                return FullscreenReport::Confirmed;
+            }
+        }
+        if now.saturating_duration_since(self.at) >= FULLSCREEN_REQUEST_TIMEOUT {
+            FullscreenReport::Expired
+        } else {
+            FullscreenReport::Pending
+        }
+    }
+}
+
+/// How long a [`FullscreenRequest`] stands in for the window's own report.
+/// A compositor answers within a frame or two; one that refused the request
+/// never reports it, and after this the window's word is taken.
+const FULLSCREEN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the session is fullscreen as far as the user is concerned: the
+/// last request while the window has not caught up with it, otherwise what
+/// the window `reported`. Anything that means the user's choice (the saved
+/// setting, the menu row, which way the next toggle goes) reads this; what
+/// sizes or measures the window reads the window itself.
+fn effective_fullscreen(reported: bool, request: Option<FullscreenRequest>, now: Instant) -> bool {
+    match request {
+        Some(request) if now.saturating_duration_since(request.at) < FULLSCREEN_REQUEST_TIMEOUT => {
+            request.fullscreen
+        }
+        _ => reported,
+    }
+}
 
 /// What a canvas change still owes the window, when it could not be paid
 /// at the time: fullscreen or maximization was holding the window and nothing could be
@@ -719,6 +826,10 @@ fn gdb_reg_label(reg: usize) -> String {
 /// Scheduled captures bypass it; interactive output captures include it.
 struct Osd {
     text: String,
+    /// A shorter form of `text`, drawn instead when the display region the
+    /// message sits over (narrowed by autocrop to the guest's playfield)
+    /// has no room for the whole of `text`.
+    short: Option<String>,
     expires_at: Instant,
     /// Drawn in amber rather than white: something did not go as asked.
     warning: bool,
@@ -866,7 +977,8 @@ pub struct FrameDumpSpec {
 }
 
 /// A scheduled `--gif-after SECS PATH` clip: `seconds` of presented frames
-/// from `start_secs`, written to `path` at the configured clip rate.
+/// from `start_secs`, written to `path` at the configured clip rate, as an
+/// APNG when `path` ends in `.png` or `.apng` and a GIF otherwise.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GifCaptureSpec {
     pub start_secs: f32,
@@ -948,7 +1060,7 @@ fn rawkey_transition_is_duplicate(held_rawkeys: &[bool; 128], rawkey: u8, presse
 
 fn repeated_main_key_should_drop(
     held_rawkeys: &[bool; 128],
-    code: KeyCode,
+    rawkey: Option<u8>,
     state: ElementState,
     repeat: bool,
     ui_accepts_repeat: bool,
@@ -956,7 +1068,7 @@ fn repeated_main_key_should_drop(
     if !repeat || state != ElementState::Pressed || ui_accepts_repeat {
         return false;
     }
-    match host_to_amiga_rawkey(code) {
+    match rawkey {
         Some(rawkey) => rawkey_is_held(held_rawkeys, rawkey),
         None => true,
     }
@@ -978,13 +1090,99 @@ fn animated_focus_needs_continuous_redraw(running: bool, showing: bool) -> bool 
     running && showing
 }
 
-fn raw_device_qualifier_rawkey(code: KeyCode) -> Option<u8> {
-    match code {
-        KeyCode::ShiftLeft => Some(AMIGA_RAWKEY_LEFT_SHIFT),
-        KeyCode::ShiftRight => Some(AMIGA_RAWKEY_RIGHT_SHIFT),
-        KeyCode::AltLeft => Some(AMIGA_RAWKEY_LEFT_ALT),
-        KeyCode::AltRight => Some(AMIGA_RAWKEY_RIGHT_ALT),
-        _ => None,
+/// Whether `rawkey` is one of the Amiga qualifiers the raw-device listener
+/// tracks: the Shift and Alt pairs, whose sides a winit `ModifiersState`
+/// update cannot tell apart (see `update_host_modifiers`).
+fn raw_device_qualifier(rawkey: u8) -> bool {
+    matches!(
+        rawkey,
+        AMIGA_RAWKEY_LEFT_SHIFT
+            | AMIGA_RAWKEY_RIGHT_SHIFT
+            | AMIGA_RAWKEY_LEFT_ALT
+            | AMIGA_RAWKEY_RIGHT_ALT
+    )
+}
+
+/// Whether `code` is a host key the raw-device listener answers for: a host
+/// Shift or Alt, the keys whose sides winit's aggregate modifier state
+/// loses. Only these: any other host key, remapped onto a qualifier or not,
+/// is the window's, which may take it as a shortcut instead (Alt+S is a
+/// screenshot whatever S types on the Amiga).
+fn raw_device_host_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::AltLeft | KeyCode::AltRight
+    )
+}
+
+/// Which Amiga key each host key held down went to.
+///
+/// A release goes to the key its press went to, whatever the map says by
+/// then, and only once no other host key still holds that Amiga key: with
+/// Caps Lock remapped onto Ctrl, Left Ctrl going up while Caps Lock stays
+/// down must leave Ctrl down, as must Right Ctrl and Right Super, which
+/// both type Right Amiga. The raw-device listener and the window report
+/// the same physical key under the same code, so a second report of a
+/// press or release is idempotent here.
+#[derive(Debug, Default, Clone)]
+struct HostKeyHolds {
+    holds: Vec<(KeyCode, u8)>,
+}
+
+impl HostKeyHolds {
+    /// `code` went down onto `rawkey`. `rawkey_down` is whether the
+    /// machine already holds that Amiga key: when it does not, any other
+    /// holder on record is stale -- its release was lost to a reset or a
+    /// focus change -- and is dropped, so it cannot keep the key down later.
+    fn press(&mut self, code: KeyCode, rawkey: u8, rawkey_down: bool) {
+        self.holds
+            .retain(|&(held, held_rawkey)| held != code && (rawkey_down || held_rawkey != rawkey));
+        self.holds.push((code, rawkey));
+    }
+
+    /// `code` went up: the Amiga key to release, if no other host key still
+    /// holds it. A key with no press on record releases `fallback` (what
+    /// the map sends it to now), so a release whose press was never seen
+    /// still clears a key the machine holds.
+    fn release(&mut self, code: KeyCode, fallback: Option<u8>) -> Option<u8> {
+        let rawkey = match self.holds.iter().position(|&(held, _)| held == code) {
+            Some(index) => self.holds.swap_remove(index).1,
+            None => fallback?,
+        };
+        (!self.holds.iter().any(|&(_, held)| held == rawkey)).then_some(rawkey)
+    }
+
+    /// The Amiga key `code` went down onto, if it is held.
+    fn rawkey_of(&self, code: KeyCode) -> Option<u8> {
+        self.holds
+            .iter()
+            .find(|&&(held, _)| held == code)
+            .map(|&(_, rawkey)| rawkey)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (KeyCode, u8)> + '_ {
+        self.holds.iter().copied()
+    }
+
+    fn clear(&mut self) {
+        self.holds.clear();
+    }
+}
+
+/// Whether the host's own modifier state follows `code` holding `rawkey`:
+/// a host Shift typing an Amiga Shift, or a host Alt an Amiga Alt. A host
+/// key remapped onto a qualifier of another family (Caps Lock typing Shift,
+/// Shift typing Alt) is invisible to `ModifiersState`, so a modifier update
+/// must not take it as that qualifier's release.
+fn host_modifiers_follow(code: KeyCode, rawkey: u8) -> bool {
+    match rawkey {
+        AMIGA_RAWKEY_LEFT_SHIFT | AMIGA_RAWKEY_RIGHT_SHIFT => {
+            matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
+        }
+        AMIGA_RAWKEY_LEFT_ALT | AMIGA_RAWKEY_RIGHT_ALT => {
+            matches!(code, KeyCode::AltLeft | KeyCode::AltRight)
+        }
+        _ => true,
     }
 }
 
@@ -1119,6 +1317,11 @@ fn analyzer_default_heat_window(bus: &crate::bus::Bus) -> (u32, u32) {
 pub struct App {
     netplay: Option<crate::netplay::Session>,
     netplay_input: crate::netplay::LocalInput,
+    /// The Amiga key each host key held during netplay went to, for the
+    /// same last-holder release as [`App::host_key_holds`]. Its stale
+    /// entries heal on the next press of their Amiga key, so the several
+    /// places that reset `netplay_input` need not clear it.
+    netplay_key_holds: HostKeyHolds,
     netplay_keyboard_controller: bool,
     netplay_setup: Option<crate::video::launcher::NetplaySetup>,
     netplay_disk_picker: Option<(usize, app_netplay::DiskPicker)>,
@@ -1147,8 +1350,8 @@ pub struct App {
     /// path.
     deinterlace: bool,
     phosphor: f32,
-    /// Active presentation buffer, already deinterlaced/line-doubled and
-    /// post-processed. The first `present_rows * FB_WIDTH` pixels are valid.
+    /// Post-processed chipset pixels. For native chipset output the first
+    /// `present_rows * present_width` pixels are valid. RTG uses `rtg_fb`.
     present_fb: Vec<u32>,
     present_rows: usize,
     /// Pixels per `present_fb` row: FB_WIDTH classically, twice that for
@@ -1183,15 +1386,34 @@ pub struct App {
     /// buffer at their native height, so neither the CRT pass nor its
     /// two-rows-per-line count applies to them.
     present_programmable: bool,
-    /// Scratch for composing an RTG board frame (Z3660 scanout); reused
-    /// across frames to avoid a per-frame allocation.
-    rtg_fb: Vec<u32>,
+    /// The presented frame's glass at native pixels, which the integer
+    /// window draws in place of the resampled presentation buffer
+    /// (`App::native_display`); `None` when the frame has none. Its pixels
+    /// are `native_fb`'s. Captures keep presenting `present_fb`.
+    present_native: Option<NativeGlassFrame>,
+    native_fb: Vec<u32>,
+    /// The native glass's smoothed content envelope, in its buffer's
+    /// space, and the latch smoothing it: the autocrop counterpart of
+    /// `present_content_rect` for the native glass.
+    native_content_rect: Option<bitplane::ContentRect>,
+    native_autocrop_latch: AutocropLatch,
+    /// The spare native-glass buffer the next render job builds into.
+    native_recycle_fb: Vec<u32>,
+    /// The synchronous render path's native-glass builder (the render
+    /// worker keeps its own).
+    native_glass: NativeGlassBuilder,
+    /// Current board pixels, shared with GPU and recording jobs.
+    rtg_fb: RtgPixels,
     /// Native (width, height) of the RTG frame in `rtg_fb` when the last
     /// presented frame was RTG; `None` when the chipset drives the display.
     /// The draw path uploads `rtg_fb` to the RTG texture when set.
     rtg_present_dims: Option<(u32, u32)>,
     render: Option<Render>,
     debugger_ui: Option<egui_debugger::DebuggerUi>,
+    /// egui over the frame: the configuration screen (egui_overlay.rs),
+    /// made the first time it draws.
+    /// the first time it draws.
+    egui_overlay: Option<egui_overlay::EguiOverlay>,
     debug_layout_active: bool,
     debug_guest_input: bool,
     debug_snapshot_dirty: std::cell::Cell<bool>,
@@ -1253,8 +1475,9 @@ pub struct App {
     native_screenshots: bool,
     /// Interactive output capture, fulfilled by the next GPU redraw.
     pending_output_screenshot: Option<PathBuf>,
-    #[cfg(feature = "game-library")]
-    library_wheel: (Option<ScrollList>, f64),
+    /// The launcher list the wheel last scrolled, and the part of a row
+    /// it has moved since (a trackpad sends fractions of one).
+    launcher_wheel: (Option<ScrollList>, f64),
     /// `--expect-screenshot` checks, armed like `auto_shot` (deadline
     /// order) and captured through the same frame path.
     auto_expect: Vec<crate::expect::ExpectShotSpec>,
@@ -1349,6 +1572,12 @@ pub struct App {
     /// (its own warp-off or disconnect), all at once by the manual toggle
     /// or power off. Host-side only, never serialized.
     warp_holds: app_session::WarpHolds,
+    /// Who holds the reverse-debug snapshot ring and the PC history
+    /// (`App::hold_time_travel`, `App::hold_pc_history`): each is armed
+    /// while anyone in its set needs it and released when the set
+    /// empties. Host-side only, never serialized.
+    ring_holds: app_session::CaptureHolds,
+    pc_history_holds: app_session::CaptureHolds,
     /// Live-input recorder: logs every input event that reaches the
     /// emulated machine and writes a --script-replayable file on stop.
     /// None while not recording.
@@ -1372,6 +1601,13 @@ pub struct App {
     /// winit `ModifiersState` update from releasing a qualifier the
     /// hardware still has down (see `update_host_modifiers`).
     raw_device_held_rawkeys: [bool; 128],
+    /// Which Amiga key each host key the operator holds went to, so its
+    /// release goes there too and waits for the last holder (see
+    /// [`HostKeyHolds`]). It is also what stops a `ModifiersState` update
+    /// releasing a qualifier held by a key remapped onto it from outside
+    /// its family (see [`host_modifiers_follow`]), on hosts that deliver
+    /// no raw-device key events.
+    host_key_holds: HostKeyHolds,
     main_window_focused: bool,
     /// Whether the user has sized the main window themselves, in which case
     /// the canvas reflows into it instead of the window snapping to the
@@ -1459,6 +1695,14 @@ pub struct App {
     /// operator last touched a key or mouse button (see
     /// [`WARP_INPUT_YIELD_GRACE`]).
     warp_input_yield_until: Option<Instant>,
+    /// Whether warp yields to live input at all (`[emulation]
+    /// warp_input_yield`, Warp Settings -> Yield to Input). Off, warp keeps
+    /// its full speed through held keys and clicks.
+    warp_yields_to_input: bool,
+    /// Whether the on-screen hint naming the yield has been shown since warp
+    /// was last engaged: once per stretch of warp, so the slowdown is not a
+    /// mystery but the hint does not come back on every click.
+    warp_input_yield_hinted: bool,
     last_rendered_emulated_frame: Option<u64>,
     last_submitted_render_frame: Option<u64>,
     render_generation: u64,
@@ -1482,6 +1726,26 @@ pub struct App {
     /// Files from DroppedFile events, coalesced in about_to_wait: winit
     /// delivers one event per file, and a multi-file drop must act once.
     pending_dropped_files: Vec<PathBuf>,
+    /// Where the pointer is during a file drag over the main window,
+    /// physical pixels from the content area's top-left: what picks the
+    /// drop overlay's zone. None when the host has not said.
+    drop_pointer: Option<winit::dpi::PhysicalPosition<f64>>,
+    /// What the files in `pending_dropped_files` were dropped on, picked
+    /// at the first of them.
+    pending_drop_target: Option<DropTarget>,
+    /// Asks the platform where the pointer is during a drag winit delivers,
+    /// whose events carry no position (drag_pointer.rs). None on native
+    /// Wayland, whose own drag events carry it, and where the platform
+    /// cannot say; with neither, drops get no zones.
+    drag_pointer: Option<drag_pointer::DragPointer>,
+    /// Copperline's own Wayland data device (wayland_data.rs): the file
+    /// drops winit 0.30 does not deliver there, and the egui states'
+    /// clipboard. None on X11, XWayland and other platforms, and for a
+    /// hidden headless capture window.
+    wayland_data: Option<wayland_data::WaylandData>,
+    /// The wake its worker posts drop events with, made before the event
+    /// loop runs (winit 0.30 makes proxies only from the EventLoop itself).
+    wayland_data_wake: Option<winit::event_loop::EventLoopProxy<()>>,
     /// A support archive being fetched by the WHDLoad page.
     #[cfg(feature = "game-library")]
     whdload_job: Option<WhdloadDownload>,
@@ -1576,11 +1840,14 @@ pub struct App {
     tint: crate::config::Tint,
     /// Luma-indexed colour table for `tint`; `None` when the tint is off,
     /// which skips the pass entirely.
-    tint_lut: Option<Box<[u32; 256]>>,
+    tint_lut: Option<Arc<[u32; 256]>>,
     /// Open the window fullscreen when it is first created ([display]
     /// full_screen). Applied once in `resumed`; the runtime toggle takes over
     /// after that.
     start_fullscreen: bool,
+    /// The fullscreen change last asked of the window, until the window
+    /// reports it ([`App::window_fullscreen`]).
+    fullscreen_request: Option<FullscreenRequest>,
     start_maximized: bool,
     host_monitor: crate::config::HostMonitor,
     window_position: Option<[i32; 2]>,
@@ -1773,18 +2040,31 @@ pub struct App {
     /// or None when not recording. Frames and the matching mixer audio are
     /// appended on emulated-frame boundaries, so captures stay in sync
     /// even under warp or host stutter.
-    recorder: Option<crate::recorder::VideoRecorder>,
-    /// Scratch presentation-scaled framebuffer for the recorder (same
-    /// vertical resample as screenshots).
-    record_fb: Vec<u32>,
-    /// Scratch for narrowing a 35 ns-canvas presentation to the recorder's
-    /// fixed FB_WIDTH frame.
-    record_scratch_fb: Vec<u32>,
+    recorder: Option<recording::Recording>,
+    /// The MP4 the active recording becomes when it stops (it is captured
+    /// into an AVI beside it first); None for an AVI recording.
+    recording_mp4: Option<PathBuf>,
+    /// What Record Video writes (`[recording] video_format`, and the
+    /// Recording menu's Video Format).
+    video_format: crate::config::VideoFormat,
+    /// `[recording] ffmpeg`: the ffmpeg to make MP4s with, when set.
+    ffmpeg_path: Option<PathBuf>,
+    /// Stopped MP4 recordings ffmpeg is still making, with the emulated
+    /// seconds each holds: their outcomes flash on the OSD as they land.
+    mp4_saves: Vec<(crate::recorder::mp4::Conversion, f64)>,
+    /// Windows for the video-slot card's own outputs (the Video Toaster's
+    /// Preview and Program monitors).
+    card_monitors: card_monitors::CardMonitors,
+    /// Audio for each submitted render, in the same FIFO order as worker results.
+    recording_audio: std::collections::VecDeque<RecordingFrameAudio>,
     /// `[recording]` clip settings. The ring itself is built on the first
     /// presented frame, once the machine's video standard (which picks the
     /// automatic clip rate) is known.
     clip_settings: crate::gifclip::ClipSettings,
-    /// The rolling last-N-seconds ring behind Save Clip as GIF; None
+    /// What Save Clip writes (`[recording] clip_format`, and the Recording
+    /// menu's Clip Format).
+    clip_format: crate::gifclip::ClipFormat,
+    /// The rolling last-N-seconds ring behind Save Clip; None
     /// until the first frame, or for good when `clip_seconds` is 0.
     clip_ring: Option<crate::gifclip::ClipRing>,
     /// A clip being written on a background thread: its outcome flashes
@@ -1856,7 +2136,7 @@ struct FrameDumpState {
 /// inside the window and closes once emulated time passes its end.
 struct GifCaptureState {
     spec: GifCaptureSpec,
-    writer: Option<crate::gifclip::GifWriter<std::io::BufWriter<std::fs::File>>>,
+    writer: Option<crate::gifclip::ClipWriter<std::io::BufWriter<std::fs::File>>>,
     selector: crate::gifclip::FrameSelector,
     last_captured_emulated_frame: Option<u64>,
     finished: bool,
@@ -2021,6 +2301,9 @@ struct Gpu {
     /// Built with the window whatever the setting, like the passes above;
     /// it draws nothing until a sheet is loaded into it.
     sticker_pass: stickers::StickerPass,
+    /// egui's paint over the passes: the configuration screen, the menu
+    /// and the status bar (see [`egui_paint`]).
+    egui: egui_paint::EguiPaint,
 }
 
 // The GPU side crosses between the main thread and the present worker.
@@ -2030,9 +2313,17 @@ const _: fn() = || {
 };
 
 /// The main-thread paint that follows the passes on a frame presented in
-/// place: the inspector's egui, which cannot cross to the worker.
-type PresentAfter<'a> =
-    &'a mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView);
+/// place: an egui paint, which cannot cross to the worker. The last
+/// argument says whether the target is an output screenshot's capture
+/// rather than the surface: the configuration screen belongs in one, as it
+/// does when it is drawn into the texture, and the inspector does not.
+type PresentAfter<'a> = &'a mut dyn FnMut(
+    &wgpu::Device,
+    &wgpu::Queue,
+    &mut wgpu::CommandEncoder,
+    &wgpu::TextureView,
+    bool,
+);
 
 /// One frame for the GPU passes: the composed texture image (None when
 /// it was composed straight into the pixels buffer) and everything the
@@ -2048,15 +2339,106 @@ struct PresentJob {
     surface: (u32, u32),
     draws: Vec<scaler::ScalerDraw>,
     pass: PresentPass,
-    /// The presentation buffer for a display draw that samples it on the
-    /// GPU (`ScalerDraw::picture`), instead of a CPU copy into `frame`.
+    /// The chipset picture, either sampled by the scaler or composed by
+    /// the worker before a CRT, bezel, tint or recording-badge pass.
     picture: Option<PictureFrame>,
+    /// What egui paints over the passes this frame.
+    egui: egui_paint::EguiJob,
+}
+
+/// Frozen on submission, since changing pixel aspect can resize the next frame.
+struct DisplayCopy {
+    scale: usize,
+    display_rows: usize,
+    overscan: Overscan,
+    centre: crate::config::TvCentre,
+    aperture: Option<usize>,
+    tube: bool,
+    tint: Option<Arc<[u32; 256]>>,
+    badge: Option<(usize, (usize, usize, usize, usize))>,
+}
+
+#[derive(Default)]
+struct RtgPixels {
+    native: Arc<Vec<u32>>,
+    // Keep one former front buffer to reuse when its last reader finishes.
+    spare_native: Option<Arc<Vec<u32>>>,
+    valid: bool,
+    capture: std::cell::OnceCell<Vec<u32>>,
+    spare_capture: std::cell::Cell<Vec<u32>>,
+}
+
+impl RtgPixels {
+    fn update(&mut self, bus: &crate::bus::Bus) -> Option<(u32, u32)> {
+        // An in-flight GPU job may still hold the previous screen. Publish
+        // a replacement only once the board has a complete, valid mode.
+        self.valid = false;
+        let dims = if let Some(buffer) = Arc::get_mut(&mut self.native) {
+            bus.rtg_frame(buffer)?
+        } else {
+            let mut buffer = self
+                .spare_native
+                .take()
+                .and_then(Arc::into_inner)
+                .unwrap_or_default();
+            let dims = bus.rtg_frame(&mut buffer)?;
+            self.spare_native = Some(std::mem::replace(&mut self.native, Arc::new(buffer)));
+            dims
+        };
+        if let Some(previous) = self.capture.take() {
+            self.spare_capture.set(previous);
+        }
+        self.valid = true;
+        Some(dims)
+    }
+
+    fn capture(&self, dims: (u32, u32)) -> &[u32] {
+        self.capture.get_or_init(|| {
+            let mut pixels = self.spare_capture.take();
+            scale_rtg_capture(&self.native, dims.0, dims.1, &mut pixels);
+            pixels
+        })
+    }
 }
 
 struct PictureFrame {
+    copy: Option<DisplayCopy>,
     fb: Vec<u32>,
     width: u32,
     rows: u32,
+}
+
+fn compose_worker_texture(dst: &mut [u8], frame: &[u8], picture: Option<&PictureFrame>) {
+    if let Some(PictureFrame {
+        fb,
+        rows,
+        width,
+        copy: Some(copy),
+    }) = picture
+    {
+        let chrome = texture_width(copy.scale) * copy.display_rows * copy.scale * 4;
+        dst[chrome..].copy_from_slice(&frame[chrome..]);
+        copy_window_present_frame(
+            fb,
+            *rows as usize,
+            *width as usize,
+            dst,
+            copy.scale,
+            copy.overscan,
+            copy.centre,
+            copy.aperture,
+            copy.tube,
+            copy.display_rows,
+        );
+        if let Some(lut) = &copy.tint {
+            tint_rows_in_place(&mut dst[..chrome], lut);
+        }
+        if let Some((inset, anchor)) = copy.badge {
+            draw_record_badge(dst, copy.scale, inset, anchor);
+        }
+    } else {
+        dst.copy_from_slice(frame);
+    }
 }
 
 enum PresentPass {
@@ -2064,6 +2446,9 @@ enum PresentPass {
     /// The RTG board's own texture over the display rect, then the
     /// transparent CPU UI layer back over it.
     Rtg {
+        pixels: Arc<Vec<u32>>,
+        dims: (u32, u32),
+        generation: u64,
         rect: (f32, f32, f32, f32),
         integer_scaling: bool,
         ui: rtg_ui::Frame,
@@ -2084,9 +2469,7 @@ struct CrtPresent {
 
 /// Draw one frame through the GPU passes and present it. The present
 /// worker runs this for the normal display; the main thread runs it for a
-/// frame that carries something only it has (the RTG board frame in
-/// `rtg_frame`, as `(pixels, width, height)`, or the inspector's egui
-/// paint through `after`). `notify` is the window whose
+/// frame that needs inspector painting or output capture. `notify` is the window whose
 /// `pre_present_notify` runs after the draw and before the present, as it
 /// always did; see `worker_notify_window` for why the worker passes None
 /// on macOS.
@@ -2101,8 +2484,7 @@ struct CrtPresent {
 fn present_job(
     gpu: &mut Gpu,
     notify: Option<&Window>,
-    job: &PresentJob,
-    rtg_frame: Option<(&[u32], u32, u32)>,
+    job: &mut PresentJob,
     mut after: Option<PresentAfter<'_>>,
     mut capture: Option<&mut output_capture::OutputCapture>,
 ) -> Result<(), pixels::Error> {
@@ -2114,7 +2496,11 @@ fn present_job(
         crt_shader,
         bezel_shader,
         sticker_pass,
+        egui,
     } = gpu;
+    // Its texture updates wait here until a frame is drawn: a present the
+    // surface skips runs no callback, and they must not be lost with it.
+    egui.receive(&mut job.egui);
     if let Some(frame) = &job.frame {
         let dst = pixels.frame_mut();
         if dst.len() != frame.len() {
@@ -2122,14 +2508,14 @@ fn present_job(
             // the next redraw composes at the new size.
             return Ok(());
         }
-        dst.copy_from_slice(frame);
+        compose_worker_texture(dst, frame, job.picture.as_ref());
     }
     presenter.render(
         pixels,
         notify,
         job.emulated_frame,
         |encoder, target, ctx| {
-            if let Some(picture) = &job.picture {
+            if let Some(picture) = job.picture.as_ref().filter(|p| p.copy.is_none()) {
                 scaler.upload_picture(
                     &ctx.device,
                     &ctx.queue,
@@ -2138,10 +2524,15 @@ fn present_job(
                     picture.rows,
                 );
             }
-            if let Some((board, width, height)) = rtg_frame {
-                rtg_texture.upload(&ctx.device, &ctx.queue, board, width, height);
-            }
-            if let PresentPass::Rtg { ui, .. } = &job.pass {
+            if let PresentPass::Rtg {
+                pixels,
+                dims,
+                generation,
+                ui,
+                ..
+            } = &job.pass
+            {
+                rtg_texture.upload(&ctx.device, &ctx.queue, pixels, dims.0, dims.1, *generation);
                 rtg_texture.upload_ui(&ctx.device, &ctx.queue, ui);
             }
             let mut draw = |encoder: &mut wgpu::CommandEncoder,
@@ -2162,6 +2553,7 @@ fn present_job(
                         integer_scaling,
                         ui,
                         ui_viewport,
+                        ..
                     } => {
                         rtg_texture.render_composited(
                             &ctx.queue,
@@ -2226,13 +2618,36 @@ fn present_job(
                     }
                 }
             };
+            egui.begin(&ctx.device, &ctx.queue);
             draw(encoder, target, ctx);
             if let Some(capture) = capture.as_mut() {
                 draw(encoder, &capture.view(), ctx);
+                // The configuration screen and the menu are in a screenshot,
+                // as they were when the texture drew them.
+                egui.draw(
+                    &ctx.device,
+                    &ctx.queue,
+                    encoder,
+                    &capture.view(),
+                    job.surface,
+                    &job.egui,
+                );
+                if let Some(after) = after.as_mut() {
+                    after(&ctx.device, &ctx.queue, encoder, &capture.view(), true);
+                }
                 capture.copy(encoder);
             }
+            egui.draw(
+                &ctx.device,
+                &ctx.queue,
+                encoder,
+                target,
+                job.surface,
+                &job.egui,
+            );
+            egui.end();
             if let Some(after) = after.as_mut() {
-                after(&ctx.device, &ctx.queue, encoder, target);
+                after(&ctx.device, &ctx.queue, encoder, target, false);
             }
             Ok(())
         },
@@ -2241,7 +2656,7 @@ fn present_job(
 
 enum PresentCmd {
     Lend(Box<Gpu>),
-    Frame(PresentJob),
+    Frame(Box<PresentJob>),
     Return,
 }
 
@@ -2318,14 +2733,27 @@ impl PresentWorker {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         PresentCmd::Lend(gpu) => held = Some(gpu),
-                        PresentCmd::Frame(job) => {
+                        PresentCmd::Frame(mut job) => {
                             if let Some(gpu) = held.as_mut() {
                                 if worker_surface_current(job.surface, worker_live_size(&window)) {
                                     let notify = worker_notify_window(&window);
-                                    if let Err(e) = present_job(gpu, notify, &job, None, None, None)
-                                    {
+                                    if let Err(e) = present_job(gpu, notify, &mut job, None, None) {
                                         log_present_error(&e);
                                     }
+                                } else {
+                                    // Skipped for a stale surface size, but
+                                    // egui's texture updates still wait for
+                                    // the next frame drawn.
+                                    gpu.egui.receive(&mut job.egui);
+                                }
+                            } else {
+                                // Frames are submitted only while the GPU is
+                                // lent here, and a lend is queued ahead of
+                                // them, so this frame has no GPU side to
+                                // reach only if that order breaks: there is
+                                // then nothing to apply its updates to.
+                                for surface in job.egui.surfaces.iter_mut().flatten() {
+                                    surface.textures.clear();
                                 }
                             }
                             let back = PresentBack::Frame {
@@ -2433,13 +2861,13 @@ impl PresentWorker {
         let Some(tx) = self.cmd_tx.as_ref() else {
             return Err(job);
         };
-        match tx.try_send(PresentCmd::Frame(job)) {
+        match tx.try_send(PresentCmd::Frame(Box::new(job))) {
             Ok(()) => {
                 self.in_flight += 1;
                 Ok(())
             }
             Err(mpsc::TrySendError::Full(PresentCmd::Frame(job)))
-            | Err(mpsc::TrySendError::Disconnected(PresentCmd::Frame(job))) => Err(job),
+            | Err(mpsc::TrySendError::Disconnected(PresentCmd::Frame(job))) => Err(*job),
             Err(_) => unreachable!("a frame returns a frame"),
         }
     }
@@ -2496,6 +2924,12 @@ impl ToolPanelKind {
     const ALL: [Self; 3] = [Self::Debugger, Self::FrameAnalyzer, Self::Console];
 }
 
+struct RecordingFrameAudio {
+    generation: u64,
+    emulated_frame: u64,
+    samples: Vec<(f32, f32)>,
+}
+
 struct RenderJob {
     generation: u64,
     input: bitplane::RenderInput,
@@ -2508,7 +2942,12 @@ struct RenderJob {
     /// with a different config.
     deinterlace: bool,
     phosphor: f32,
+    /// The window canvas's rows when the window draws a programmable
+    /// scan's glass at native pixels (integer scaling): the worker then
+    /// builds that glass into `native_fb` beside the presentation buffer.
+    native_rows: Option<usize>,
     presentation_fb: Vec<u32>,
+    native_fb: Vec<u32>,
 }
 
 struct RenderWorkerResult {
@@ -2532,9 +2971,15 @@ struct RenderWorkerResult {
     programmable: bool,
     /// Playfield content envelope in presentation-buffer space (x in
     /// buffer columns, y in buffer rows: the woven field of a standard
-    /// scan, the sync-anchored glass of a programmable one), for the
+    /// scan, the glass window of a programmable one), for the
     /// autocrop presentation; `None` for a border-only frame.
     content_rect: Option<bitplane::ContentRect>,
+    /// The frame's native glass, built into `native_fb` when the job asked
+    /// for one and the scan has one; otherwise `native_fb` is the job's
+    /// recycle buffer, untouched (and on a reused frame it is that either
+    /// way, `native` repeating the previous frame's).
+    native_fb: Vec<u32>,
+    native: Option<NativeGlassFrame>,
     /// The job's frame snapshot, handed back for buffer reuse.
     input: bitplane::RenderInput,
 }
@@ -2575,6 +3020,7 @@ impl RenderWorker {
             .spawn(move || {
                 let mut fb = vec![0u32; MAX_CANVAS_PIXELS];
                 let mut deinterlacer = Deinterlacer::new();
+                let mut native_glass = NativeGlassBuilder::default();
                 let mut repeated_frame_cache = RepeatedPresentationCache::default();
                 let mut last_generation = None;
                 while let Ok(job) = job_rx.recv() {
@@ -2583,6 +3029,7 @@ impl RenderWorker {
                     // previous stream may weave or glow into this frame.
                     if last_generation != Some(job.generation) {
                         deinterlacer.reset_history();
+                        native_glass.reset();
                         repeated_frame_cache.clear();
                         last_generation = Some(job.generation);
                     }
@@ -2590,6 +3037,7 @@ impl RenderWorker {
                         job,
                         &mut fb,
                         &mut deinterlacer,
+                        &mut native_glass,
                         &mut repeated_frame_cache,
                     );
                     if result_tx.send(result).is_err() {
@@ -2739,6 +3187,7 @@ enum ScrollList {
     #[cfg(feature = "game-library")]
     Favourites,
     HostDisks,
+    BootOrder,
 }
 
 /// Whether a control is a scroll arrow, and if so which way it goes (`-1`
@@ -2750,6 +3199,7 @@ fn scroll_arrow_of(control: UiControl) -> Option<(isize, ScrollList)> {
         #[cfg(feature = "game-library")]
         UiControl::LauncherLibraryFavouriteScroll(d) => Some((d.signum(), ScrollList::Favourites)),
         UiControl::LauncherHostDiskScroll(d) => Some((d.signum(), ScrollList::HostDisks)),
+        UiControl::LauncherBootScroll(d) => Some((d.signum(), ScrollList::BootOrder)),
         _ => None,
     }
 }
@@ -2762,6 +3212,7 @@ fn scroll_arrow_for(list: ScrollList, rows: isize) -> UiControl {
         #[cfg(feature = "game-library")]
         ScrollList::Favourites => UiControl::LauncherLibraryFavouriteScroll(rows),
         ScrollList::HostDisks => UiControl::LauncherHostDiskScroll(rows),
+        ScrollList::BootOrder => UiControl::LauncherBootScroll(rows),
     }
 }
 
@@ -2909,6 +3360,7 @@ impl App {
             .unwrap_or(crate::config::REWIND_DEFAULT_INTERVAL_FRAMES)
             .max(1);
         let rewind_armed = machine_config.emulation.rewind.unwrap_or(false);
+        let warp_yields_to_input = machine_config.emulation.warp_input_yield.unwrap_or(true);
         let autofire_hz = machine_config
             .input
             .autofire_hz
@@ -2947,7 +3399,7 @@ impl App {
             present_rows: OUT_HEIGHT,
             present_width: FB_WIDTH,
             present_horizontal_repeat: 1,
-            rtg_fb: Vec::new(),
+            rtg_fb: RtgPixels::default(),
             rtg_present_dims: None,
             present_tv_aperture_rows: Some(TV_PAL_PRESENT_HEIGHT),
             presentation_latch: PresentationLatch::default(),
@@ -2956,8 +3408,15 @@ impl App {
             last_diag_layout: None,
             autocrop_latch: AutocropLatch::default(),
             present_programmable: false,
+            present_native: None,
+            native_fb: Vec::new(),
+            native_content_rect: None,
+            native_autocrop_latch: AutocropLatch::default(),
+            native_recycle_fb: Vec::new(),
+            native_glass: NativeGlassBuilder::default(),
             render: None,
             debugger_ui: None,
+            egui_overlay: None,
             debug_layout_active: false,
             debug_guest_input: false,
             debug_snapshot_dirty: std::cell::Cell::new(true),
@@ -2986,8 +3445,7 @@ impl App {
             pending_auto_shot: screenshot_after,
             native_screenshots: false,
             pending_output_screenshot: None,
-            #[cfg(feature = "game-library")]
-            library_wheel: (None, 0.0),
+            launcher_wheel: (None, 0.0),
             auto_expect: Vec::new(),
             pending_auto_expect: Vec::new(),
             verdict: crate::verdict::RunVerdict::default(),
@@ -3030,6 +3488,8 @@ impl App {
             warp_launch_tracker: crate::amigaos::LibraryTracker::default(),
             warp_boot: warp_boot_gate,
             warp_holds: app_session::WarpHolds::default(),
+            ring_holds: app_session::CaptureHolds::default(),
+            pc_history_holds: app_session::CaptureHolds::default(),
             input_recorder: record_input
                 .is_some()
                 .then(|| crate::inputrec::InputRecorder::new(0.0)),
@@ -3038,6 +3498,7 @@ impl App {
             held_rawkeys: [false; 128],
             panel_held_rawkeys: [false; 128],
             raw_device_held_rawkeys: [false; 128],
+            host_key_holds: HostKeyHolds::default(),
             main_window_focused: false,
             clipboard_next_poll: None,
             window_manually_sized: false,
@@ -3065,6 +3526,8 @@ impl App {
             live_held_rawkeys: [false; 128],
             live_mouse_buttons: 0,
             warp_input_yield_until: None,
+            warp_yields_to_input,
+            warp_input_yield_hinted: false,
             last_rendered_emulated_frame: None,
             last_submitted_render_frame: None,
             render_generation: 0,
@@ -3074,6 +3537,11 @@ impl App {
             osd: None,
             drop_hover: false,
             pending_dropped_files: Vec::new(),
+            drop_pointer: None,
+            pending_drop_target: None,
+            drag_pointer: None,
+            wayland_data: None,
+            wayland_data_wake: None,
             #[cfg(feature = "game-library")]
             library_scan: None,
             #[cfg(feature = "game-library")]
@@ -3107,6 +3575,7 @@ impl App {
             tint,
             tint_lut: tint_lut(tint),
             start_fullscreen,
+            fullscreen_request: None,
             start_maximized,
             host_monitor,
             window_position,
@@ -3149,6 +3618,7 @@ impl App {
             autofire_hz,
             netplay: None,
             netplay_input: Default::default(),
+            netplay_key_holds: HostKeyHolds::default(),
             netplay_keyboard_controller: true,
             netplay_setup: None,
             netplay_disk_picker: None,
@@ -3183,9 +3653,14 @@ impl App {
             reported_double_fault: false,
             hunt: None,
             recorder: None,
-            record_fb: Vec::new(),
-            record_scratch_fb: Vec::new(),
+            recording_mp4: None,
+            video_format: crate::config::VideoFormat::default(),
+            ffmpeg_path: None,
+            mp4_saves: Vec::new(),
+            card_monitors: card_monitors::CardMonitors::new(),
+            recording_audio: Default::default(),
             clip_settings: clip,
+            clip_format: crate::gifclip::ClipFormat::default(),
             clip_ring: None,
             clip_save: None,
             clip_fb: Vec::new(),
@@ -3198,6 +3673,13 @@ impl App {
         // Attach the sampler now for a directly-booted machine; the config-screen
         // placeholder passes a disabled request and attaches on Run instead.
         app.attach_session_sampler();
+        // A ring already recording was armed from the COPPERLINE_DBG_RR*
+        // environment; it holds for this machine whoever else comes and
+        // goes.
+        if app.emu.time_travel_enabled() {
+            app.ring_holds
+                .insert(app_session::CaptureSource::Environment);
+        }
         if app.rewind_armed {
             app.arm_rewind_ring();
         }
@@ -3214,20 +3696,16 @@ impl App {
         app
     }
 
-    /// Start recording rewind history with the configured budget/interval.
-    /// The debugger arms the same ring on its own terms; this re-arms it so
-    /// the rewind hotkey gets the interval the user asked for.
+    /// Start recording rewind history with the configured budget/interval:
+    /// rewind joins the snapshot ring's holders, restarting the ring at
+    /// the interval the rewind hotkey steps back by.
     fn arm_rewind_ring(&mut self) {
-        self.emu
-            .enable_time_travel(self.rewind_budget_mb, self.rewind_interval_frames);
         // Take the first anchor now rather than at the end of the next frame,
         // so rewind can reach back to the moment recording was switched on.
         // Callers are always between frames (App::new before the first one,
         // the menu/hotkey handlers between two), which is where the renderer's
         // capture buffers are consistent enough to serialize.
-        if let Err(e) = self.emu.debug_ensure_time_travel_anchor() {
-            warn!("rewind: could not take the initial snapshot: {e:#}");
-        }
+        self.hold_time_travel(app_session::CaptureSource::Rewind, true);
         info!(
             "rewind: recording history ({} MiB budget, one snapshot every {} frames)",
             self.rewind_budget_mb, self.rewind_interval_frames
@@ -3236,25 +3714,17 @@ impl App {
 
     /// Menu/hotkey toggle for rewind capture. Turning it off releases the
     /// retained snapshots, which is the point: the ring is the memory cost.
+    /// Another holder (an open debugger, a remote debugging client) keeps
+    /// the ring recording for itself; only the user's rewind stops.
     fn toggle_rewind(&mut self) {
         self.rewind_armed = !self.rewind_armed;
         if self.rewind_armed {
             self.arm_rewind_ring();
             self.show_osd("Rewind recording on");
         } else {
-            // Leave the ring alone if the debugger armed it for its own
-            // reverse controls; only the user's rewind recording stops.
-            if !self.debugger_wants_time_travel() {
-                self.emu.disable_time_travel();
-            }
+            self.release_time_travel(app_session::CaptureSource::Rewind);
             self.show_osd("Rewind recording off");
         }
-    }
-
-    /// Whether a debugger-family window is open and relying on the snapshot
-    /// ring for its reverse controls.
-    fn debugger_wants_time_travel(&self) -> bool {
-        self.debugger_panel.is_some() || self.console_panel.is_some()
     }
 
     /// Rewind the machine one capture point. Unlike the debugger's reverse
@@ -3263,7 +3733,7 @@ impl App {
     fn rewind_one_step(&mut self) {
         use crate::timetravel::ReverseOutcome;
         if !self.emu.time_travel_enabled() {
-            self.show_osd("Rewind is off (Emulator menu > Rewind)");
+            self.show_osd("Rewind is off (Emulation Settings > Rewind)");
             return;
         }
         match self.emu.tt_rewind_step() {
@@ -3403,6 +3873,19 @@ impl App {
     /// placement. `None` over chrome, pads, or before a frame has been
     /// presented.
     fn canvas_to_field_pixel(&self, x: usize, y: usize) -> Option<(i32, i32)> {
+        if let Some(native) = self.native_display() {
+            let (sx, sy) = canvas_source_point(
+                x,
+                y,
+                native.rows,
+                native.width,
+                self.overscan,
+                self.present_tv_centre,
+                None,
+                present_height(),
+            )?;
+            return native.placement.field_point(sx, sy, native.rows);
+        }
         let placement = self.present_placement?;
         let (sx, sy) = canvas_source_point(
             x,
@@ -3551,16 +4034,33 @@ impl App {
         }
     }
 
-    /// Whether a keyboard mapping owns its keys right now: mapping 0
+    /// Whether a keyboard mapping drives a port right now: mapping 0
     /// (cursor keys) when a port routes to the keyboard source, mapping 1
-    /// (numpad) when it is the gamepad port's stand-in.
+    /// (numpad) when it is the gamepad port's stand-in. Which of its keys
+    /// it then takes is [`Self::keyboard_mapping_owns`]'s answer.
+    #[cfg(test)]
     fn keyboard_mapping_active(&self, mapping: usize) -> bool {
+        self.keyboard_mapping_port(mapping).is_some()
+    }
+
+    /// The port keyboard mapping `mapping` drives right now, if any.
+    fn keyboard_mapping_port(&self, mapping: usize) -> Option<usize> {
         let r = self.host_routing();
         if mapping == 0 {
-            r.keyboard.is_some()
+            r.keyboard
         } else {
-            r.keyboard2.is_some()
+            r.keyboard2
         }
+    }
+
+    /// Whether keyboard mapping `mapping` takes the keys bound to `control`
+    /// away from the Amiga keyboard right now: only while it drives a port
+    /// whose device has that control. The CD32 pad's extra buttons are
+    /// nothing on a plain joystick, so there their keys (Return is Play)
+    /// keep typing on the Amiga keyboard.
+    fn keyboard_mapping_owns(&self, mapping: usize, control: keymap::JoyControl) -> bool {
+        self.keyboard_mapping_port(mapping)
+            .is_some_and(|port| control.on_device(self.emu.bus().input.device(port)))
     }
 
     /// Drive a mouse port from the cursor-key mapping: held direction
@@ -3779,9 +4279,34 @@ impl App {
     fn input_map_select_mapping(&mut self, set: usize) {
         if let Some(panel) = self.input_map_panel_mut() {
             panel.mapping = set.min(keymap::MAPPING_COUNT - 1);
-            // An armed row belongs to the mapping it was armed on.
-            panel.capturing = None;
-            panel.message = "Click Set, then press the key to bind.".to_string();
+            panel.amiga_keys = false;
+            // An armed row belongs to the tab it was armed on.
+            panel.disarm();
+            panel.message = ui::INPUT_MAP_CONTROLLER_HINT.to_string();
+        }
+        self.request_redraw();
+    }
+
+    fn input_map_show_amiga_keys(&mut self) {
+        if let Some(panel) = self.input_map_panel_mut() {
+            panel.amiga_keys = true;
+            panel.disarm();
+            panel.message = ui::INPUT_MAP_KEYS_HINT.to_string();
+        }
+        self.request_redraw();
+    }
+
+    fn input_map_turn_page(&mut self, forward: bool) {
+        if let Some(panel) = self.input_map_panel_mut() {
+            let last = ui::input_map_key_pages() - 1;
+            panel.page = if forward {
+                (panel.page + 1).min(last)
+            } else {
+                panel.page.saturating_sub(1)
+            };
+            // An armed row belongs to the page it was armed on.
+            panel.disarm();
+            panel.message = ui::INPUT_MAP_KEYS_HINT.to_string();
         }
         self.request_redraw();
     }
@@ -3791,8 +4316,24 @@ impl App {
             let Some(control) = keymap::CONTROLS.get(index).copied() else {
                 return;
             };
+            panel.disarm();
             panel.capturing = Some(control);
             panel.message = format!("Press a key for {}... (Esc cancels)", control.label());
+        }
+        self.request_redraw();
+    }
+
+    fn input_map_arm_amiga_key(&mut self, index: usize) {
+        if let Some(panel) = self.input_map_panel_mut() {
+            let Some(key) = keymap::AMIGA_KEYS.get(index) else {
+                return;
+            };
+            panel.disarm();
+            panel.capturing_key = Some(index);
+            panel.message = format!(
+                "Press the host key that should type {}... (Esc cancels)",
+                key.label
+            );
         }
         self.request_redraw();
     }
@@ -3804,30 +4345,50 @@ impl App {
             };
             let mapping = panel.mapping;
             panel.map.mapping_mut(mapping).clear(control);
-            panel.capturing = None;
+            panel.disarm();
             panel.message = format!("{} unbound.", control.label());
         }
         self.request_redraw();
     }
 
-    fn input_map_defaults(&mut self) {
+    fn input_map_reset_amiga_key(&mut self, index: usize) {
         if let Some(panel) = self.input_map_panel_mut() {
-            panel.map = keymap::KeyMap::default();
-            panel.capturing = None;
-            panel.message = "Restored the built-in bindings (not saved yet).".to_string();
+            let Some(key) = keymap::AMIGA_KEYS.get(index) else {
+                return;
+            };
+            panel.map.keyboard_mut().reset(key.rawkey);
+            panel.disarm();
+            panel.message = format!("{} is back where it ships.", key.label);
         }
         self.request_redraw();
     }
 
-    /// Commit the edited map: apply it to the live session and persist it.
-    /// Any keys held under the old map are released first, so a binding that
-    /// just moved cannot leave a controller line stuck asserted.
+    /// Restore the built-in layout of what the panel is showing: both
+    /// controller mappings from a controller tab, the keyboard from the
+    /// Amiga Keys tab. The other half of the map keeps its edits.
+    fn input_map_defaults(&mut self) {
+        if let Some(panel) = self.input_map_panel_mut() {
+            if panel.amiga_keys {
+                panel.map.keyboard_mut().clear();
+                panel.message =
+                    "Every host key types its own place again (not saved yet).".to_string();
+            } else {
+                panel.map.reset_controllers();
+                panel.message = "Restored the built-in bindings (not saved yet).".to_string();
+            }
+            panel.disarm();
+        }
+        self.request_redraw();
+    }
+
+    /// Commit the edited map: apply it to the live session, letting go of
+    /// every held host key first (see [`Self::apply_input_map`]), and
+    /// persist it.
     fn input_map_save(&mut self) {
         let Some(map) = self.input_map_panel_mut().map(|panel| panel.map.clone()) else {
             return;
         };
-        self.keyboard_joy_held = [keymap::HeldKeys::default(); keymap::MAPPING_COUNT];
-        self.keymap = map;
+        self.apply_input_map(map);
         match self.keymap.save() {
             Ok(()) => self.show_osd("Input mapping saved"),
             Err(e) => {
@@ -3845,14 +4406,14 @@ impl App {
     fn input_map_handle_key(&mut self, code: KeyCode) -> bool {
         let armed = matches!(
             self.ui.panel.as_ref(),
-            Some(Panel::InputMap(panel)) if panel.capturing.is_some()
+            Some(Panel::InputMap(panel)) if panel.armed()
         );
         if !armed {
             return false;
         }
         if code == KeyCode::Escape {
             if let Some(panel) = self.input_map_panel_mut() {
-                panel.capturing = None;
+                panel.disarm();
                 panel.message = "Binding cancelled.".to_string();
             }
             self.request_redraw();
@@ -3866,13 +4427,15 @@ impl App {
     }
 
     /// Consume a mapped host key as joystick input when keyboard joystick
-    /// emulation is active. Releases for previously consumed mapped keys
-    /// are also swallowed, even if a gamepad has taken over meanwhile.
+    /// emulation is active and the driven device has the key's control
+    /// (see [`Self::keyboard_mapping_owns`]). Releases for previously
+    /// consumed mapped keys are also swallowed, even if a gamepad has taken
+    /// over meanwhile.
     fn handle_keyboard_joystick_key(&mut self, code: KeyCode, pressed: bool) -> bool {
-        let Some((mapping, _control)) = self.keymap.lookup(code) else {
+        let Some((mapping, control)) = self.keymap.lookup(code) else {
             return false;
         };
-        let active = self.keyboard_mapping_active(mapping);
+        let active = self.keyboard_mapping_owns(mapping, control);
         let was_held = self.keyboard_joy_held[mapping].is_set(code);
         if (!active || !pressed) && !was_held {
             // A key pressed before this mapping took ownership still owes
@@ -3882,7 +4445,10 @@ impl App {
         if pressed && !was_held {
             // A repeated press can arrive after routing changes. End any
             // guest key hold before taking it over as a joystick control.
-            if let Some(rawkey) = host_to_amiga_rawkey(code) {
+            if let Some(rawkey) = self
+                .host_key_holds
+                .release(code, self.amiga_rawkey_for(code))
+            {
                 self.release_amiga_rawkey_if_held(rawkey);
             }
         }
@@ -4003,6 +4569,9 @@ impl App {
         let event_loop = EventLoop::new().map_err(|e| anyhow!("EventLoop::new: {e}"))?;
         event_loop.set_control_flow(ControlFlow::Poll);
         let mut app = self;
+        if wayland_data::SUPPORTED {
+            app.wayland_data_wake = Some(event_loop.create_proxy());
+        }
         #[cfg(target_os = "macos")]
         {
             app.macos_about_wake = Some(event_loop.create_proxy());
@@ -4126,6 +4695,24 @@ impl App {
     /// configuration, as they are made (see [`Self::persist_menu_settings`]).
     pub fn set_menu_settings_file(&mut self, path: Option<PathBuf>) {
         self.menu_settings_file = path;
+    }
+
+    /// `[recording]`'s output settings: what Save Clip and Record Video
+    /// write, and the ffmpeg an MP4 is made with.
+    pub fn set_video_recording(&mut self, recording: &crate::config::RecordingConfig) {
+        self.clip_format = recording.clip_format;
+        self.video_format = recording.video_format;
+        self.ffmpeg_path = recording.ffmpeg.clone();
+    }
+
+    /// Whether work running off this thread is waiting for the event loop
+    /// to collect it: an image job, a GIF clip being written, or an MP4
+    /// that ffmpeg is still making. None of them wakes the loop when it
+    /// finishes, so while one is pending the loop has to keep polling, or a
+    /// paused session would sit on the outcome (and, for an MP4, the AVI it
+    /// replaces) until the next event.
+    pub(super) fn collecting_background_work(&self) -> bool {
+        self.image_job.is_some() || self.clip_save.is_some() || !self.mp4_saves.is_empty()
     }
 
     /// Use original field pixels for screenshots and expectations.
@@ -4698,11 +5285,23 @@ impl App {
 
 impl Drop for App {
     /// Flush a whole-run `--record-input` recording on any exit path
-    /// (auto-screenshot exit, window close, shortcut quit). The interactive
-    /// recording toggle writes its file when stopped, so by the time the app
-    /// drops there is nothing left for it here.
+    /// (auto-screenshot exit, window close, shortcut quit), and finish a
+    /// video recording still running as Stop would. An MP4 still being made
+    /// (that one, or one stopped just before) is left to its ffmpeg, which
+    /// finishes it after the exit and leaves the AVI beside it.
     fn drop(&mut self) {
         self.save_egui_preferences();
+        // The egui states go before the window. egui-winit's clipboard
+        // (smithay-clipboard on Wayland, when Copperline's own data device
+        // is not serving it) holds the display connection by a
+        // raw pointer and serves it from a thread of its own; `run_app` has
+        // already consumed the event loop, and the fields drop in order,
+        // `render` (the window) first. Dropped after it, the clipboard's
+        // thread reached a closed connection and the process ended on
+        // SIGSEGV.
+        self.egui_overlay = None;
+        self.debugger_ui = None;
+        let _ = self.finish_recording();
         // Same rule for a --coverage run: whatever ends the session writes
         // the counts collected so far.
         #[cfg(feature = "dap")]
@@ -4730,7 +5329,7 @@ impl ApplicationHandler for App {
         // Keep the internal overscan field buffer, but present it with
         // the configured pixel aspect: a standard 4:3 Amiga display by
         // default, or square pixels ([display] pixel_aspect = "square").
-        let size = canvas_window_size(window_present_height(), self.window_scale);
+        let size = canvas_window_size(window_canvas_height(), self.window_scale);
         // Headless capture (screenshot / frame dump) renders into the
         // framebuffer for the saved PNG but has no interactive viewer, so
         // create the window hidden: it avoids flashing an empty window on
@@ -4770,7 +5369,7 @@ impl ApplicationHandler for App {
             .with_inner_size(size)
             .with_min_inner_size(LogicalSize::new(
                 FB_WIDTH as f64 / 2.0,
-                window_present_height() as f64 / 2.0,
+                window_canvas_height() as f64 / 2.0,
             ));
         if let Some(monitor) = &placement_monitor {
             attrs = attrs.with_position(monitors::initial_position(monitor, size, position));
@@ -4783,8 +5382,26 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        // No fullscreen request is held for the start-up state: on Wayland
+        // winit returns from create_window only after the first configure,
+        // so the window already reports what the compositor granted.
+        self.fullscreen_request = None;
         if selected_monitor.is_some() && !self.start_fullscreen {
             monitors::windowed_placement_supported(&window);
+        }
+        // A hidden capture window takes no drops and pastes nothing.
+        if let Some(wake) = self.wayland_data_wake.take().filter(|_| !headless_capture) {
+            self.wayland_data = wayland_data::WaylandData::start(
+                &window,
+                Box::new(move || {
+                    let _ = wake.send_event(());
+                }),
+            );
+        }
+        // Drops winit delivers say nothing of where they land; ask the
+        // platform instead, so the drop overlay can offer its zones.
+        if self.wayland_data.is_none() && !headless_capture {
+            self.drag_pointer = drag_pointer::DragPointer::new(&window);
         }
         // winit's with_window_icon above does nothing for the macOS dock; set
         // the application icon explicitly now that NSApplication exists.
@@ -4876,6 +5493,7 @@ impl ApplicationHandler for App {
         self.render = Some(Render {
             window,
             gpu: Some(Box::new(Gpu {
+                egui: egui_paint::EguiPaint::new(pixels.device(), pixels.surface_texture_format()),
                 pixels,
                 presenter: presenter::Presenter::new(),
                 scaler,
@@ -4928,6 +5546,13 @@ impl ApplicationHandler for App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        // The card's monitor windows keep their events to themselves.
+        if self.card_monitors.owns(window_id) {
+            if let Some(message) = self.card_monitors.window_event(window_id, &event) {
+                self.show_osd(message);
+            }
+            return;
+        }
         // Ahead of netplay too: a replayed press must not reach the shared
         // machine's input either.
         if let WindowEvent::KeyboardInput {
@@ -4956,6 +5581,9 @@ impl ApplicationHandler for App {
             }
         }
         if self.route_debug_workspace_event(&event) {
+            return;
+        }
+        if self.route_egui_overlay_event(&event) {
             return;
         }
         #[cfg(target_os = "macos")]
@@ -5033,7 +5661,7 @@ impl ApplicationHandler for App {
                         if host_shortcut_modifier_pressed(self.modifiers)
                             && self.modifiers.shift_key() =>
                     {
-                        self.save_clip_gif()
+                        self.save_clip()
                     }
                     (KeyCode::KeyG, ElementState::Pressed)
                         if host_shortcut_modifier_pressed(self.modifiers) =>
@@ -5253,9 +5881,7 @@ impl ApplicationHandler for App {
                         if self.handle_keyboard_joystick_key(other, pressed) {
                             return;
                         }
-                        if let Some(rawkey) = host_to_amiga_rawkey(other) {
-                            self.handle_live_amiga_key_event(rawkey, pressed);
-                        }
+                        self.handle_host_amiga_key(other, pressed);
                     }
                 }
             }
@@ -5371,25 +5997,9 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
-            WindowEvent::HoveredFile(_) => {
-                // One event per hovered file; flag once and redraw once.
-                if !self.drop_hover {
-                    self.drop_hover = true;
-                    self.request_redraw();
-                }
-            }
-            WindowEvent::HoveredFileCancelled => {
-                self.drop_hover = false;
-                self.request_redraw();
-            }
-            WindowEvent::DroppedFile(path) => {
-                // No HoveredFileCancelled follows a successful drop, so the
-                // hint is cleared here. One event arrives per dropped file;
-                // they are coalesced into a single action in about_to_wait.
-                self.drop_hover = false;
-                self.pending_dropped_files.push(path);
-                self.request_redraw();
-            }
+            WindowEvent::HoveredFile(_) => self.note_file_drag_hover(),
+            WindowEvent::HoveredFileCancelled => self.note_file_drag_cancelled(),
+            WindowEvent::DroppedFile(path) => self.note_dropped_files(vec![path]),
             WindowEvent::Focused(focused) => {
                 self.main_window_focused = focused;
                 if !focused && self.debug_layout_active {
@@ -5403,9 +6013,11 @@ impl ApplicationHandler for App {
                     self.restore_mouse_capture_after_ui();
                     // In auto mode the grab follows the focus, so the
                     // window that has the keyboard also has the pointer and
-                    // no host cursor is ever loose over the display. This is
-                    // also the start-up grab: the first Focused(true) is the
-                    // one that arrives when the window opens.
+                    // no host cursor is ever loose over the display; click
+                    // mode does the same in a fullscreen window that shows
+                    // only the display. This is also the start-up grab: the
+                    // first Focused(true) is the one that arrives when the
+                    // window opens.
                     self.apply_auto_mouse_capture();
                 } else {
                     self.volume_dragging = false;
@@ -5415,6 +6027,9 @@ impl ApplicationHandler for App {
                     // The button that was holding a keycap will lift over
                     // some other window, where no MouseInput reaches us.
                     self.release_keyboard_panel_key();
+                    // The same goes for host keys: on macOS a Cmd-Tab away
+                    // would otherwise leave Left Amiga held in the guest.
+                    self.release_host_keys_on_focus_loss();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -5647,7 +6262,6 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                #[cfg(feature = "game-library")]
                 if self.scroll_launcher_with_wheel(delta) {
                     return;
                 }
@@ -5693,6 +6307,9 @@ impl ApplicationHandler for App {
                 if self.render.as_ref().is_some_and(|r| r.minimized) {
                     return;
                 }
+                // A native glass arriving or leaving can change the texture
+                // factor it needs; re-plan before anything is laid out.
+                self.sync_native_glass_pitch();
                 let mut screenshot_message = None;
                 let inspector_actions = self.prepare_debug_workspace();
                 let debug_layout = self.debug_layout_active && !self.ui.active();
@@ -5701,9 +6318,20 @@ impl ApplicationHandler for App {
                 // suspending it, a toggle -- and every such change requests
                 // a redraw, so re-mapping the cached host position here
                 // keeps hover and click hit-testing aligned with the
-                // pixels this frame actually shows.
+                // pixels this frame actually shows. An overlay opened or
+                // closed since the last frame moves a smooth tv fit's
+                // canvas first, so the layout below is taken against it.
+                self.sync_host_ui_canvas();
                 let display_src = self.display_canvas_src();
                 let window_aperture_rows = self.window_tv_aperture_rows();
+                // The picture the display copy draws: the native glass when
+                // the integer window draws one, else the presentation
+                // buffer, which is never a TV-aperture crop of a glass.
+                let native_display = self.native_display();
+                let (picture_rows, picture_width, picture_aperture_rows) = match native_display {
+                    Some(native) => (native.rows, native.width, None),
+                    None => (self.present_rows, self.present_width, window_aperture_rows),
+                };
                 if let (Some(phys), Some(r)) = (self.last_cursor_phys, self.render.as_ref()) {
                     self.cursor_pos = main_cursor_position(
                         r,
@@ -5718,9 +6346,21 @@ impl ApplicationHandler for App {
                     &mut self.last_fdd_track,
                 );
                 let media = self.media_bar();
-                let hover = self
-                    .cursor_pos
-                    .and_then(|pos| control_at(pos, &bar_layout(&media)));
+                // A file drag over the window lights what a drop would land
+                // on: an overlay zone, or a drive's status-bar buttons in
+                // place of whatever the pointer last hovered.
+                self.track_drag_pointer();
+                let drop_target = self
+                    .drop_hover
+                    .then(|| self.drop_target_for(self.drop_pointer));
+                let drop_zones = drop_target.and_then(|target| self.drop_zones_view(target));
+                let hover = match drop_target {
+                    Some(DropTarget::Drive(drive)) => Some(BarControl::DriveLoad(drive)),
+                    Some(_) => None,
+                    None => self
+                        .cursor_pos
+                        .and_then(|pos| control_at(pos, &bar_layout(&media))),
+                };
                 let control_connected = {
                     #[allow(unused_mut)]
                     let mut connected = false;
@@ -5745,6 +6385,7 @@ impl ApplicationHandler for App {
                     control_connected,
                 };
                 let osd = self.active_osd_text();
+                let osd_short = self.osd.as_ref().and_then(|osd| osd.short.clone());
                 // Hoisted before the render borrow: the guest's fn-88
                 // overlay list is machine state on the bus.
                 let guest_overlay: Vec<crate::uaelib::OverlayCmd> =
@@ -5755,6 +6396,19 @@ impl ApplicationHandler for App {
                 let (nav_target, nav_mix) = self.nav_light();
                 let nav_is_open = self.nav.open();
                 let (nav_bar_target, nav_bar_mix) = self.nav_bar_light();
+                // The configuration screen, when egui draws it, is laid out
+                // here and painted over the presented frame below.
+                let (egui_job, on_egui) = self.prepare_egui_overlay(
+                    ui::egui_view::Light {
+                        hover: ui_hover,
+                        focus: nav_target,
+                        mix: nav_mix,
+                        open: nav_is_open,
+                        elsewhere: nav_bar_target.is_some(),
+                    },
+                    &view,
+                    (nav_bar_target, nav_bar_mix, nav_target.is_some()),
+                );
                 let recording = self.recorder.is_some();
                 // The MT-32's panel reads its display live off the engine, so
                 // it is only gathered when the panel is actually up.
@@ -5771,6 +6425,7 @@ impl ApplicationHandler for App {
                 let kbd_panel = super::keyboard_panel_shown().then(|| self.keyboard_panel_view());
                 let ui_data = self.build_panel_view_data();
                 let inspector_ui = self.debugger_ui.as_mut().filter(|_| debug_layout);
+                let mut egui_job = Some(egui_job);
                 if let Some(r) = self.render.as_mut() {
                     // RTG always presents the native board texture. The CPU
                     // paints only a transparent UI layer, alpha-composited
@@ -5810,32 +6465,35 @@ impl ApplicationHandler for App {
                         self.bezel.is_on() && !self.ui.active() && self.rtg_present_dims.is_none();
                     let texture_scale = r.texture_scale;
                     let surface_size = r.surface_size;
-                    // Frames present from the worker unless this one carries
-                    // something only the main thread has: the RTG board's
-                    // texture upload, or the inspector's egui paint.
+                    // Inspector painting and output capture reclaim the GPU locally.
                     let threaded = r.present_worker.is_some()
-                        && !rtg_gpu
                         && inspector_ui.is_none()
                         && self.pending_output_screenshot.is_none();
-                    // The display draw samples the presentation buffer on
-                    // the GPU when nothing has to be composed over the
-                    // picture on the CPU: no UI, overlay, badge or tint,
-                    // and no pass that samples the composed texture.
-                    let picture_on_gpu = !rtg_gpu
-                        && !crt_active
-                        && !bezel_active
+                    // With no main-thread overlay the job can carry the source
+                    // picture. The scaler samples it directly for a plain draw;
+                    // passes needing composed rows build those on the worker.
+                    let separate_picture = !rtg_gpu
                         && !debug_layout
-                        && self.tint_lut.is_none()
-                        && self.rtg_present_dims.is_none()
                         && !self.ui.active()
                         && osd.is_none()
                         && guest_overlay.is_empty()
-                        && !recording
                         && !self.perf_overlay
                         && !self.drop_hover
-                        && self.present_width > 0
-                        && self.present_rows > 0
-                        && self.present_fb.len() >= self.present_rows * self.present_width;
+                        && picture_width > 0
+                        && picture_rows > 0
+                        && if native_display.is_some() {
+                            &self.native_fb
+                        } else {
+                            &self.present_fb
+                        }
+                        .len()
+                            >= picture_rows * picture_width;
+                    let picture_on_gpu = separate_picture
+                        && !crt_active
+                        && !bezel_active
+                        && self.tint_lut.is_none()
+                        && !recording;
+                    let worker_copy = separate_picture && threaded && !picture_on_gpu;
                     let frame_len =
                         texture_width(texture_scale) * texture_height(texture_scale) * 4;
                     'present: {
@@ -5887,9 +6545,8 @@ impl ApplicationHandler for App {
                             r.gpu = gpu_home;
                             break 'present;
                         };
-                        if picture_on_gpu {
-                            // The picture reaches the surface from its own
-                            // texture; the frame's display rows go unsampled.
+                        if picture_on_gpu || worker_copy {
+                            // The GPU side owns the picture for this frame.
                         } else if rtg_gpu {
                             // Leave the display transparent for the UI pass.
                             // Native RTG pixels never enter this lower-resolution
@@ -5899,9 +6556,13 @@ impl ApplicationHandler for App {
                             frame[..rows * stride].fill(0);
                         } else {
                             copy_window_present_frame(
-                                &self.present_fb,
-                                self.present_rows,
-                                self.present_width,
+                                if native_display.is_some() {
+                                    &self.native_fb
+                                } else {
+                                    &self.present_fb
+                                },
+                                picture_rows,
+                                picture_width,
                                 frame,
                                 texture_scale,
                                 self.overscan,
@@ -5910,13 +6571,14 @@ impl ApplicationHandler for App {
                                 // frame fills the buffer on its own terms, so
                                 // applying it here would show a sub-rect of the
                                 // board's screen.
-                                window_aperture_rows.filter(|_| self.rtg_present_dims.is_none()),
+                                picture_aperture_rows.filter(|_| self.rtg_present_dims.is_none()),
                                 // A drawn bezel shows the tube aperture. Keyed to
                                 // the style alone, not bezel_active: an open
                                 // overlay suspends the bezel *pass*, and the
                                 // picture must not jump between apertures when a
                                 // panel opens over it.
                                 self.bezel.is_on(),
+                                present_height(),
                             );
                             // The tint models the monitor on the Amiga's video
                             // output, so RTG board scanout stays untinted here
@@ -5939,7 +6601,7 @@ impl ApplicationHandler for App {
                         if let Some(panel) = &kbd_panel {
                             kbdpanel::draw(frame, panel, keyboard_panel_top(), texture_scale);
                         }
-                        if !super::status_bar_hidden() {
+                        if !super::status_bar_hidden() && !on_egui.bar {
                             // The bar lights its focus the way the
                             // surfaces light theirs, and knows when the
                             // marker is up on one of them instead.
@@ -5948,7 +6610,7 @@ impl ApplicationHandler for App {
                                 nav_bar_mix,
                                 nav_target.is_some(),
                             );
-                            draw_status_bar(frame, &view, texture_scale);
+                            draw_status_bar(&mut ui::FrameCanvas::new(frame, texture_scale), &view);
                             statusbar::set_nav_light(None, 0.0, false);
                         }
                         // The picture loses its corners to a front's aperture
@@ -6008,7 +6670,7 @@ impl ApplicationHandler for App {
                                 );
                             }
                         }
-                        if recording {
+                        if recording && !worker_copy {
                             // Painted into the presentation texture only, so
                             // the badge never appears in the recorded file.
                             let rect =
@@ -6051,6 +6713,13 @@ impl ApplicationHandler for App {
                             }
                         }
                         if let Some((text, warning)) = &osd {
+                            let text = osd_fitted_text(
+                                text,
+                                osd_short.as_deref(),
+                                texture_scale,
+                                corner,
+                                overlay_anchor,
+                            );
                             let rect = draw_osd(
                                 frame,
                                 text,
@@ -6077,14 +6746,21 @@ impl ApplicationHandler for App {
                             nav_is_open,
                             nav_bar_target.is_some(),
                         );
+                        ui::set_launcher_on_egui(on_egui.launcher);
+                        ui::set_menu_on_egui(on_egui.menu);
                         let mut scrims =
                             ui::draw(frame, texture_scale, &self.ui, ui_hover, ui_data.as_ref());
+                        ui::set_launcher_on_egui(false);
+                        ui::set_menu_on_egui(false);
                         ui::set_nav_light(None, 0.0, false, false);
                         // The drag hint sits on top of everything: the drop will
                         // land wherever the drag is released, panels or not. The
                         // launcher refuses drops, so no hint over it.
                         if self.drop_hover && !matches!(self.ui.panel, Some(Panel::Launcher(_))) {
-                            scrims += ui::draw_drop_hint(frame, texture_scale);
+                            scrims += match &drop_zones {
+                                Some(view) => ui::draw_drop_zones(frame, texture_scale, view),
+                                None => ui::draw_drop_hint(frame, texture_scale),
+                            };
                         }
                         if rtg_gpu && scrims > 0 {
                             rtg_ui.capture(
@@ -6120,8 +6796,9 @@ impl ApplicationHandler for App {
                             && self.last_diag_layout != Some(layout)
                         {
                             let autocrop = crate::video::autocrop();
+                            let glass = glass_draw_requested();
                             let per_axis = per_axis_scaling_requested();
-                            let mode = if !autocrop && !per_axis {
+                            let mode = if !autocrop && !glass {
                                 "off"
                             } else if self.rtg_present_dims.is_some() {
                                 "suspended(rtg)"
@@ -6131,6 +6808,10 @@ impl ApplicationHandler for App {
                                 "active(autocrop+per-axis)"
                             } else if per_axis {
                                 "active(per-axis)"
+                            } else if autocrop && glass {
+                                "active(autocrop+glass)"
+                            } else if glass {
+                                "active(glass)"
                             } else {
                                 "active(autocrop)"
                             };
@@ -6161,6 +6842,9 @@ impl ApplicationHandler for App {
                         );
                         let pass = if rtg_gpu {
                             PresentPass::Rtg {
+                                pixels: Arc::clone(&self.rtg_fb.native),
+                                dims: self.rtg_present_dims.unwrap(),
+                                generation: self.present_fb_generation,
                                 rect: layout.rtg_viewport(),
                                 integer_scaling: integer_scaling_requested(),
                                 ui: rtg_ui,
@@ -6184,7 +6868,13 @@ impl ApplicationHandler for App {
                                         }
                                     }),
                             );
-                            let crt_crop = (display_src.is_some() || debug_layout).then(|| {
+                            // A layout that draws less than the whole texture
+                            // canvas -- a sub-rect, or the display region at
+                            // the window's own rows -- maps through its rects.
+                            let crt_crop = (display_src.is_some()
+                                || debug_layout
+                                || layout.src_canvas.3 != window_present_height())
+                            .then(|| {
                                 (
                                     layout.display_dst,
                                     layout.src_canvas,
@@ -6209,6 +6899,7 @@ impl ApplicationHandler for App {
                                     present_height(),
                                     window_present_height(),
                                     texture_extent,
+                                    FB_WIDTH,
                                     scanlines,
                                 ),
                             };
@@ -6224,31 +6915,46 @@ impl ApplicationHandler for App {
                             PresentPass::Plain
                         };
                         let mut draws = layout.draws();
-                        let picture = picture_on_gpu.then(|| {
-                            let map = picture_map(
-                                self.present_rows,
-                                self.present_width,
-                                texture_scale,
-                                self.overscan,
-                                self.present_tv_centre,
-                                window_aperture_rows,
-                                self.bezel.is_on(),
-                            );
-                            if let Some(display) = draws.first_mut() {
-                                display.picture = Some(map);
+                        let picture = (picture_on_gpu || worker_copy).then(|| {
+                            if picture_on_gpu {
+                                let map = picture_map(
+                                    picture_rows,
+                                    picture_width,
+                                    texture_scale,
+                                    self.overscan,
+                                    self.present_tv_centre,
+                                    picture_aperture_rows,
+                                    self.bezel.is_on(),
+                                );
+                                if let Some(display) = draws.first_mut() {
+                                    display.picture = Some(map);
+                                }
                             }
                             let mut fb = match r.present_worker.as_mut() {
                                 Some(worker) if worker_frame.is_some() => worker.picture_buffer(),
                                 _ => std::mem::take(&mut self.picture_scratch),
                             };
                             fb.clear();
-                            fb.extend_from_slice(
-                                &self.present_fb[..self.present_rows * self.present_width],
-                            );
+                            let picture_fb = if native_display.is_some() {
+                                &self.native_fb
+                            } else {
+                                &self.present_fb
+                            };
+                            fb.extend_from_slice(&picture_fb[..picture_rows * picture_width]);
                             PictureFrame {
+                                copy: worker_copy.then(|| DisplayCopy {
+                                    scale: texture_scale,
+                                    display_rows: present_height(),
+                                    overscan: self.overscan,
+                                    centre: self.present_tv_centre,
+                                    aperture: picture_aperture_rows,
+                                    tube: self.bezel.is_on(),
+                                    tint: self.tint_lut.clone(),
+                                    badge: recording.then_some((corner, overlay_anchor)),
+                                }),
                                 fb,
-                                width: self.present_width as u32,
-                                rows: self.present_rows as u32,
+                                width: picture_width as u32,
+                                rows: picture_rows as u32,
                             }
                         });
                         let mut job = PresentJob {
@@ -6258,6 +6964,7 @@ impl ApplicationHandler for App {
                             draws,
                             pass,
                             picture,
+                            egui: egui_job.take().unwrap_or_default(),
                         };
                         match gpu_home.as_deref_mut() {
                             Some(gpu) => {
@@ -6265,8 +6972,11 @@ impl ApplicationHandler for App {
                                     move |device: &wgpu::Device,
                                           queue: &wgpu::Queue,
                                           encoder: &mut wgpu::CommandEncoder,
-                                          target: &wgpu::TextureView| {
-                                        ui.paint_prepared(device, queue, encoder, target)
+                                          target: &wgpu::TextureView,
+                                          capture: bool| {
+                                        if !capture {
+                                            ui.paint_prepared(device, queue, encoder, target)
+                                        }
                                     }
                                 });
                                 let after = paint.as_mut().map(|paint| paint as PresentAfter<'_>);
@@ -6282,12 +6992,6 @@ impl ApplicationHandler for App {
                                         )
                                     })
                                     .transpose();
-                                // The board frame goes up with the frame, once
-                                // the surface is acquired (see present_job).
-                                let rtg_frame = self
-                                    .rtg_present_dims
-                                    .filter(|_| rtg_gpu)
-                                    .map(|(w, h)| (self.rtg_fb.as_slice(), w, h));
                                 // A frame presented here can block the main
                                 // thread on vsync; the fastest-mode governor
                                 // must not mistake that for frontend load.
@@ -6296,19 +7000,13 @@ impl ApplicationHandler for App {
                                     Ok(capture) => present_job(
                                         gpu,
                                         Some(&window),
-                                        &job,
-                                        rtg_frame,
+                                        &mut job,
                                         after,
                                         capture.as_mut(),
                                     ),
-                                    Err(_) => present_job(
-                                        gpu,
-                                        Some(&window),
-                                        &job,
-                                        rtg_frame,
-                                        after,
-                                        None,
-                                    ),
+                                    Err(_) => {
+                                        present_job(gpu, Some(&window), &mut job, after, None)
+                                    }
                                 };
                                 self.emu.note_frontend_wait(present_started.elapsed());
                                 if let Err(e) = &result {
@@ -6344,6 +7042,11 @@ impl ApplicationHandler for App {
                             None => {
                                 if let Some(worker) = r.present_worker.as_mut() {
                                     if let Err(job) = worker.submit(job) {
+                                        // egui's texture updates are owed to
+                                        // the next frame that goes.
+                                        if let Some(overlay) = self.egui_overlay.as_mut() {
+                                            overlay.unsent(job.egui);
+                                        }
                                         if let Some(frame) = job.frame {
                                             worker.recycle(
                                                 frame,
@@ -6356,6 +7059,14 @@ impl ApplicationHandler for App {
                             }
                         }
                         r.gpu = gpu_home;
+                    }
+                }
+                // A frame that never went (no buffer free for it, nothing to
+                // compose into) owes egui's texture updates to the next one:
+                // later frames draw with what they upload.
+                if let Some(job) = egui_job.take() {
+                    if let Some(overlay) = self.egui_overlay.as_mut() {
+                        overlay.unsent(job);
                     }
                 }
                 if let Some(message) = screenshot_message {
@@ -6435,12 +7146,21 @@ impl ApplicationHandler for App {
         if self.render.is_none() {
             return;
         }
+        self.settle_fullscreen_request();
+        self.service_card_monitors(event_loop);
         let host_poll_started = Instant::now();
+        // Native Wayland drops arrive whole from the receiver's worker and
+        // are acted on one by one; winit's per-file events coalesce below.
+        self.take_wayland_drop_events();
         // Act on a completed drop before the OSD/control-flow computation
         // below, so a drop-raised OSD keeps the loop awake for its fade.
         if !self.pending_dropped_files.is_empty() {
             let files = std::mem::take(&mut self.pending_dropped_files);
-            self.handle_dropped_files(files);
+            let target = self
+                .pending_drop_target
+                .take()
+                .unwrap_or(DropTarget::Insert);
+            self.handle_dropped_files_at(files, target);
         }
         // A picker sheet that was dismissed is answered here, ahead of the
         // run state: what was waiting on it may power the machine on (a
@@ -6525,8 +7245,10 @@ impl ApplicationHandler for App {
         // or it would sit there until something else woke it.
         // So does a picker sheet: its answer is collected by this loop, and
         // with the machine held nothing else would wake it.
-        let writing_image =
-            self.image_job.is_some() || downloading || self.status_until.is_some() || picking;
+        let writing_image = self.collecting_background_work()
+            || downloading
+            || self.status_until.is_some()
+            || picking;
         // Likewise the caret: it has no event of its own either, and a panel
         // with a box open in it is otherwise perfectly still.
         let typing = self.blink_caret();
@@ -6624,11 +7346,11 @@ impl ApplicationHandler for App {
         // frame must be rendered, so warp's output frame-skip burst must not
         // apply there.
         let headless_capture = self.headless_capture_active();
-        // A completed run-ahead burst renders its future frame before the
-        // anchor is restored. Suppress the generic post-step render in that
-        // case or it would immediately replace the future image with the
-        // rewound anchor.
-        let mut runahead_presented = false;
+        // A completed run-ahead burst presents its future field before the
+        // anchor is restored (`Some(rendered)`). Suppress the generic
+        // post-step render in that case or it would immediately replace the
+        // future image with the rewound anchor's older field.
+        let mut runahead_presentation: Option<bool> = None;
         // Run one scheduler quantum. Rebuild the host framebuffer only
         // when Agnus has crossed into a new frame; the expensive renderer
         // reconstructs a completed hardware frame, not an instruction slice.
@@ -6644,9 +7366,9 @@ impl ApplicationHandler for App {
             // effective speed is the warp level times the refresh rate, host
             // CPU permitting. Real-time pacing and headless capture stay at one
             // frame per loop.
-            // Run-ahead retires one extra speculative frame per configured
-            // level on top of the presented frame: input sampled this pass
-            // lands up to that many frames earlier relative to what is on
+            // Run-ahead commits one field per pass and retires one extra
+            // speculative field per configured level: input sampled this
+            // pass lands that many fields earlier relative to what is on
             // screen. The committed anchor supplies audio and host output;
             // later frames are silent speculation, with only the last image
             // presented before the anchor snapshot restores machine state.
@@ -6662,116 +7384,7 @@ impl ApplicationHandler for App {
                     }
                 }
             } else {
-                // Host mouse motion held back by the per-frame limit goes
-                // in now that the frame may have moved on.
-                self.deliver_host_mouse_motion();
-                self.update_warp_input_yield();
-                let (total_frames, runahead, time_budget) = self.burst_frames(headless_capture);
-                let burst_start = Instant::now();
-                let mut frames_done = 0usize;
-                let mut anchor_end_seconds: Option<f64> = None;
-                let mut anchor_snapshot: Option<Vec<u8>> = None;
-                let mut burst_complete = true;
-                self.emu.set_runahead_phase(runahead > 0);
-                loop {
-                    let speculative = runahead > 0 && frames_done > 0;
-                    self.emu.set_runahead_speculative(speculative);
-                    #[cfg(feature = "control")]
-                    let step = self.control_step_frame();
-                    #[cfg(not(feature = "control"))]
-                    let step = self.emu.step_frame();
-                    if let Err(e) = step {
-                        error!("emulator step halted: {e:?}");
-                        self.cpu_halted = true;
-                        self.sync_live_audio_suspension();
-                        burst_complete = false;
-                        break;
-                    }
-                    #[cfg(feature = "control")]
-                    if !speculative {
-                        self.control_emit_events();
-                    }
-                    frames_done += 1;
-                    if runahead > 0 && frames_done == 1 {
-                        anchor_end_seconds = Some(self.emu.bus().emulated_seconds());
-                        match self.emu.runahead_snapshot() {
-                            Ok(blob) => anchor_snapshot = Some(blob),
-                            Err(e) => {
-                                warn!("run-ahead disabled: anchor snapshot failed: {e:?}");
-                                self.drop_run_ahead();
-                                burst_complete = false;
-                                break;
-                            }
-                        }
-                    }
-                    // Surface a CPU stop before any host gate can end this
-                    // burst. Otherwise a simultaneous warp transition defers the
-                    // pending stop until the next pass, which retires one extra
-                    // instruction before the debugger receives it.
-                    let stopped = self.surface_debug_stop();
-                    // Poll even when stopped so automatic warp ends at the same
-                    // load boundary and stays coherent with the paused target.
-                    if self.poll_warp_launch() || stopped {
-                        burst_complete = false;
-                        break;
-                    }
-                    // The warp-boot gate ends its warp the frame its
-                    // timestamp or storage-idle condition holds.
-                    if self.poll_warp_boot() {
-                        burst_complete = false;
-                        break;
-                    }
-                    // The guest's warpmode() through the uaelib trap starts or
-                    // ends its warp at the frame it was made. Committed frames
-                    // only: a flip on a speculative frame would abandon the
-                    // run-ahead anchor mid-burst.
-                    if !speculative && self.service_uaelib() {
-                        burst_complete = false;
-                        break;
-                    }
-                    // A remote run_until frame/cck target completes the
-                    // pending resume and pauses at its boundary.
-                    #[cfg(feature = "control")]
-                    if self.control_run_target_reached() {
-                        burst_complete = false;
-                        break;
-                    }
-                    if frames_done >= total_frames {
-                        break;
-                    }
-                    if let Some(budget) = time_budget {
-                        if burst_start.elapsed() >= budget {
-                            burst_complete = false;
-                            break;
-                        }
-                    }
-                }
-                self.emu.set_runahead_phase(false);
-                self.emu.set_runahead_speculative(false);
-                if runahead > 0 {
-                    let speculated = frames_done > 1;
-                    if burst_complete && speculated {
-                        // Rendering must finish while the future Bus is still
-                        // live. The worker otherwise races the restore and the
-                        // generic renderer below can present the anchor instead.
-                        runahead_presented = self.finish_render_for_current_frame();
-                        if !runahead_presented {
-                            error!("run-ahead disabled: speculative frame was not renderable");
-                            self.drop_run_ahead();
-                            burst_complete = false;
-                        }
-                    }
-                    self.restore_runahead_anchor(
-                        anchor_snapshot.as_deref(),
-                        burst_complete,
-                        speculated,
-                    );
-                    // Include snapshot, render, and restore cost in the same
-                    // display-period budget by pacing last against the anchor.
-                    if let Some(anchor_end) = anchor_end_seconds {
-                        self.emu.pace_runahead_burst(anchor_end);
-                    }
-                }
+                runahead_presentation = self.step_local_burst(headless_capture);
             }
             self.refresh_tool_windows_paced(event_loop);
             // A disk swapped by hand in a bridged bay is the one media change
@@ -6828,14 +7441,15 @@ impl ApplicationHandler for App {
         }
         // While powered off, leave the parked test screen in place; the
         // emulator is not advancing, so there is no new frame to show.
-        let mut rendered =
-            self.powered_on && (runahead_presented || self.render_emulated_frame_if_needed());
-        if self.recorder.is_some() && self.powered_on {
-            rendered |= self.finish_render_for_current_frame();
-        }
-        self.capture_recorder_output(rendered);
+        let rendered = self.powered_on
+            && match runahead_presentation {
+                Some(rendered) => rendered,
+                None => self.render_emulated_frame_if_needed(),
+            };
+        self.stop_failed_recording();
         self.capture_clip_frame(rendered);
         self.poll_clip_save();
+        self.poll_mp4_saves();
         // Skipping request_redraw for headless capture avoids the vsync gate so
         // the run advances as fast as the host allows; emulated state is
         // identical either way. (`headless_capture` was resolved above, before
@@ -6897,6 +7511,14 @@ impl ApplicationHandler for App {
                 std::thread::sleep(wait);
             }
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The data-device worker runs on winit's wl_display; stop it while
+        // that display is still connected (winit closes it when the loop
+        // returns, before the App is dropped). The egui states' clipboard
+        // handles then answer nothing.
+        self.wayland_data = None;
     }
 }
 
@@ -7361,6 +7983,7 @@ impl App {
         raw.emulation.rewind = Some(self.rewind_armed);
         raw.emulation.run_ahead_frames = Some(self.run_ahead_frames);
         raw.emulation.warp_speed = Some(self.warp_speed.label().to_ascii_lowercase());
+        raw.emulation.warp_input_yield = Some(self.warp_yields_to_input);
         raw.floppy.speed = Some(bus.floppy.speed_percent());
         raw.display.status_bar = Some(!crate::video::status_bar_hidden());
         raw.display.perf_overlay = Some(self.perf_overlay);
@@ -7369,6 +7992,8 @@ impl App {
             .filesys_board()
             .filter(|board| board.clipboard_fitted())
             .map(|board| board.clipboard_sharing());
+        raw.recording.video_format = Some(self.video_format.label().to_string());
+        raw.recording.clip_format = Some(self.clip_format.label().to_string());
         raw
     }
 
@@ -7423,11 +8048,9 @@ impl App {
         raw.display.tv_h_centre = Some(self.tv_centre.h);
         raw.display.tv_v_centre = Some(self.tv_centre.v);
         raw.display.overscan = Some(self.overscan.as_str().to_string());
-        raw.display.full_screen = Some(
-            self.render
-                .as_ref()
-                .is_some_and(|r| r.window.fullscreen().is_some()),
-        );
+        // The state asked for, not the one reported: straight after a
+        // toggle a Wayland window still reads the state it is leaving.
+        raw.display.full_screen = Some(self.window_fullscreen());
         raw.input.port1 = Some(self.emu.bus().input.device(0).label().to_string());
         raw.input.port2 = Some(self.emu.bus().input.device(1).label().to_string());
         raw.input.joystick = Some(self.joystick_input_mode.label().to_string());
@@ -7499,7 +8122,7 @@ impl App {
     ) -> bool {
         repeated_main_key_should_drop(
             &self.held_rawkeys,
-            code,
+            self.amiga_rawkey_for(code),
             state,
             repeat,
             self.ui_key_accepts_repeat(None, code),
@@ -7525,6 +8148,10 @@ impl App {
             UiControl::RemapClear(index) => self.input_map_clear(index),
             UiControl::RemapDefaults => self.input_map_defaults(),
             UiControl::RemapSave => self.input_map_save(),
+            UiControl::RemapKeysTab => self.input_map_show_amiga_keys(),
+            UiControl::RemapKeysPage(forward) => self.input_map_turn_page(forward),
+            UiControl::RemapKeyBind(index) => self.input_map_arm_amiga_key(index),
+            UiControl::RemapKeyReset(index) => self.input_map_reset_amiga_key(index),
             UiControl::PanelClose | UiControl::CalCancel => self.close_panel(),
             UiControl::PanelBody => {}
             UiControl::CalSkip => {
@@ -8021,6 +8648,11 @@ impl App {
                         .scroll_host_disks(delta, crate::video::ui::HOST_DISK_VISIBLE_ROWS);
                 }
             }
+            UiControl::LauncherBootScroll(delta) => {
+                if let Some(state) = self.launcher_state_mut() {
+                    state.setup.scroll_boot_order(delta);
+                }
+            }
             UiControl::LauncherHostDiskRefresh => {
                 if let Some(state) = self.launcher_state_mut() {
                     state.setup.refresh_host_disks();
@@ -8181,8 +8813,6 @@ impl App {
                     let model = state.setup.model();
                     state.setup = MachineSetup::default();
                     state.setup.select_model(model);
-                    // The defaults have no second boot page to stand on.
-                    state.tab = state.setup.settle_tab(state.tab);
                     state.setup.refresh_host_devices();
                     state.status = Some(StatusMessage::ok("Reset to defaults"));
                     // What is on the screen no longer came from the file
@@ -8248,19 +8878,24 @@ mod app_netplay;
 mod app_states;
 #[cfg(feature = "update-check")]
 mod app_update;
+use app_media::DropTarget;
 use app_nav::{cycle_hold_delay, PadNav};
 use native_dialog::{PickDir, PickRequest};
 mod adapter;
 mod app_panels;
 mod app_session;
 mod bezel;
+mod card_monitors;
 mod console;
 #[cfg(feature = "control")]
 mod control;
 mod crt_shader;
 #[cfg(feature = "coppersynth")]
 mod csynthpanel;
+mod drag_pointer;
 mod egui_debugger;
+mod egui_overlay;
+mod egui_paint;
 #[cfg(feature = "gdb")]
 mod gdb;
 mod host_input;
@@ -8269,6 +8904,8 @@ mod kbdpanel;
 mod macos_about;
 #[cfg(target_os = "macos")]
 mod macos_documents;
+mod monitor_panel;
+mod monitor_sounds;
 mod monitors;
 #[cfg(feature = "mt32")]
 mod mt32panel;
@@ -8277,6 +8914,7 @@ pub use monitors::print_monitors;
 mod output_capture;
 mod present;
 mod presenter;
+mod recording;
 mod rtg_texture;
 mod rtg_ui;
 mod scaler;
@@ -8285,6 +8923,7 @@ mod stickers;
 #[cfg(unix)]
 mod terminal;
 mod title;
+mod wayland_data;
 pub(super) use present::{scale_rect, texture_height, texture_width, Rect};
 pub(super) use statusbar::{draw_rect_bevel, fill_rect, fill_rect_blend};
 

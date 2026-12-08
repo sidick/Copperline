@@ -25,18 +25,23 @@ src/
                     #   copperline-ctl.rs: control-protocol client, MCP server, DAP adapter
                     #   copperline-import-uae.rs + import_uae/: UAE config importer
                     #   copperline-net-helper.rs: Linux bridge-networking helper
+                    #   flyerclip.rs: Video Flyer clip converter CLI (ctl-bin)
+                    #   flyer-convert.rs: Video Flyer clip batch converter (converter-bin)
   lib.rs            # library entry point shared by native and browser frontends
   config/           # TOML config + validation + machine profiles
-                    #   (mod.rs, raw.rs, validate.rs, resolve.rs, about.rs, tests.rs)
+                    #   (mod.rs, raw.rs, validate.rs, resolve.rs, about.rs,
+                    #    monitor.rs, window_title.rs, tests.rs)
   paths.rs          # host data directories (platform config dir, portable mode)
   pathconf.rs       # [paths]: output locations and media folders
   envcfg.rs         # cached COPPERLINE_* environment-variable snapshot
-  emulator.rs       # frame loop driving CPU, chipset, and host I/O
+  emulator.rs       # frame loop driving CPU, chipset, and host I/O (emulator/fastest.rs)
   warpboot.rs       # warp boot: run unpaced until a condition holds, then pace
   runprog.rs        # --run: boot straight into a host executable
   whdload.rs        # --whdload direct boot (package.rs, lha.rs: game packages)
   archive.rs        # shared LHA/ZIP output budgets and bounded streaming I/O
   gamelib/          # WHDLoad game library and OpenRetro database sync
+  http.rs           # shared blocking HTTP/TLS client for game-library and update-check
+  update.rs         # About-panel Check for updates (update-check feature)
   debugger.rs       # env-driven headless debugger
   waveform.rs       # trigger-based VCD chipset-signal capture (GTKWave)
   disasm.rs         # 68000 + Copper-list disassemblers
@@ -45,31 +50,34 @@ src/
   debuginfo/        # guest program debug information: hunk symbols, LINE hunks, DWARF, unwinding
   profile.rs        # profile.start capture and export (profile/: samples, lcov, reports)
   coverage.rs       # guest code-coverage histogram and coverage.bin sidecar
-  heatmap.rs        # memory heat map
+  heatmap.rs        # memory heatmap
   regcheck.rs       # custom-register access validator
   smc.rs            # self-modifying-code detector
-  blitviz.rs        # Frame Analyzer blitter visualisation helpers
+  diskfault.rs      # deterministic device-level block fault injection (disk.fault.*)
+  blitviz.rs        # Frame Analyzer blitter visualization helpers
   cdtrace.rs        # timestamped CD drive command trace
   customregs.rs     # custom-register reference table compiled from docs/reference
   amigaos.rs        # read-only exec.library structure walking for the debugger
                     #   (amigaos/: DOS ABI mirror, text dumps, ROM symbols)
-  uaelib.rs         # WinUAE-compatible uaelib trap at $F0FF60
-  cpu.rs            # m68k core wrapper and CPU-visible bus adapter
+  uaelib.rs         # WinUAE-compatible uaelib trap at $F0FF60 (uaelib/debug_port.rs)
+  cpu.rs            # m68k core wrapper and CPU-visible bus adapter (cpu/: jit.rs, ec030_acu.rs)
   cache.rs          # 68020/030/040 on-chip instruction/data cache model
   bus.rs            # shared RAM, ROM, chipset, CIA, RTC, and I/O state
   bus/              # size-split impl Bus continuations + the bus test suite
     custom_regs.rs  #   custom-chip register read/write dispatch
     dma_slots.rs    #   chip-bus slot arbitration + DMA scheduling
     ddf_line.rs     #   per-line DDF sequencer walk for slot planning
+    cia_irq.rs      #   CIA/Paula interrupt routing and edge latches
     collisions.rs   #   live (beam-timed) collision accumulation
     frame_capture.rs#   per-frame sprite/bitplane DMA + render capture
+    video_slot.rs   #   video-slot tap and genlock sync bridge
     wave.rs         #   waveform-capture signal sampling hooks
   memory.rs         # chip/slow RAM, ROM, extended ROM containers
   romsearch.rs      # locate the bundled AROS boot ROM and open CD32 FMV ROM
   romdb.rs          # Kickstart ROM identification by checksum
   romtags.rs        # cull ROM resident tags before Kickstart initializes them
   zorro.rs          # Zorro II/III autoconfig chain and boards
-  zorro_device.rs   # the functional-Zorro-board boundary (ZorroDevice trait)
+  zorro_device.rs   # the functional-Zorro-board boundary (ZorroDevice trait, zorro_device/state.rs)
   wasmboard.rs      # WASM plugin boards under wasmtime (wasm-boards feature)
   wasm_manifest.rs  # plugin manifest types shared with wasmtime-less builds
   floppy/           # timed disk DMA controller + disk image decoding
@@ -91,11 +99,12 @@ src/
   ide_zorro.rs      # lide.device-compatible Zorro II IDE boards
   a2091.rs          # A2091 SCSI controller board (DMAC + boot ROM)
   a4091.rs          # A4091 Zorro III SCSI-2 controller (NCR 53C710)
-  scsi.rs           # WD33C93A SBIC + SCSI-2 disk targets (scsi/cd.rs: CD-ROM target)
+  scsi.rs           # WD33C93A SBIC + SCSI-2 disk targets (scsi/: cd.rs, tape.rs)
   copperhf.rs       # virtual hardfile controller with ordered worker-thread I/O
   sdmac.rs          # A3000 Super DMAC fronting the WD33C93
   sf2000sd.rs       # SF2000 accelerator SD card controller (sdcard.rs: the card)
-  harddrive.rs      # shared hard-drive image backend (IDE + SCSI; harddrive/: CHD, sessions)
+  harddrive.rs      # shared hard-drive image backend (IDE + SCSI; harddrive/:
+                    #   chd.rs, vhd.rs, session.rs, mechanics.rs, profiles.rs)
   blockdev/         # physical host disks standing in for hard-drive images
   dirfs.rs          # host directory -> in-memory FFS/OFS partition image
   filesys.rs        # host directories mounted live as AmigaDOS volumes
@@ -107,6 +116,10 @@ src/
   picasso2.rs       # Picasso II/II+ RTG boards (picasso2/: CL-GD5426/5428 core)
   graffity.rs       # Graffity RTG boards (Zorro II and III)
   z3660.rs          # Z3660 RTG board
+  videoslot.rs      # video-slot device trait (VideoSlotDevice)
+  toaster/          # Video Toaster 4000 video-slot card (switcher, DVE, compositor, media)
+  flyer/            # NewTek Video Flyer Zorro board (dual-bus SCSI, clip playback, mailbox)
+  flyer_convert.rs  # Video Flyer clip import/export shared by flyerclip and MCP
   toccata.rs        # Toccata sound board (toccata/: AD1848 codec)
   mhi.rs            # MHI MPEG audio decoder board
   cartridge.rs      # freezer cartridge (HRTMon), entered by NMI
@@ -122,22 +135,28 @@ src/
   csynth/           # Coppersynth General MIDI synthesizer as a MIDI output
   parallel.rs       # Centronics parallel-port peripheral boundary
   sampler.rs        # parallel-port audio sampler
-  audio/            # AudioSink outputs, source/stem mux, resamplers, MPEG frame parsing
+  audio/            # AudioSink outputs, source/stem mux, resamplers, MPEG frame parsing, host fx
   priority.rs       # opt-in realtime-like thread scheduling (pacer + audio)
   gamepad.rs        # gilrs input: database layout + calibration override
-  keymap.rs         # host-keyboard to game-port controller mapping
+  keymap.rs         # host-keyboard mapping: Amiga-key remap and controller bindings
   pointer.rs        # absolute pointer positioning by mouse-motion servo
   typing.rs         # host text to Amiga keystrokes (--type-after)
   screenshot.rs     # PNG export helpers
   expect.rs         # --expect-screenshot comparisons
   gifclip.rs        # animated GIF clip export
   recorder.rs       # video+audio capture (ZMBV/PCM AVI writer)
+  recorder/mp4.rs   # MP4 (H.264/AAC) made from that AVI by the host's ffmpeg
+  ffmpeg.rs         # finding the host's ffmpeg
   inputrec.rs       # live-input recording to the scripted-input format
   inputsched.rs     # deterministic input replay for reverse debugging
+  bytes_serde.rs    # bulk-slice byte serialization for large RAM/VRAM buffers
+  hash.rs           # shared FNV-1a and digest helpers
+  hostbind.rs       # process-wide tracker of host resources opened by config/state
   savestate.rs      # whole-machine snapshot/restore (savestate/: chunked file format)
   uss.rs            # WinUAE ASF/USS state import
   timetravel.rs     # reverse-debugging snapshot ring + replay
   netplay/          # GGPO-style netplay for two to four players
+  terminal/         # interactive --terminal frontend (Kitty graphics + keyboard protocols)
   verdict.rs        # the process exit status of a session
   crashlog.rs       # persistent crash reports from the panic hook
   winconsole.rs     # detects desktop launches and closes their console (Windows)
@@ -162,13 +181,15 @@ src/
     window.rs       # winit ApplicationHandler, render and present workers, window surface
     window/         # size-split App impl blocks + window submodules + its test suite:
                     #   app_*.rs (input, menus, session, display, panels, media,
-                    #   launcher, debugger, nav, netplay, states), present.rs,
-                    #   presenter.rs and scaler.rs (presentation), crt_shader.rs,
-                    #   bezel.rs, stickers.rs, rtg_texture.rs (GPU passes),
-                    #   egui_debugger.rs + egui_debugger/ (debugger workspace),
-                    #   console.rs, control.rs + gdb.rs (windowed CCP/GDB drains),
-                    #   statusbar.rs, host_input.rs, kbdpanel.rs, mt32panel.rs,
-                    #   csynthpanel.rs, native_dialog.rs, tests.rs
+                    #   launcher, debugger, nav, netplay, states, update), present.rs,
+                    #   presenter.rs, adapter.rs, scaler.rs, output_capture.rs, title.rs,
+                    #   crt_shader.rs, bezel.rs, stickers.rs, rtg_texture.rs, rtg_ui.rs,
+                    #   shaders/ (WGSL passes), card_monitors.rs, monitors.rs,
+                    #   monitor_panel.rs, monitor_sounds.rs, egui_debugger.rs +
+                    #   egui_debugger/ (Debug workspace), console.rs, control.rs + gdb.rs
+                    #   (windowed CCP/GDB drains), terminal.rs, statusbar.rs, host_input.rs,
+                    #   kbdpanel.rs, mt32panel.rs, csynthpanel.rs, macos_about.rs,
+                    #   macos_documents.rs, native_dialog.rs, tests.rs
     ui.rs           # pop-up menu, status-bar widgets, and overlay panels
     ui/             # configuration screen rows/library/dialogs, Load State browser
     menu.rs         # the pop-up menu's shape and actions
@@ -178,12 +199,13 @@ src/
     launcher.rs     # machine-configuration (launcher) editable model
     launcher/       # field metadata, value edits and config conversion
     font.rs         # 8x8 overlay font
-crates/copperline-web/      # standalone wasm-bindgen browser frontend (WebEmu + page glue)
-crates/copperline-libretro/ # standalone libretro C ABI frontend
-crates/copperline-player/   # standalone single-game player (player kit, see guide/publishing.md)
-crates/cputest-runner/      # WinUAE cputest instruction-suite runner for the m68k core
-crates/hostsocket-plugin/   # the bundled HostSocket board's WASM module
-crates/zz9k-plugin/         # the bundled zz9k board's WASM module
+crates/copperline-web/      # workspace member: wasm-bindgen browser frontend (WebEmu + page glue)
+crates/copperline-libretro/ # workspace member: libretro C ABI frontend
+crates/copperline-player/   # workspace member: single-game player (player kit, see guide/publishing.md)
+crates/flyerclip/           # path-dep library: VTASC/Video Flyer clip codec + FORMAT.md
+crates/cputest-runner/      # standalone crate: WinUAE cputest instruction-suite runner for m68k
+crates/hostsocket-plugin/   # standalone crate: bundled HostSocket board's WASM module
+crates/zz9k-plugin/         # standalone crate: bundled zz9k board's WASM module
 tests/              # self-contained integration tests and ignored local-asset tests
 timing-test/        # bootable cross-emulator timing-measurement disk + golden probes
 ```
@@ -316,7 +338,10 @@ The flow of a frame:
    The chip bus is arbitrated per colour clock, so a CPU chip-RAM access
    that loses arbitration genuinely waits ([](timing)).
 3. When the CPU sits in `STOP`, the loop fast-forwards device time to the
-   next event (timer underflow, raised interrupt) instead of spinning.
+   next event (timer underflow, raised interrupt) instead of spinning. A
+   CPU polling a flag in fast RAM or its caches, in a loop proven to repeat
+   exactly, has that loop's turns retired the same way up to the same event
+   ([](cpu.md#skipping-wait-loops)).
 4. Render-relevant register writes (by Copper or CPU) are recorded as
    beam-position events. At the frame boundary, the bus turns the completed
    frame's events, chip-RAM snapshot, display geometry, and Agnus blanking
@@ -328,14 +353,15 @@ The flow of a frame:
    `copperline-render` worker while the main thread advances the next frame.
    The worker paints into a CPU framebuffer, owns the deinterlacer history,
    and returns a presentation buffer tagged with the emulated frame. The
-   main thread composes the window image (picture, status bar, panels,
-   overlays) and hands it to the `copperline-present` worker, which uploads
-   it, runs the GPU passes and presents. The main thread reclaims the GPU
-   side for surface changes and for frames only it can draw (the RTG
-   texture, the egui debugger), and winit window operations stay on it
+   main thread supplies chrome and overlay state to `copperline-present`.
+   That worker handles ordinary chipset and RTG presentation, including
+   composing unobstructed CRT, bezel and tinted pictures. The main thread
+   reclaims the GPU for surface changes, debugger painting and output
+   screenshots. Winit window operations stay on the main thread
    ([](video.md)).
-6. For screenshots, frame dumps, video recording, debugger stepping, and
-   run-to-PC commands, the window code waits for the worker result for the
+6. A recording pairs mixer samples with completed render results and sends
+   them to a bounded encoder queue. For screenshots, frame dumps, debugger
+   stepping, and run-to-PC commands, the window code waits for the worker result for the
    exact emulated frame being captured or inspected. For normal interactive
    display, one frame of presentation latency is allowed.
 7. For the interactive window the loop sleeps to pace emulated time to
@@ -357,7 +383,7 @@ measure GPU completion or display scanout.
 Every texture upload for a frame (the picture the scaler samples, the RTG
 board frame and its UI atlas) runs inside that draw callback, after the
 surface has been acquired. A wgpu queue write is staged until the next
-submit, and a skipped present has none: macOS reports a covered, minimised
+submit, and a skipped present has none: macOS reports a covered, minimized
 or other-Space window as occluded, and pixels returns that as `Ok(())`
 without submitting. Uploading before the acquire left one staged copy of
 the frame behind for every frame the window stayed hidden, so an RTG
@@ -383,8 +409,9 @@ latency-critical and can optionally be given above-normal scheduling priority
 `Bus` (`src/bus.rs`) owns all shared machine state: chip/slow/fast RAM and
 ROM (`Memory`), both CIAs, the RTC, all custom-chip state (Agnus, Copper,
 blitter, Paula, Denise), the floppy controller, the Zorro chain, and the
-optional Gayle, Akiko, and CDTV subsystems. Everything routes through it;
-there is exactly one owner for every register.
+optional Gayle, PCMCIA, Fat Gary/Ramsey/Super DMAC/A4000 IDE, Akiko, CDTV,
+uaelib, freezer cartridge, and video-slot subsystems. Everything routes
+through it; there is exactly one owner for every register.
 
 The CPU-visible memory map:
 
@@ -392,7 +419,7 @@ The CPU-visible memory map:
 |---|---|
 | `$000000` - chip top | Chip RAM (256K-2M; ROM overlaid at `$0` after reset until CIA-A releases /OVL) |
 | `$200000` - | Zorro II space (fast RAM autoconfig boards) |
-| `$A00000` / `$BFxxxx` | CIA-A (odd bytes, /LDS) and CIA-B (even bytes, /UDS) |
+| `$BFE001` / `$BFD000` | CIA-A (odd bytes, /LDS) and CIA-B (even bytes, /UDS); mirrored through `$A00000`-`$BFFFFF` on the Gary boards |
 | `$B80000` | Akiko (CD32 only) |
 | `$C00000` | Slow ("ranger") RAM, up to 512K |
 | `$DA0000` / `$DE1000` | Gayle IDE task file / Gayle ID and status (A600/A1200) |
@@ -402,7 +429,7 @@ The CPU-visible memory map:
 | `$DFF000` | Custom-chip register window |
 | `$E80000` | Zorro autoconfig window (on a CDTV the DMAC is first in the chain) |
 | `$E00000` / `$F00000` | Extended ROM (CD32 / CDTV) |
-| `$F80000` | Kickstart ROM (512 KiB) |
+| `$F80000` | Kickstart ROM (512 KiB); mirrored at `$E00000` by Gary and Gayle, and at `$A80000`-`$B7FFFF` by Gayle |
 | `$40000000`+ | Zorro III space (32-bit CPUs) |
 
 MMIO stubs cover every "gap" region DiagROM probes during fast-RAM
@@ -416,8 +443,57 @@ nothing else answers: the ranger space above the fitted slow RAM in
 slow-RAM sizing depends on this: exec probes each 256K step by writing
 INTENA at `$xxF09A` and reading INTENAR at `$xxF01C`, extending RAM until
 the mirror answers -- on a floating bus KS 1.2 sizes RAM into unmapped
-space and dies on a yellow screen. Machines with a Gayle or Fat
-Gary/Ramsey decode the space properly and have no mirror.
+space and dies on a yellow screen. Gayle does not select these aliases.
+Fat Gary selects the custom chips at `$C00000–$CFFFFF` and
+`$DFC000–$DFFFFF`. Its separate interrupt-enable latch occupies the four
+4 KiB pages immediately below the latter window. Whichever part selects
+them, the chips receive only the register address lines RGA8-RGA1, so the
+register bank repeats every `$200` inside a selected page: `$DFF200` is
+`$DFF000` again.
+
+Gary asserts /VPA for all of `$A00000`-`$BFFFFF` and takes the two CIA chip
+selects straight from address lines: CIA-A wherever A12 is low, CIA-B
+wherever A13 is low, both where both are, neither where both are high
+(A2000 PALEN equation `/VPA = /AS*A23*/A22*A21`). `$BFE001` and `$BFD000`
+are the addresses that select exactly one chip. CIA-A is wired to D7-D0 and
+CIA-B to D15-D8, and on these boards every cycle in the range keeps those
+lanes: a word cycle reads CIA-B in its high byte and CIA-A in its low one
+and writes each chip from its own byte; a lane no selected chip drives
+floats, and a byte read of that lane reaches no chip, so it has none of a
+register read's side effects; a byte write is on both halves of the 68000
+data bus and reaches every selected chip. With neither chip selected the
+E-clock cycle still runs. A long access is two such word cycles. Gayle and
+Fat Gary decode the two 4 KiB pages `$BFE000` and `$BFD000` and nothing
+else; their cycles are not yet split by lane.
+
+While OVL is asserted, Gary and Gayle select ROM throughout the low 2 MiB
+(Gary specification 2.1.3, Gayle specification 2.0). The 512 KiB ROM
+repeats four times, and writes leave the underlying chip RAM intact. On Fat
+Gary the overlay ends at `$07FFFF`. Gary takes OVL from CIA-A PA0, so a
+program can assert it again. Gayle keeps it in an internal latch that reset
+sets and the first write to any CIA-A register clears; nothing but reset
+sets it again. (The Gayle specification names CIA1 at `$BFD000` as the chip
+whose write clears the latch. Kickstart 2 and 3 open with `CLR.B $BFE001`
+while the port is still all inputs and write nothing to `$BFD000` before
+they need chip RAM at zero, so the latch has to follow CIA-A.) The first
+A2000 boards used discrete PALs whose /ROMEN equation selects the ROM in
+the first and last 512 KiB of the bank and nothing in between; no profile
+models that board. The A1000 has its own boot ROM and writable control
+store.
+
+The same decoders mirror the Kickstart ROM above the expansion space.
+Gary selects it at `$E00000`-`$E7FFFF` as well as `$F80000`, and Gayle at
+`$E00000`-`$E7FFFF` and `$A80000`-`$B7FFFF`. A second ROM fitted at
+`$E00000` takes the place of the mirror there. The A1000, the CDTV and the
+Fat Gary boards have no mirror.
+
+The `A2000` profile fits the B2000 Rev 6.x motherboard, with an 8372A
+Agnus, OCS Denise, 1 MiB of chip RAM, an MSM6242 clock and the DIP Buster.
+Its Gary supplies the small-box decode above. The five Buster request
+lines follow physical slot order. The A3000 and A4000 have a Super Buster
+bridging their local and expansion buses. CIA-A TOD takes VSYNC and the
+A2000 CPU and ISA slots have no independently emulated card. See
+[Buster and Super Buster](timing.md#buster-and-super-buster).
 
 A CPU read of an address no region claims floats to the last value the
 chip data bus carried (`Bus.data_bus`), as on real Agnus-arbitrated
@@ -570,12 +646,12 @@ replaced atomically; automatic paths are owned by the server and removed
 when it drops. See the [control protocol](../debugger/control.md).
 
 `WasmRuntime::instantiate` installs a Wasmtime `StoreLimits` limiter before
-instantiating each plugin. Its one memory (64 MiB) and one table (65,536
+instantiating each plugin. Its one memory (320 MiB) and one table (65,536
 elements) limits also cover reset-created stores and host-initiated memory
 growth on restore. The limiter is host state, so this adds no serialized
 field or save-state format version. See [WASM boards](../zorro.md#wasm-plugin-boards).
 
-## envcfg: environment variables are start-up settings
+## envcfg: environment variables are startup settings
 
 All `COPPERLINE_*` knobs are read through `src/envcfg.rs`, which snapshots
 the entire environment once into a static map on first access. Hot paths
@@ -587,7 +663,7 @@ Three consequences for contributors:
 
 - Never call `std::env::var*` for a `COPPERLINE_*` knob -- use
   `envcfg::flag` / `envcfg::var`.
-- Values cannot change at runtime; every knob is a start-up setting.
+- Values cannot change at runtime; every knob is a startup setting.
 - On genuinely hot paths (per pixel, per colour clock, per device tick),
   even `envcfg::flag`/`envcfg::var` are too expensive: each call hashes the
   variable name to probe the snapshot map. Cache the value once through a

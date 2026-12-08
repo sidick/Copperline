@@ -197,7 +197,7 @@ fn mfm_encode_decode_round_trip_sector_data() -> Result<()> {
     for (i, b) in adf.iter_mut().take(BYTES_PER_SECTOR).enumerate() {
         *b = i as u8;
     }
-    let words = encode_adf_track(0, &adf);
+    let words = encode_adf_track(0, &adf).expect("track inside the image");
     let decoded = decode_track_write(0, &words, SECTORS_PER_TRACK)?;
     let sector0 = decoded.iter().find(|(sector, _)| *sector == 0).unwrap();
     assert_eq!(&sector0.1[..], &adf[0..BYTES_PER_SECTOR]);
@@ -226,13 +226,13 @@ fn high_density_adf_loads_and_round_trips_22_sector_tracks() -> Result<()> {
     ctrl.insert_memory_disk_image_bytes(0, adf.clone(), "hd.adf".into(), true)?;
     assert!(ctrl.disk_inserted(0));
 
-    let words = encode_adf_track(0, &adf);
+    let words = encode_adf_track(0, &adf).expect("track inside the image");
     let decoded = decode_hd_track(0, &words)?;
     assert_eq!(decoded.len(), HD_SECTORS_PER_TRACK);
     let sector21 = decoded.iter().find(|(sector, _)| *sector == 21).unwrap();
     assert_eq!(&sector21.1[..4], b"HD21");
 
-    let words = encode_adf_track(last_track, &adf);
+    let words = encode_adf_track(last_track, &adf).expect("track inside the image");
     let decoded = decode_hd_track(last_track, &words)?;
     assert_eq!(decoded.len(), HD_SECTORS_PER_TRACK);
     let sector21 = decoded.iter().find(|(sector, _)| *sector == 21).unwrap();
@@ -313,6 +313,272 @@ fn gzip_floppy_limit_covers_the_whole_multi_member_stream() -> Result<()> {
         .unwrap_err()
         .to_string()
         .contains("exceeds"));
+    Ok(())
+}
+
+/// A ZIP local file header for one entry of `ADF_SIZE` bytes, with the
+/// given compression method, CRC-32 and name / extra-field lengths. The
+/// name and extra field themselves are not appended.
+fn zip_local_header(compression: u16, crc: u32, name_len: u16, extra_len: u16) -> Vec<u8> {
+    let mut header = Vec::with_capacity(30);
+    header.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]); // signature
+    header.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    header.extend_from_slice(&0u16.to_le_bytes()); // flags
+    header.extend_from_slice(&compression.to_le_bytes());
+    header.extend_from_slice(&[0; 4]); // mod time, mod date
+    header.extend_from_slice(&crc.to_le_bytes());
+    header.extend_from_slice(&(ADF_SIZE as u32).to_le_bytes()); // compressed
+    header.extend_from_slice(&(ADF_SIZE as u32).to_le_bytes()); // uncompressed
+    header.extend_from_slice(&name_len.to_le_bytes());
+    header.extend_from_slice(&extra_len.to_le_bytes());
+    header
+}
+
+#[test]
+fn zip_floppy_header_lengths_sum_past_u16_without_overflow() {
+    // The data offset is 30 + name length + extra length; with both 16-bit
+    // fields at their maximum the sum needs more than 16 bits. The archive
+    // ends at the header, so the read must fail cleanly rather than panic
+    // on the addition.
+    let packed = zip_local_header(0, 0, u16::MAX, u16::MAX);
+    let err = decode_zip_floppy_image(&packed, GZIP_IMAGE_LIMIT).unwrap_err();
+    assert!(format!("{err:#}").contains("unarchiving zipped floppy image"));
+}
+
+#[test]
+fn zip_floppy_skips_the_name_and_extra_field_to_reach_stored_data() -> Result<()> {
+    let adf: Vec<u8> = (0..ADF_SIZE).map(|i| (i * 7) as u8).collect();
+    let mut crc = flate2::Crc::new();
+    crc.update(&adf);
+    let name = b"disk.adf";
+    let extra = [0xAA; 9];
+    let mut packed = zip_local_header(0, crc.sum(), name.len() as u16, extra.len() as u16);
+    packed.extend_from_slice(name);
+    packed.extend_from_slice(&extra);
+    packed.extend_from_slice(&adf);
+    assert_eq!(decode_zip_floppy_image(&packed, GZIP_IMAGE_LIMIT)?, adf);
+    Ok(())
+}
+
+/// How a streamed ZIP entry's data descriptor is laid out.
+#[derive(Clone, Copy)]
+struct ZipDescriptor {
+    /// The optional `PK\x07\x08` signature in front.
+    signature: bool,
+    /// Zip64: eight-byte sizes, as an archiver writes when it cannot know
+    /// in advance that the entry is small (`zip` reading from a pipe).
+    zip64: bool,
+    crc: u32,
+    /// Added to the compressed and uncompressed sizes it states.
+    packed_skew: i64,
+    unpacked_skew: i64,
+}
+
+/// One entry as a streaming archiver writes it (macOS Finder's Compress,
+/// `zip` writing to or reading from a pipe): general-purpose flag bit 3
+/// set, the CRC and sizes zero in the local header and given in a data
+/// descriptor after the data instead.
+fn zip_with_data_descriptor(adf: &[u8], method: u16, descriptor: ZipDescriptor) -> Vec<u8> {
+    let mut packed = zip_local_header(method, 0, 8, 0);
+    packed[6..8].copy_from_slice(&0x0008u16.to_le_bytes());
+    packed[18..26].fill(0); // compressed and uncompressed size
+    packed.extend_from_slice(b"disk.adf");
+    let data = if method == 8 {
+        let mut deflater =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        deflater.write_all(adf).unwrap();
+        deflater.finish().unwrap()
+    } else {
+        adf.to_vec()
+    };
+    packed.extend_from_slice(&data);
+    if descriptor.signature {
+        packed.extend_from_slice(&[0x50, 0x4b, 0x07, 0x08]);
+    }
+    packed.extend_from_slice(&descriptor.crc.to_le_bytes());
+    for size in [
+        data.len() as i64 + descriptor.packed_skew,
+        adf.len() as i64 + descriptor.unpacked_skew,
+    ] {
+        if descriptor.zip64 {
+            packed.extend_from_slice(&(size as u64).to_le_bytes());
+        } else {
+            packed.extend_from_slice(&(size as u32).to_le_bytes());
+        }
+    }
+    packed
+}
+
+/// A signed, 32-bit data descriptor that states `data` correctly.
+fn zip_descriptor_for(data: &[u8]) -> ZipDescriptor {
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    ZipDescriptor {
+        signature: true,
+        zip64: false,
+        crc: crc.sum(),
+        packed_skew: 0,
+        unpacked_skew: 0,
+    }
+}
+
+#[test]
+fn zip_floppy_with_a_data_descriptor_decodes_and_is_still_checked() -> Result<()> {
+    // Double and high density: the header of a streamed entry has no size,
+    // so the entry's data is what says which of the two it is.
+    for size in [ADF_SIZE, HD_ADF_SIZE] {
+        let adf: Vec<u8> = (0..size).map(|i| (i * 13 / 512) as u8).collect();
+        let good = zip_descriptor_for(&adf);
+        // Deflated and stored, with and without the signature, with 32-bit
+        // and with zip64 sizes.
+        for method in [8, 0] {
+            for signature in [true, false] {
+                for zip64 in [false, true] {
+                    let descriptor = ZipDescriptor {
+                        signature,
+                        zip64,
+                        ..good
+                    };
+                    let packed = zip_with_data_descriptor(&adf, method, descriptor);
+                    assert!(
+                        decode_zip_floppy_image(&packed, GZIP_IMAGE_LIMIT)? == adf,
+                        "size {size} method {method} signature {signature} zip64 {zip64}"
+                    );
+                }
+            }
+        }
+        let refused = |method: u16, descriptor: ZipDescriptor| {
+            let packed = zip_with_data_descriptor(&adf, method, descriptor);
+            format!(
+                "{:#}",
+                decode_zip_floppy_image(&packed, GZIP_IMAGE_LIMIT).unwrap_err()
+            )
+        };
+        for method in [8, 0] {
+            // The descriptor's CRC is checked like a header's.
+            let err = refused(
+                method,
+                ZipDescriptor {
+                    crc: !good.crc,
+                    ..good
+                },
+            );
+            assert!(err.contains("checksum error"), "size {size}: {err}");
+            // So are its sizes, against what the entry's data turned out
+            // to be.
+            for (packed_skew, unpacked_skew) in [(0, -1), (0, 1), (1, 0), (-1, 0)] {
+                for zip64 in [false, true] {
+                    let err = refused(
+                        method,
+                        ZipDescriptor {
+                            zip64,
+                            packed_skew,
+                            unpacked_skew,
+                            ..good
+                        },
+                    );
+                    assert!(err.contains("data descriptor"), "size {size}: {err}");
+                }
+            }
+            // A descriptor cut short is not a descriptor.
+            let mut packed = zip_with_data_descriptor(&adf, method, good);
+            packed.truncate(packed.len() - 5);
+            let err = format!(
+                "{:#}",
+                decode_zip_floppy_image(&packed, GZIP_IMAGE_LIMIT).unwrap_err()
+            );
+            assert!(err.contains("data descriptor"), "size {size}: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zip_floppy_with_a_data_descriptor_must_hold_one_adf() {
+    // Shorter than a double-density image, between the two densities, and
+    // one byte past either: none of them is a disk, however well the
+    // descriptor describes it.
+    for size in [
+        4096,
+        ADF_SIZE - 1,
+        ADF_SIZE + 1,
+        ADF_SIZE + 512,
+        HD_ADF_SIZE - 1,
+        HD_ADF_SIZE + 1,
+    ] {
+        let data = vec![0x5A; size];
+        let good = zip_descriptor_for(&data);
+        let deflated = zip_with_data_descriptor(&data, 8, good);
+        let err = format!(
+            "{:#}",
+            decode_zip_floppy_image(&deflated, GZIP_IMAGE_LIMIT).unwrap_err()
+        );
+        assert!(
+            err.contains("invalid ADF file size in ZIP archive"),
+            "size {size}: {err}"
+        );
+        // Stored data has no end to measure, so the descriptor is simply
+        // not where one for a disk would be.
+        let stored = zip_with_data_descriptor(&data, 0, good);
+        let err = format!(
+            "{:#}",
+            decode_zip_floppy_image(&stored, GZIP_IMAGE_LIMIT).unwrap_err()
+        );
+        assert!(err.contains("data descriptor"), "size {size}: {err}");
+    }
+}
+
+#[test]
+fn zip_floppy_with_a_data_descriptor_is_bounded_by_the_expansion_limit() -> Result<()> {
+    for size in [ADF_SIZE, HD_ADF_SIZE] {
+        let adf = vec![0xA5; size];
+        let good = zip_descriptor_for(&adf);
+        for method in [8, 0] {
+            let packed = zip_with_data_descriptor(&adf, method, good);
+            assert!(
+                decode_zip_floppy_image(&packed, size)? == adf,
+                "size {size} method {method}"
+            );
+            // A high-density image is refused by a limit that admits
+            // only a double-density one, as well as by one a byte short.
+            for limit in [size - 1, ADF_SIZE - 1, 0] {
+                let err = format!("{:#}", decode_zip_floppy_image(&packed, limit).unwrap_err());
+                assert!(
+                    err.contains(&format!("expanded floppy image exceeds {limit} bytes")),
+                    "size {size} method {method} limit {limit}: {err}"
+                );
+            }
+        }
+    }
+    let hd = vec![0xA5; HD_ADF_SIZE];
+    for method in [8, 0] {
+        let packed = zip_with_data_descriptor(&hd, method, zip_descriptor_for(&hd));
+        let err = format!(
+            "{:#}",
+            decode_zip_floppy_image(&packed, ADF_SIZE).unwrap_err()
+        );
+        assert!(err.contains("exceeds"), "method {method}: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_zip_floppy_is_not_cut_short_at_bytes_that_read_as_a_descriptor() -> Result<()> {
+    // A stored high-density image whose bytes at the double-density
+    // boundary read as a data descriptor for a double-density entry. The
+    // CRC those bytes give is not that of the image's first half, so the
+    // entry is still the high-density image its real descriptor describes.
+    let mut adf: Vec<u8> = (0..HD_ADF_SIZE).map(|i| (i / 512) as u8).collect();
+    let mut decoy = vec![0x50, 0x4b, 0x07, 0x08];
+    decoy.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    decoy.extend_from_slice(&(ADF_SIZE as u32).to_le_bytes());
+    decoy.extend_from_slice(&(ADF_SIZE as u32).to_le_bytes());
+    adf[ADF_SIZE..ADF_SIZE + decoy.len()].copy_from_slice(&decoy);
+    let packed = zip_with_data_descriptor(&adf, 0, zip_descriptor_for(&adf));
+    assert!(decode_zip_floppy_image(&packed, GZIP_IMAGE_LIMIT)? == adf);
+    // Under a limit that rules the high-density reading out, the entry
+    // is refused rather than read as the double-density image it is not.
+    assert!(decode_zip_floppy_image(&packed, ADF_SIZE).is_err());
     Ok(())
 }
 
@@ -796,6 +1062,53 @@ fn activity_led_follows_selected_drive_and_motor_line() {
 }
 
 #[test]
+fn drive_leds_follow_each_motor_latch_through_deselect() {
+    let mut ctrl = FloppyController::default();
+    ctrl.set_connected_drives([true, true, false, true]);
+    assert_eq!(ctrl.drive_activity_leds(), [false; 4]);
+
+    // Latch DF0's motor on, then deselect it with MTR still low: the
+    // latch holds, so the LED stays lit with no drive selected.
+    ctrl.write_prb(!CIAB_DSKSEL0 & !CIAB_DSKMOTOR);
+    ctrl.write_prb(!CIAB_DSKMOTOR);
+    assert_eq!(ctrl.drive_activity_leds(), [true, false, false, false]);
+    assert!(ctrl.activity_led_on());
+    assert!(!ctrl.selected_drive_spinning());
+
+    // Restoring MTR high while nothing is selected changes no latch.
+    ctrl.write_prb(0xFF);
+    assert_eq!(ctrl.drive_activity_leds(), [true, false, false, false]);
+
+    // Start DF1 as well: both LEDs burn together, as in a DF0-to-DF1 copy.
+    ctrl.write_prb(!CIAB_DSKMOTOR);
+    ctrl.write_prb(!CIAB_DSKSEL_MASKS[1] & !CIAB_DSKMOTOR);
+    assert_eq!(ctrl.drive_activity_leds(), [true, true, false, false]);
+    assert!(ctrl.selected_drive_spinning());
+
+    // Selecting DF0 with MTR high latches its motor off; DF1 keeps going.
+    ctrl.write_prb(0xFF);
+    ctrl.write_prb(!CIAB_DSKSEL0);
+    assert_eq!(ctrl.drive_activity_leds(), [false, true, false, false]);
+    assert!(!ctrl.selected_drive_spinning());
+    assert!(ctrl.activity_led_on());
+
+    ctrl.write_prb(0xFF);
+    ctrl.write_prb(!CIAB_DSKSEL_MASKS[1]);
+    assert_eq!(ctrl.drive_activity_leds(), [false; 4]);
+    assert!(!ctrl.activity_led_on());
+}
+
+#[test]
+fn drive_leds_stay_dark_on_an_unconnected_drive() {
+    let mut ctrl = FloppyController::default();
+    ctrl.set_connected_drives([true, false, false, false]);
+
+    ctrl.write_prb(!CIAB_DSKSEL_MASKS[1] & !CIAB_DSKMOTOR);
+    assert_eq!(ctrl.drive_activity_leds(), [false; 4]);
+    assert!(!ctrl.activity_led_on());
+}
+
+#[test]
 fn side_select_maps_lower_head_to_even_adf_tracks() -> Result<()> {
     let path = temp_adf()?;
     let cfg = FloppyConfig {
@@ -1007,23 +1320,307 @@ fn outward_step_at_track_zero_is_gated_silent_by_trk0_sensor() {
 #[test]
 fn inward_step_at_inner_clamp_still_clicks() {
     // There is no inner-limit sensor: an inward pulse with the head
-    // at the last cylinder still fires the stepper and bangs the end
-    // stop audibly, even though the head cannot move further.
+    // at the end stop still fires the stepper and bangs the stop
+    // audibly, even though the head cannot move further.
     let mut ctrl = FloppyController::default();
     let selected = !CIAB_DSKMOTOR & !CIAB_DSKSEL0;
     let inward_high = selected & !CIAB_DSKDIREC;
     ctrl.write_prb(inward_high);
-    for _ in 0..CYLINDERS + 2 {
+    for _ in 0..usize::from(HEAD_INNER_STOP_CYLINDER) + 3 {
         ctrl.write_prb(inward_high & !CIAB_DSKSTEP);
         ctrl.write_prb(inward_high);
         wait_step_floor(&mut ctrl);
     }
-    assert_eq!(ctrl.selected_track(), Some((CYLINDERS as u8 - 1) * 2));
+    assert_eq!(ctrl.selected_track(), Some(HEAD_INNER_STOP_CYLINDER * 2));
     ctrl.drain_sound_steps();
 
     ctrl.write_prb(inward_high & !CIAB_DSKSTEP);
-    assert_eq!(ctrl.selected_track(), Some((CYLINDERS as u8 - 1) * 2));
+    assert_eq!(ctrl.selected_track(), Some(HEAD_INNER_STOP_CYLINDER * 2));
     assert_eq!(ctrl.drain_sound_steps().count(), 1);
+}
+
+/// Pulse STEP `count` times in one direction, each pulse past the
+/// mechanism's floor so every one is accepted.
+fn step_head(ctrl: &mut FloppyController, lines: u8, count: usize) {
+    for _ in 0..count {
+        ctrl.write_prb(lines & !CIAB_DSKSTEP);
+        ctrl.write_prb(lines);
+        wait_step_floor(ctrl);
+    }
+}
+
+#[test]
+fn head_counted_back_from_past_the_last_formatted_cylinder_lands_on_target() {
+    // The stepper carries the head past cylinder 79 towards the inner
+    // stop. A trackloader that reads one cylinder too many (cylinder 80)
+    // and steps once more keeps a software count of 81, then seeks back
+    // to cylinder 14 by stepping out 67 times. Stopping the head at 79
+    // would leave it two cylinders short, on 12, and the loader would
+    // decode the wrong data (Anathema by Bitbuster Crew, issue #1070).
+    let mut ctrl = FloppyController::default();
+    let selected = !CIAB_DSKMOTOR & !CIAB_DSKSEL0;
+    let inward_high = selected & !CIAB_DSKDIREC;
+    let outward_high = selected | CIAB_DSKDIREC;
+    ctrl.write_prb(inward_high);
+    step_head(&mut ctrl, inward_high, 81);
+    assert_eq!(ctrl.selected_track(), Some(81 * 2));
+
+    ctrl.write_prb(outward_high);
+    wait_step_floor(&mut ctrl);
+    step_head(&mut ctrl, outward_high, 67);
+    assert_eq!(ctrl.selected_track(), Some(14 * 2));
+}
+
+#[test]
+fn unformatted_track_past_the_adf_end_turns_and_syncs_on_noise() -> Result<()> {
+    // Cylinder 80 is past a standard ADF's last cylinder, so it holds no
+    // recording. The platter still turns -- the index pulses -- and the
+    // read channel's noise eventually matches the sync word, so a
+    // WORDSYNC read there completes as it does on a real drive instead of
+    // waiting forever.
+    let mut ctrl = FloppyController::default();
+    ctrl.insert_disk_image_bytes(0, vec![0; ADF_SIZE], PathBuf::from("disk.adf"), true)?;
+    let selected = !CIAB_DSKMOTOR & !CIAB_DSKSEL0;
+    let inward_high = selected & !CIAB_DSKDIREC;
+    let mut chip_ram = vec![0u8; 64];
+    ctrl.write_prb(inward_high);
+    ctrl.tick(MOTOR_READY_CCK, 0, &mut chip_ram);
+    step_head(&mut ctrl, inward_high, usize::from(CYLINDERS as u8));
+    assert_eq!(ctrl.selected_track(), Some(CYLINDERS as u8 * 2));
+    ctrl.tick(SEEK_STEP_SETTLE_CCK, 0, &mut chip_ram);
+    ctrl.take_index_pulse();
+
+    let dmacon = DMACON_DMAEN | DMACON_DISK;
+    ctrl.set_dskpt_low(0);
+    let len = DSKLEN_DMAEN | 16;
+    assert!(!ctrl.write_dsklen(len, ADK_WORDSYNC));
+    assert!(!ctrl.write_dsklen(len, ADK_WORDSYNC));
+    let track_cck = FloppyController::word_cck_for_track_words(STANDARD_ADF_TRACK_WORDS)
+        * STANDARD_ADF_TRACK_WORDS as u32;
+    let mut completed = false;
+    let mut index_pulsed = false;
+    // Noise matches a 16-bit sync word about 1.5 times a revolution; give
+    // the search plenty of turns so the check is about stalling, not luck.
+    for _ in 0..40 * 64 {
+        completed |= ctrl.tick(track_cck / 64, dmacon, &mut chip_ram);
+        index_pulsed |= ctrl.take_index_pulse();
+        if completed && index_pulsed {
+            break;
+        }
+    }
+    assert!(ctrl.drives[0].cached.unformatted);
+    assert_eq!(
+        ctrl.drives[0].cached.revs[0].bit_len,
+        STANDARD_ADF_TRACK_WORDS * 16
+    );
+    assert!(index_pulsed, "an unformatted track still passes the index");
+    assert!(completed, "a WORDSYNC read on noise eventually syncs");
+    Ok(())
+}
+
+#[test]
+fn unformatted_noise_does_not_depend_on_how_time_is_sliced() -> Result<()> {
+    // The same emulated time on an unformatted track must turn the same
+    // noise whether it arrives in small ticks or in one tick that spans
+    // several revolutions, or a run would depend on its host pacing.
+    fn on_unformatted_track() -> Result<FloppyController> {
+        let mut ctrl = FloppyController::default();
+        let mut ram = vec![0u8; 64];
+        ctrl.insert_disk_image_bytes(0, vec![0; ADF_SIZE], PathBuf::from("disk.adf"), true)?;
+        let selected = !CIAB_DSKMOTOR & !CIAB_DSKSEL0;
+        let inward_high = selected & !CIAB_DSKDIREC;
+        ctrl.write_prb(inward_high);
+        ctrl.tick(MOTOR_READY_CCK, 0, &mut ram);
+        step_head(&mut ctrl, inward_high, usize::from(CYLINDERS as u8));
+        ctrl.tick(SEEK_STEP_SETTLE_CCK, 0, &mut ram);
+        assert!(ctrl.drives[0].cached.unformatted);
+        Ok(ctrl)
+    }
+    let track_cck = FloppyController::word_cck_for_track_words(STANDARD_ADF_TRACK_WORDS)
+        * STANDARD_ADF_TRACK_WORDS as u32;
+    let span = track_cck * 3 + track_cck / 3;
+    let mut ram = vec![0u8; 64];
+
+    let mut sliced = on_unformatted_track()?;
+    for _ in 0..span / 97 {
+        sliced.tick(97, 0, &mut ram);
+    }
+    sliced.tick(span % 97, 0, &mut ram);
+    let mut whole = on_unformatted_track()?;
+    whole.tick(span, 0, &mut ram);
+
+    let (a, b) = (&sliced.drives[0], &whole.drives[0]);
+    assert!(a.unformatted_revolutions >= 4, "the noise was redrawn");
+    assert_eq!(a.unformatted_revolutions, b.unformatted_revolutions);
+    assert_eq!(a.cached.revs[0].words, b.cached.revs[0].words);
+    assert_eq!(
+        (a.rotation_rev, a.rotation_bit),
+        (b.rotation_rev, b.rotation_bit)
+    );
+    Ok(())
+}
+
+#[test]
+fn v1_state_with_an_empty_cached_track_rebuilds_it_as_noise() -> Result<()> {
+    // A version 1 state cached a track with no recording as no
+    // revolutions at all. Loaded as is, the drive would keep that empty
+    // track (it is already "cached") and never turn noise there, so the
+    // FLOP migration drops it and the next tick fetches the track again.
+    use crate::savestate::chunk::{decode, encode, upgrade, FLOP, MIGRATIONS};
+    fn entry<'a>(map: &'a mut rmpv::Value, name: &str) -> &'a mut rmpv::Value {
+        let rmpv::Value::Map(entries) = map else {
+            panic!("{name}: map expected")
+        };
+        entries
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some(name))
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    let mut ctrl = FloppyController::default();
+    ctrl.insert_disk_image_bytes(0, vec![0; ADF_SIZE], PathBuf::from("disk.adf"), true)?;
+    let selected = !CIAB_DSKMOTOR & !CIAB_DSKSEL0;
+    let inward_high = selected & !CIAB_DSKDIREC;
+    let mut chip_ram = vec![0u8; 64];
+    ctrl.write_prb(inward_high);
+    ctrl.tick(MOTOR_READY_CCK, 0, &mut chip_ram);
+    step_head(&mut ctrl, inward_high, usize::from(CYLINDERS as u8));
+    ctrl.tick(SEEK_STEP_SETTLE_CCK, 0, &mut chip_ram);
+    let track = usize::from(CYLINDERS as u8) * 2;
+    assert_eq!(ctrl.drives[0].cached_track, Some(track));
+
+    // Write the drive back as version 1 had it: the track cached, with no
+    // revolution under the head.
+    let mut bytes = Vec::new();
+    encode(&ctrl, &mut bytes)?;
+    let mut controller = rmpv::decode::read_value(&mut bytes.as_slice())?;
+    let rmpv::Value::Array(drives) = entry(&mut controller, "drives") else {
+        panic!("drives: array expected")
+    };
+    let rmpv::Value::Map(drive) = &mut drives[0] else {
+        panic!("drive: map expected")
+    };
+    drive.retain(|(k, _)| k.as_str() != Some("unformatted_revolutions"));
+    *entry(&mut drives[0], "cached") =
+        rmpv::Value::Map(vec![("revs".into(), rmpv::Value::Array(Vec::new()))]);
+    let mut old = Vec::new();
+    rmpv::encode::write_value(
+        &mut old,
+        &rmpv::Value::Map(vec![("floppy".into(), controller)]),
+    )?;
+
+    let migrated = upgrade(&FLOP, 1, old, MIGRATIONS)?;
+    let mut wrapped = rmpv::decode::read_value(&mut migrated.as_slice())?;
+    let mut device = Vec::new();
+    rmpv::encode::write_value(&mut device, entry(&mut wrapped, "floppy"))?;
+    let mut restored: FloppyController = decode(&device)?;
+    assert_eq!(restored.drives[0].cached_track, None);
+
+    restored.tick(1, 0, &mut chip_ram);
+    assert_eq!(restored.drives[0].cached_track, Some(track));
+    assert!(restored.drives[0].cached.unformatted);
+    assert_eq!(
+        restored.drives[0].cached.revs[0].bit_len,
+        STANDARD_ADF_TRACK_WORDS * 16
+    );
+    Ok(())
+}
+
+#[test]
+fn write_past_the_adf_end_is_discarded() -> Result<()> {
+    // The head reaches cylinders a standard ADF has no room for. A write
+    // there cannot be kept; it must leave the image untouched rather than
+    // index past its end.
+    let mut ctrl = FloppyController::default();
+    ctrl.insert_disk_image_bytes(0, vec![0; ADF_SIZE], PathBuf::from("disk.adf"), false)?;
+    ctrl.make_disk_images_memory_backed();
+    let track = CYLINDERS * SIDES;
+    let words = encode_amigados_track(track, &[0xA5; SECTORS_PER_TRACK * BYTES_PER_SECTOR]);
+
+    ctrl.finish_write_words(0, track, &words, 0, 0, true);
+
+    let image = ctrl.drives[0].image.as_ref().expect("disk inserted");
+    let FloppyImageData::StandardAdf(data) = &image.data else {
+        panic!("standard ADF expected");
+    };
+    assert_eq!(data.len(), ADF_SIZE);
+    assert!(data.iter().all(|&byte| byte == 0));
+    Ok(())
+}
+
+#[test]
+fn zero_bit_uae_1adf_raw_track_reads_as_noise_and_keeps_its_room() -> Result<()> {
+    // WinUAE creates an unformatted UAE-1ADF track as a raw slot of zero
+    // bits with its bytes reserved, and reads it as noise. It must not
+    // read as a recorded revolution of zero cells (no flux, no sync), and
+    // a write there must still land in the reserved room and save back.
+    let reserved = vec![0u8; STANDARD_ADF_TRACK_WORDS * 2];
+    let FloppyImageData::Tracks(tracks) =
+        decode_uae_extended_adf(&ext2_track_image(1, 0, 1, &reserved))?
+    else {
+        panic!("UAE-1ADF decodes to tracks")
+    };
+    let Some(FloppyTrackImage::RawMfm {
+        bit_len,
+        stored_len,
+        ..
+    }) = &tracks[0]
+    else {
+        panic!("raw track expected")
+    };
+    assert_eq!((*bit_len, *stored_len), (0, reserved.len()));
+
+    let path = temp_ext2_track(1, 0, &reserved)?;
+    let cfg = FloppyConfig {
+        bridges: std::array::from_fn(|_| None),
+        speed: 100,
+        drives: [
+            Some(FloppyDriveConfig {
+                path: path.clone(),
+                write_protected: false,
+            }),
+            None,
+            None,
+            None,
+        ],
+    };
+    let mut ctrl = FloppyController::from_config(&cfg)?;
+    ctrl.make_disk_images_memory_backed();
+    ctrl.ensure_track(0, 0);
+    assert!(ctrl.drives[0].cached.unformatted);
+    assert_eq!(
+        ctrl.drives[0].cached.revs[0].bit_len,
+        STANDARD_ADF_TRACK_WORDS * 16
+    );
+
+    let words = encode_amigados_track(0, &[0xA5; SECTORS_PER_TRACK * BYTES_PER_SECTOR]);
+    ctrl.finish_write_words(0, 0, &words, 0, 0, false);
+    ctrl.drives[0].cached_track = None;
+    ctrl.ensure_track(0, 0);
+    assert!(!ctrl.drives[0].cached.unformatted);
+    assert_eq!(ctrl.drives[0].cached.revs[0].bit_len, words.len() * 16);
+
+    let image = ctrl.drives[0].image.as_ref().expect("disk inserted");
+    let FloppyImageData::Tracks(tracks) = &image.data else {
+        panic!("tracks expected")
+    };
+    let saved = encode_uae_extended_adf(tracks)?;
+    let FloppyImageData::Tracks(tracks) = decode_uae_extended_adf(&saved)? else {
+        panic!("UAE-1ADF decodes to tracks")
+    };
+    let Some(FloppyTrackImage::RawMfm {
+        bit_len,
+        stored_len,
+        ..
+    }) = &tracks[0]
+    else {
+        panic!("raw track expected")
+    };
+    assert_eq!(*bit_len as usize, words.len() * 16);
+    assert_eq!(*stored_len, reserved.len().max(words.len() * 2));
+    let _ = fs::remove_file(path);
+    Ok(())
 }
 
 #[test]
@@ -1497,7 +2094,11 @@ fn sync_index_matches_cell_scan_across_wrap_and_sync_changes() {
     // A standard AmigaDOS track: the head parked anywhere finds the next
     // $4489 exactly where the scan does, and an offset that is many
     // revolutions ahead is folded like the scan folds it.
-    let rev = TrackRev::new(encode_adf_track(0, &vec![0u8; ADF_SIZE]), 6334 * 16, 64);
+    let rev = TrackRev::new(
+        encode_adf_track(0, &vec![0u8; ADF_SIZE]).expect("track inside the image"),
+        6334 * 16,
+        64,
+    );
     for from in [
         0usize,
         1,
@@ -3085,7 +3686,7 @@ fn wordsync_read_reframes_at_every_sync_across_odd_length_index_wrap() -> Result
             *byte = (sector as u8).wrapping_mul(37) ^ (idx as u8).wrapping_mul(3);
         }
     }
-    let words = encode_adf_track(0, &adf);
+    let words = encode_adf_track(0, &adf).expect("track inside the image");
     // Drop the last 8 cells of the trailing gap: 16n + 8 cells per revolution.
     let bit_len = words.len() * 16 - 8;
     assert_eq!(bit_len % 16, 8);
@@ -4791,6 +5392,57 @@ fn legacy_extended_adf_loads_high_density_amigados_tracks() -> Result<()> {
     Ok(())
 }
 
+/// An extended ADF is rewritten whole after each track write. The old
+/// file has to stay complete until the new one is: truncating it and
+/// writing over it leaves no image at all if the write is cut short. A
+/// second name for the old file shows which happened.
+#[test]
+fn extended_adf_write_back_replaces_the_file_instead_of_truncating_it() -> Result<()> {
+    let path = temp_ext2_amigados(&vec![0u8; SECTORS_PER_TRACK * BYTES_PER_SECTOR])?;
+    let before = fs::read(&path)?;
+    let old_name = temp_path("old-name.ext.adf");
+    fs::hard_link(&path, &old_name)?;
+    let cfg = FloppyConfig {
+        bridges: std::array::from_fn(|_| None),
+        speed: 100,
+        drives: [
+            Some(FloppyDriveConfig {
+                path: path.clone(),
+                write_protected: false,
+            }),
+            None,
+            None,
+            None,
+        ],
+    };
+    let mut ctrl = FloppyController::from_config(&cfg)?;
+    let mut source = vec![0u8; SECTORS_PER_TRACK * BYTES_PER_SECTOR];
+    source[0..BYTES_PER_SECTOR].fill(0xA5);
+    let words = encode_amigados_track(0, &source);
+    let mut chip_ram = vec![0u8; words.len() * 2 + 2];
+    for (i, word) in words.iter().copied().enumerate() {
+        chip_ram[i * 2..i * 2 + 2].copy_from_slice(&word.to_be_bytes());
+    }
+    ctrl.write_prb(!CIAB_DSKMOTOR & !CIAB_DSKSEL0);
+    ctrl.tick(MOTOR_READY_CCK, 0, &mut chip_ram);
+    ctrl.set_dskpt_low(0);
+    let len = DSKLEN_DMAEN | DSKLEN_WRITE | (words.len() as u16 & DSKLEN_MASK);
+    assert!(!ctrl.write_dsklen(len, 0));
+    assert!(!ctrl.write_dsklen(len, 0));
+    let dmacon = DMACON_DMAEN | DMACON_DISK;
+    while !ctrl.tick(ctrl.word_cck(), dmacon, &mut chip_ram) {}
+
+    let after = fs::read(&path)?;
+    assert!(after != before, "the track write reached the image");
+    assert!(
+        fs::read(&old_name)? == before,
+        "the old image was overwritten in place"
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&old_name);
+    Ok(())
+}
+
 #[test]
 fn writable_extended_adf_amigados_track_persists_sector_updates() -> Result<()> {
     let path = temp_ext2_amigados(&vec![0u8; SECTORS_PER_TRACK * BYTES_PER_SECTOR])?;
@@ -5758,7 +6410,7 @@ fn write_dma_decodes_and_persists_track() -> Result<()> {
     let mut ctrl = FloppyController::from_config(&cfg)?;
     let mut source = vec![0u8; ADF_SIZE];
     source[0..BYTES_PER_SECTOR].fill(0xA5);
-    let words = encode_adf_track(0, &source);
+    let words = encode_adf_track(0, &source).expect("track inside the image");
     let mut chip_ram = vec![0u8; words.len() * 2 + 2];
     for (i, word) in words.iter().copied().enumerate() {
         let [hi, lo] = word.to_be_bytes();
@@ -5805,7 +6457,7 @@ fn write_dma_decodes_and_persists_high_density_track() -> Result<()> {
     let mut source = vec![0u8; HD_ADF_SIZE];
     let sector21 = 21 * BYTES_PER_SECTOR;
     source[sector21..sector21 + BYTES_PER_SECTOR].fill(0x5A);
-    let words = encode_adf_track(0, &source);
+    let words = encode_adf_track(0, &source).expect("track inside the image");
     let mut chip_ram = vec![0u8; words.len() * 2 + 2];
     for (i, word) in words.iter().copied().enumerate() {
         let [hi, lo] = word.to_be_bytes();
@@ -5846,7 +6498,7 @@ fn memory_backed_write_and_state_round_trip_preserve_bytes_without_host_io() -> 
 
     let mut source = vec![0u8; ADF_SIZE];
     source[0..BYTES_PER_SECTOR].fill(0xA5);
-    let words = encode_adf_track(0, &source);
+    let words = encode_adf_track(0, &source).expect("track inside the image");
     let mut chip_ram = vec![0u8; words.len() * 2 + 2];
     for (i, word) in words.iter().copied().enumerate() {
         let [hi, lo] = word.to_be_bytes();
@@ -5903,7 +6555,7 @@ fn floppy_turbo_bursts_write_dma_and_persists_track() -> Result<()> {
     let mut ctrl = FloppyController::from_config(&cfg)?;
     let mut source = vec![0u8; ADF_SIZE];
     source[0..BYTES_PER_SECTOR].fill(0x5C);
-    let words = encode_adf_track(0, &source);
+    let words = encode_adf_track(0, &source).expect("track inside the image");
     let mut chip_ram = vec![0u8; words.len() * 2 + 2];
     for (i, word) in words.iter().copied().enumerate() {
         let [hi, lo] = word.to_be_bytes();
@@ -5939,7 +6591,7 @@ fn trackloader_sized_wordsync_window_decodes_full_amigados_track() -> Result<()>
         }
     }
 
-    let words = encode_adf_track(track, &adf);
+    let words = encode_adf_track(track, &adf).expect("track inside the image");
     let sync_positions = words
         .iter()
         .enumerate()
@@ -5972,7 +6624,7 @@ fn trackloader_sized_wordsync_window_decodes_full_amigados_track() -> Result<()>
 #[test]
 fn standard_adf_pal_revolution_leaves_index_gap_after_last_sector() -> Result<()> {
     let adf = vec![0u8; ADF_SIZE];
-    let words = encode_adf_track(0, &adf);
+    let words = encode_adf_track(0, &adf).expect("track inside the image");
     assert_eq!(words.len(), STANDARD_ADF_TRACK_WORDS);
 
     let mut sector_sync = [None; SECTORS_PER_TRACK];
@@ -6732,4 +7384,53 @@ fn netplay_track_transfer_rejects_invalid_lengths_without_replacing_media() -> R
         .is_err());
     assert_eq!(controller.export_disk_image(0)?, vec![0x5a; ADF_SIZE]);
     Ok(())
+}
+
+#[test]
+fn a_coasting_controller_goes_idle_exactly_at_its_bound() {
+    let mut ctrl = FloppyController::default();
+    let mut chip = vec![0u8; 1024];
+    // Motor on: MTR low across the select edge latches it.
+    ctrl.write_prb(drive_deselect_prb(true));
+    ctrl.write_prb(drive_select_prb(0, true));
+    ctrl.write_prb(drive_deselect_prb(true));
+    for _ in 0..200 {
+        ctrl.tick(10_000, 0, &mut chip);
+    }
+    assert_eq!(
+        ctrl.cck_until_idle(),
+        None,
+        "a running motor keeps the controller busy until the CPU stops it"
+    );
+    // Motor off: the platter coasts down, then the controller idles.
+    ctrl.write_prb(drive_deselect_prb(false));
+    ctrl.write_prb(drive_select_prb(0, false));
+    ctrl.write_prb(drive_deselect_prb(false));
+    let due = ctrl.cck_until_idle().expect("coasting to a stop");
+    assert!(due > 1);
+    ctrl.tick(due - 1, 0, &mut chip);
+    assert!(!ctrl.is_idle(), "still coasting one colour clock early");
+    ctrl.tick(1, 0, &mut chip);
+    assert!(ctrl.is_idle(), "idle at the bound");
+    assert_eq!(ctrl.cck_until_idle(), None);
+}
+
+#[test]
+fn disk_dma_with_a19_reaches_separately_routed_second_bank() {
+    // An 8372A strapped for 512 KiB of chip RAM: disk DMA at $080000+
+    // reads and writes the trapdoor RAM, never the chip RAM below it.
+    let mut chip = vec![0u8; crate::chipset::dma_ram::DRAM_BANK_BYTES];
+    let mut bank = vec![0u8; crate::chipset::dma_ram::DRAM_BANK_BYTES];
+    let bus = std::cell::Cell::new(0);
+    {
+        let mut ram = DmaRamMut::new(&mut chip, Some(&mut bank), &bus);
+        write_chip_word(&mut ram, 0x000A_0100, 0x4489);
+        assert_eq!(read_chip_word(&ram, 0x000A_0100), 0x4489);
+        // A19 clear still wraps within the chip RAM.
+        write_chip_word(&mut ram, 0x0002_0100, 0x1234);
+    }
+    assert_eq!(&bank[0x2_0100..0x2_0102], &[0x44, 0x89]);
+    assert_eq!(&chip[0x2_0100..0x2_0102], &[0x12, 0x34]);
+    // Disk DMA drives the chip data bus with each word it moves.
+    assert_eq!(bus.get(), 0x1234);
 }

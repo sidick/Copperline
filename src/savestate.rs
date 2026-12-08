@@ -48,6 +48,7 @@
 //! same format over any byte stream, for hosts without a filesystem (the
 //! browser build keeps its states in a download or IndexedDB).
 
+pub(crate) mod board_rom;
 pub(crate) mod chunk;
 pub mod meta;
 pub(crate) mod split;
@@ -629,6 +630,14 @@ pub(crate) fn load_with_migrations<R: Read>(
         log::warn!("save state: ignoring unreadable META chunk: {e:#}");
     }
     machine.apply_chunks(ZlibDecoder::new(body), migrations)?;
+    // A state from before Agnus recorded its board strap restores without
+    // one. The descriptor carries the standard the machine was configured
+    // with, which is the strap: a reset after the load must come back to
+    // it, not to whatever the guest had last selected through BEAMCON0.
+    machine
+        .bus_mut()
+        .agnus
+        .seed_board_standard(descriptor.video_standard);
     Ok(descriptor)
 }
 
@@ -1408,6 +1417,7 @@ mod tests {
     fn round_trips_the_machine_descriptor() {
         let path = temp_state("descriptor");
         let descriptor = MachineDescriptor {
+            buster_revision: crate::buster::Revision::Rev11,
             cpu: CpuModel::M68EC020,
             chip_ram_bytes: 2 * 1024 * 1024,
             fast_ram_bytes: 8 * 1024 * 1024,
@@ -1416,7 +1426,7 @@ mod tests {
             accel_ram_bytes: 32 * 1024 * 1024,
             chipset: crate::config::Chipset::Aga,
             video_standard: crate::chipset::agnus::VideoStandard::Ntsc,
-            machine: Some(crate::config::MachineModel::A1200),
+            machine: Some(crate::config::MachineModel::A4000),
             rom: crate::config::RomId::of(b"a fake kickstart image"),
             extended_rom: Some(crate::config::RomId::of(b"a fake extended rom")),
         };
@@ -1603,6 +1613,127 @@ mod tests {
         blob
     }
 
+    // ---- built-in board firmware (BROM) ------------------------------------
+
+    /// A test machine with the copperhf board fitted, which serves the boot
+    /// ROM this build embeds and keeps none of it in its own state.
+    fn copperhf_machine() -> M68kMachine {
+        let mut machine = test_machine();
+        machine
+            .bus_mut()
+            .attach_devices(vec![crate::zorro_device::BoardDevice::Copperhf(
+                crate::copperhf::CopperhfBoard::new(),
+            )]);
+        machine
+    }
+
+    fn recorded_board_roms(blob: &[u8]) -> board_rom::BoardRoms {
+        let (_, chunks) = unpack(blob);
+        let brom = chunks
+            .iter()
+            .find(|chunk| chunk.tag == chunk::BROM.tag)
+            .expect("the state has a BROM chunk");
+        chunk::decode(&brom.payload).unwrap()
+    }
+
+    fn has_copperhf(machine: &mut M68kMachine) -> bool {
+        matches!(
+            machine.bus_mut().devices[..],
+            [crate::zorro_device::BoardDevice::Copperhf(_)]
+        )
+    }
+
+    #[test]
+    fn states_record_the_built_in_board_firmware_they_map() {
+        let blob = saved_blob(&copperhf_machine());
+        let recorded = recorded_board_roms(&blob);
+        let rom = crate::copperhf::COPPERHF_ROM;
+        assert_eq!(recorded.roms.len(), 1);
+        assert_eq!(recorded.roms[0].id, "copperhf-rom");
+        assert_eq!(recorded.roms[0].len, rom.len() as u64);
+        assert_eq!(recorded.roms[0].sha256, crate::hash::sha256_hex(rom));
+        // The same build's firmware matches, so the state loads.
+        let mut restored = test_machine();
+        load_from_reader(&mut restored, blob.as_slice()).unwrap();
+        assert!(has_copperhf(&mut restored));
+        assert!(board_rom::unchecked_warning(restored.bus_mut(), Some(&recorded)).is_none());
+        // A machine without such boards records an empty list.
+        assert!(recorded_board_roms(&saved_blob(&test_machine()))
+            .roms
+            .is_empty());
+    }
+
+    /// A state whose copperhf boot ROM differs from this build's (as a
+    /// 1.1.0 state, with its 5,260-byte ROM, does from 1.2.0's) is refused
+    /// with a message naming the board, and the live machine is untouched:
+    /// in the order the writer emits, and in a file rewritten with the
+    /// chunk after the board chunk (the reader accepts any order).
+    #[test]
+    fn a_state_saved_with_different_board_firmware_is_refused() {
+        let blob = saved_blob(&copperhf_machine());
+        let (prefix, mut chunks) = unpack(&blob);
+        let brom = chunk_mut(&mut chunks, &chunk::BROM);
+        let mut recorded: board_rom::BoardRoms = chunk::decode(&brom.payload).unwrap();
+        recorded.roms[0].len = 5260;
+        recorded.roms[0].sha256 = "0123456789abcdef".repeat(4);
+        brom.payload.clear();
+        chunk::encode(&recorded, &mut brom.payload).unwrap();
+        let mut brom_last = chunks.clone();
+        let at = brom_last
+            .iter()
+            .position(|chunk| chunk.tag == chunk::BROM.tag)
+            .unwrap();
+        let moved = brom_last.remove(at);
+        brom_last.push(moved);
+
+        for (order, chunks) in [("as written", &chunks), ("BROM last", &brom_last)] {
+            let mut untouched = test_machine();
+            untouched.bus_mut().mem.chip_ram[0x100] = 0x5A;
+            let err =
+                load_from_reader(&mut untouched, pack(&prefix, chunks).as_slice()).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.starts_with("this save state was made with different built-in board firmware"),
+                "{order}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "the copperhf.device boot ROM of the copperhf hard-drive board ([copperhf])"
+                ),
+                "{order}: {text}"
+            );
+            assert!(text.contains("was 5260 bytes"), "{order}: {text}");
+            assert!(text.contains("Boot the machine afresh"), "{order}: {text}");
+            assert_eq!(untouched.bus_mut().mem.chip_ram[0x100], 0x5A, "{order}");
+            assert!(untouched.bus_mut().devices.is_empty(), "{order}");
+        }
+    }
+
+    /// A state written before the BROM chunk existed (1.2.0 and earlier)
+    /// carries no identities: it loads as it always did, and the warning
+    /// names the firmware that went unchecked.
+    #[test]
+    fn a_state_without_board_firmware_identities_still_loads() {
+        let blob = saved_blob(&copperhf_machine());
+        let (prefix, chunks) = unpack(&blob);
+        let older: Vec<RawChunk> = chunks
+            .into_iter()
+            .filter(|chunk| chunk.tag != chunk::BROM.tag)
+            .collect();
+        let mut restored = test_machine();
+        load_from_reader(&mut restored, pack(&prefix, &older).as_slice()).unwrap();
+        assert!(has_copperhf(&mut restored));
+        let warning = board_rom::unchecked_warning(restored.bus_mut(), None)
+            .expect("an unchecked copperhf ROM is warned about");
+        assert!(
+            warning.contains("the copperhf.device boot ROM of the copperhf hard-drive board"),
+            "{warning}"
+        );
+        assert!(warning.contains("boot the machine afresh"), "{warning}");
+        // Without such boards there is nothing to warn about.
+        assert!(board_rom::unchecked_warning(test_machine().bus_mut(), None).is_none());
+    }
+
     #[test]
     fn rejects_flat_format_states_with_a_recreate_message() {
         let mut bytes = STATE_MAGIC.to_vec();
@@ -1702,6 +1833,75 @@ mod tests {
     /// the one before it.
     const FIXTURE_V81: &str = "tests/fixtures/state-v81-no-meta.clstate";
     const FIXTURE_WITH_META: &str = "tests/fixtures/state-v82-meta.clstate";
+
+    /// A video-slot card with one byte of emulated state.
+    struct ByteCard(u8);
+
+    impl crate::videoslot::VideoSlotDevice for ByteCard {
+        fn name(&self) -> &'static str {
+            "byte card"
+        }
+        fn wants_completed_fields(&self) -> bool {
+            false
+        }
+        fn save_state(&self) -> Option<Vec<u8>> {
+            Some(vec![self.0])
+        }
+        fn load_state(&mut self, state: Option<&[u8]>) {
+            self.0 = state.map_or(0, |s| s[0]);
+        }
+        fn control_status(&mut self) -> serde_json::Value {
+            serde_json::json!(self.0)
+        }
+    }
+
+    /// The fitted card's state goes through the real writers and readers:
+    /// the chunked state file (the bus split into its chunks, the card in
+    /// the rest chunk) and the in-memory snapshot. A state written before
+    /// cards were saved has no such field at all, and puts the session's
+    /// card back as it powers on.
+    #[test]
+    fn a_video_slot_cards_state_travels_in_state_files_and_snapshots() {
+        let machine_with = |card: Option<u8>| {
+            let mut machine = test_machine();
+            if let Some(byte) = card {
+                machine
+                    .bus_mut()
+                    .attach_video_slot(Box::new(ByteCard(byte)));
+            }
+            machine
+        };
+        let byte = |machine: &mut M68kMachine| {
+            machine
+                .bus_mut()
+                .video_slot_mut()
+                .map(|card| card.control_status())
+        };
+        let saved = machine_with(Some(0x5A));
+        let mut file = Vec::new();
+        save_to_writer(&saved, &MachineDescriptor::default(), None, &mut file).unwrap();
+        let mut snapshot = Vec::new();
+        saved.write_state(&mut snapshot).unwrap();
+
+        // Into a session whose card has moved on, and one with no card.
+        let mut live = machine_with(Some(0xC3));
+        load_from_reader(&mut live, &file[..]).unwrap();
+        assert_eq!(byte(&mut live), Some(serde_json::json!(0x5A)));
+        let mut live = machine_with(Some(0xC3));
+        live.apply_state(&mut &snapshot[..]).unwrap();
+        assert_eq!(byte(&mut live), Some(serde_json::json!(0x5A)));
+        let mut bare = machine_with(None);
+        load_from_reader(&mut bare, &file[..]).unwrap();
+        assert_eq!(byte(&mut bare), None);
+
+        // The committed fixtures predate the field.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for fixture in [FIXTURE_V81, FIXTURE_WITH_META] {
+            let mut live = machine_with(Some(0xC3));
+            load(&mut live, &root.join(fixture)).unwrap();
+            assert_eq!(byte(&mut live), Some(serde_json::json!(0)), "{fixture}");
+        }
+    }
 
     /// Both containers load and peek: the version-81 layout, whose zlib
     /// stream starts right after `DESC`, and the current one with the

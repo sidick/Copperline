@@ -59,23 +59,32 @@ This captures the original rendered pixels before TV framing, aspect
 correction, filtering, deinterlacing, phosphor persistence or tint. The crop
 follows the active playfield's display-window envelope, removing the
 surrounding border without trimming black pixels inside the picture.
-A standard 320×256 lo-res playfield saves at 320×256; a 640×256 hi-res
-playfield at 640×256. Mixed-resolution frames keep the finest programmed
+A standard 320x256 lo-res playfield saves at 320x256; a 640x256 hi-res
+playfield at 640x256. Mixed-resolution frames keep the finest programmed
 pitch, and finer sprite or Copper detail is retained if collapsing repeated
 columns would lose it. Super-hi-res samples remain separate. The crop is
 limited to the raster Copperline captures; a frame without a playfield keeps
 the full field. RTG output uses the board's native width and height.
 
 Interlaced chipset output saves both fields woven at full height: a
-640×512 hi-res laced screen saves at 640×512, each field's lines on
+640x512 hi-res laced screen saves at 640x512, each field's lines on
 alternate rows. Fields are placed by the long-field flag (LOF), the long
-field on the even rows, as the display hardware places them, so software
-that pairs its per-field images without reading LOF shows the one-line
-comb that the window's deinterlacer corrects. The first field after
-interlace is switched on (or after a reset or state load) has no partner
-yet and saves on its own. `--expect-screenshot` uses the same native
-capture when this flag is present. Frame dumps, GIFs and video
-recordings retain their presentation geometry.
+field on the even rows, as the display hardware places them. Software
+that alternates its per-field images without reading LOF can start on
+either field, so its images may belong in the opposite order on every
+pair of fields. When the two fields weave clearly smoother with the
+short field on the even rows, and so did each of the three pairs of
+fields before them (the same comparison of the lines where the fields
+meet, and the same four pairs of evidence, that the window's
+deinterlacer uses), the capture is saved in that order instead of
+combed one line apart. Otherwise the LOF order is kept, as it is for
+blank or ambiguous pictures, for the first few fields after interlace is
+switched on, and for moving pictures: motion can make one pair favour
+the other order, but does not keep doing so pair after pair. The first
+field after interlace is switched on (or after a reset or state load)
+has no partner yet and saves on its own. `--expect-screenshot` uses the
+same native capture when this flag is present. Frame dumps, GIFs and video recordings retain their
+presentation geometry.
 
 (screenshot-expectations)=
 ## Checking screenshots against expected images
@@ -144,10 +153,10 @@ defaults to 0. Frames are saved in DIR as `frame-000000.png`,
 `frame-000001.png`, and so on, and the run exits after the last one.
 
 (capturing-gif-clips)=
-## Capturing GIF clips
+## Capturing GIF and APNG clips
 
-To write a stretch of the display as an animated GIF -- the same clip the
-window's [Save Clip as GIF](ui.md#saving-a-gif-clip) produces, from a
+To write a stretch of the display as an animated GIF or APNG -- the same
+clip the window's [Save Clip](ui.md#saving-a-gif-clip) produces, from a
 scheduled emulated time instead of the last few seconds:
 
 ```sh
@@ -155,7 +164,13 @@ scheduled emulated time instead of the last few seconds:
   --gif-after 24 /tmp/intro.gif --gif-seconds 5
 ```
 
-`--gif-after SECS PATH` starts the clip at SECS emulated seconds.
+`--gif-after SECS PATH` starts the clip at SECS emulated seconds. The
+file's extension picks its format: a PATH ending in `.png` or `.apng`
+writes an animated PNG, anything else a GIF (so `--gif-after 24
+/tmp/intro.png` is the APNG of the clip above). The APNG is lossless
+whatever the picture's colour count, usually smaller, and plays at up
+to 60 frames per second; see [Saving a GIF clip](ui.md#saving-a-gif-clip)
+for the trade-offs.
 `--gif-seconds N` sets its length (up to 120 seconds) and defaults to
 `[recording] clip_seconds` (10); with `clip_seconds = 0` it must be given.
 Frames are thinned to `[recording] clip_fps` (25 per second on PAL, 30 on
@@ -173,8 +188,8 @@ Timestamps are absolute like every other scheduled flag, so the capture
 composes with `--load-state`, `--script` and the scheduled-input flags:
 resuming a 120 s state, `--gif-after 125 clip.gif` starts five seconds
 in. Because frames are taken on the emulated timeline, the same run
-produces a byte-identical GIF every time. `--gif-after` cannot be combined
-with `--benchmark-until`, `--gdb` or `--control`.
+produces a byte-identical clip every time. `--gif-after` cannot be combined
+with `--benchmark-until`, `--gdb`, `--control`, or netplay.
 
 (save-states-headless)=
 ## Save states in headless runs
@@ -251,16 +266,21 @@ timestamps. Every flag repeats:
 | `--insert-disk-after SECS DFN PATH` | Insert a disk image into `df0`..`df3` |
 | `--defer-disk-insert SECS DFN` | Start with DFN empty and insert its configured disk at SECS |
 | `--eject-disk-after SECS DFN` | Eject the disk in DFN at SECS, leaving the drive empty ([below](#ejecting-floppy-disks)) |
-| `--insert-cd-after SECS PATH` | Swap the CD image (`.cue`, `.iso`, `.nrg`, `.chd`) in the machine's CD drive |
-| `--freeze-after SECS` | Press the freezer cartridge's button (`--cartridge hrtmon`): HRTMon takes over at SECS |
+| `--insert-cd-after SECS PATH` | Swap the CD image (`.cue`, `.iso`, `.nrg`, `.chd`), or the disc in a host CD/DVD drive (`D:`, `/dev/sr0`; see [Host CD and DVD drives](host-cd.md)), into the machine's CD drive |
+| `--freeze-after SECS` | Press the fitted freezer cartridge's button at SECS |
 | `--expect-screenshot SECS PATH [TOLERANCE]` | Compare the frame at SECS with a PNG ([above](#screenshot-expectations)) |
 | `--script FILE` | Read scripted-input directives from FILE ([below](#input-recording-and-script-files)) |
 | `--record-input PATH` | Record all machine-bound input for the whole run and write it as a script to PATH on exit |
 
 KEY is a raw key code in decimal, `0x45` or `$45` form, or a name:
-letters, digits, `space`, `return`, `tab`, `esc`, `del`, `backspace`,
+letters, digits, `space`, `return`, `tab`, `esc`, `del`, `backspace`, `help`,
 `up`/`down`/`left`/`right`, `f1`-`f10`, `shift`/`lshift`/`rshift`, `caps`,
-`ctrl`, `lalt`/`ralt` and `lami`/`rami`. Names ignore case. The
+`ctrl`, `lalt`/`ralt`, `lami`/`rami`, the punctuation keys `grave`, `minus`,
+`equal`, `backslash`, `lbracket`, `rbracket`, `semicolon`, `quote`, `comma`,
+`period` and `slash`, and the keypad's `kp0`-`kp9`, `kpperiod`, `kpenter`,
+`kpminus`, `kpplus`, `kpstar`, `kpslash`, `kplparen` and `kprparen`. Names
+ignore case, and `-` and `_` in them. A digit names
+that digit's key, so `0` is the zero key; write raw key code 0 as `0x00`. The
 `--joy-after` controls are `up`, `down`, `left`, `right`, `red` (or `fire`),
 `blue`, and the CD32 pad's `green`, `yellow`, `play`, `rwd` and `ffw`.
 
@@ -323,7 +343,7 @@ wires to `LP` (port 2 on every Amiga after the A1000). Joysticks in the
 parallel-port four-player adapter (`--parallel joystick-adapter`) are ports
 `3` and `4` in `--joy-after`'s trailing PORT token.
 
-`--freeze-after` requires an enabled cartridge (`--cartridge hrtmon` or
+`--freeze-after` requires an enabled cartridge (`--cartridge MODEL` or
 `[cartridge] model`, see [Configuration](configuration.md#freezer-cartridge)).
 Later `--screenshot-after` captures show the monitor screen, and a
 `--save-state-after` snapshot taken inside the monitor resumes inside it.
@@ -402,7 +422,7 @@ To record an interactive session to a script file:
 
 - Press `Cmd+Shift+R` (macOS) or `Alt+Shift+R` (Linux/Windows) in the
   emulator window to start, and again to stop. The script is written as
-  `copperline-input-<YYYYMMDDHHmmSS>.clscript` in the recordings folder
+  `copperline-input-<YYYYMMDDHHMMSS>.clscript` in the recordings folder
   (see [Recording input](ui.md#recording-input)).
 - Or launch with `--record-input /tmp/session.clscript`, which records the
   whole run and writes the file on exit.
@@ -410,6 +430,23 @@ To record an interactive session to a script file:
 Mouse motion is recorded as relative `mouse-after` counts. Light-pen moves
 are recorded as `pen-after` lines in `--screenshot-after` pixels, so a
 replay holds the pen over the same picture position.
+
+## Battery-backed memory between runs
+
+Two identical runs are only identical if they start from the same
+battery-backed memory, and by default some of that memory lives in files
+that one run writes and the next reads:
+
+| Memory | Default file | To pin a run |
+|---|---|---|
+| CDTV bookmark RAM | `cdtv-bookmark.bin`, not used under `--factory` | `--factory`, or `[cd] nvram = ""`, or a scratch file of your own |
+| CD32 save EEPROM | `cd32-nvram.bin`, used under `--factory` too | `[cd] nvram` set to a fresh scratch file |
+| RP5C01 battery RAM (A3000/A4000) | `battmem.nvram`, used under `--factory` too | `[machine] battmem = ""` |
+| Coppersynth settings | `coppersynth.nvram`, not used under `--factory` | `--factory` |
+| Hayes modem stored profile | `modem.profile`, not used under `--factory` | `--factory` |
+
+A file named in the configuration is always used, so a test that wants a
+particular starting state can supply one and delete it afterwards.
 
 ## Setting a deterministic real-time clock (RTC)
 
@@ -470,8 +507,9 @@ p50/p90/p99/max host time per frame, and every frame that took longer than
 
 `--benchmark-until` cannot be combined with scheduled screenshots or
 expectations, frame dumps, GIF clips, save-state writes, scheduled input,
-scheduled floppy or CD inserts, input recording, `--exit-on-return`,
-`--profile-live-audio`, `--gdb` or `--control`.
+scheduled floppy or CD changes, input recording, `--exit-on-return`,
+`--profile-live-audio`, `--gdb`, `--gdb-gui`, `--control`, `--control-gui`,
+`--terminal`, or netplay.
 
 For a smaller executable that measures only the core, or the core plus CPU
 rendering, build the standalone benchmark:
@@ -512,17 +550,94 @@ COPPERLINE_VAMIGATS_FILTER=bbusy0 \
 cargo test --release --test vamiga_ts -- --ignored --nocapture
 ```
 
+Each case is one of the suite's RetroShell scripts (`<name>.retrosh`),
+and the runner builds the machine that script describes: the vAmiga
+setup (`A500_OCS_1MB`, `A500_ECS_1MB`, `A500_PLUS_1MB`, `A1200_2MB`),
+the CPU revision, `mem set SLOW_RAM`, `amiga set VIDEO_FORMAT NTSC`,
+extra drives (`dfN connect`), and joystick, mouse and keyboard input at
+the script's own times. The screenshot is taken when the script takes
+its own, which is the sum of its `wait` lines.
+
 Test options:
 
 - `COPPERLINE_VAMIGATS_FILTER=TEXT`: Run only the cases whose name contains TEXT.
 - `COPPERLINE_VAMIGATS_LIMIT=N`: Maximum tests to run.
+- `COPPERLINE_VAMIGATS_JOBS=N`: Run N cases at a time (default 1). The
+  core is deterministic and each case owns its output files, so the
+  result does not depend on N.
 - `COPPERLINE_VAMIGATS_SECONDS=SECS`: Screenshot time for every case,
-  overriding each case's own wait from its shipped script (default 9 s).
+  overriding each case's own (default 9 s for a script with no wait).
 - `COPPERLINE_VAMIGATS_OUT=DIR`: Directory to save test screenshots.
 - `COPPERLINE_VAMIGATS_BASELINE=DIR`: Baseline directory for automated PNG comparison.
-- `COPPERLINE_VAMIGATS_VAMIGA=PATH`: Path to reference `VAHeadless` binary.
+- `COPPERLINE_VAMIGATS_SHIPPED_REFS=1`: Use the vAmiga reference dump
+  the suite ships beside each script (`<name>.raw`), copied to
+  `<case>.vamiga.raw` in the output directory. No vAmiga build is needed.
+- `COPPERLINE_VAMIGATS_VAMIGA=PATH`: Generate the reference instead, by
+  running a local `VAHeadless` binary on a script that mirrors the case
+  (collision detection is always switched on in it). A case's
+  `screenshot set cutout` is applied to the generated dump, so it scores
+  the same region as the shipped one. Not together with
+  `COPPERLINE_VAMIGATS_SHIPPED_REFS`.
 - `COPPERLINE_VAMIGATS_VAMIGA_SETUP=SETUP`: Machine setup for every
   reference run, instead of the one each case's script names.
+
+### Scoring a sweep
+
+Set `COPPERLINE_SHOT_RAW=1` for a sweep so each screenshot is the raw
+716x570 framebuffer, which lines up with vAmiga's 716x285 dump, and pick
+a reference source:
+
+```sh
+COPPERLINE_VAMIGATS_DIR=/path/to/vAmigaTS \
+COPPERLINE_VAMIGATS_OUT=/path/to/out \
+COPPERLINE_VAMIGATS_SHIPPED_REFS=1 COPPERLINE_VAMIGATS_JOBS=8 \
+COPPERLINE_SHOT_RAW=1 \
+cargo test --release --test vamiga_ts run_vamiga_ts_adf_screenshots -- --ignored --nocapture
+
+python3 tools/vamigats-compare.py /path/to/out          # differing pixels per case, worst first
+python3 tools/vamigats-analyze.py /path/to/out          # the same with a divergence class (needs numpy and Pillow)
+python3 tools/vamigats-diffview.py /path/to/out/Agnus/Copper/lc/lc1 lc1.png lc1_ocs
+```
+
+The tools work two things out from each dump before comparing
+(`tools/vamigats_ref.py`). vAmiga paints a grey checkerboard over
+everything outside a script's `screenshot set cutout` box, which is how
+a test's author masks a region that is not stable, and below the end of
+an NTSC frame; that area is not scored. And the dumps come in two
+colour encodings depending on the vAmiga build that recorded them, a
+linear one and a gamma-curved one that also crushes the darkest shades
+to black; each case is scored under the encoding that fits it.
+
+A score is a count of pixels that differ from vAmiga, not from an
+Amiga. Where the suite ships a photograph of the test on real hardware
+(`*_A500_ECS.jpeg`, `*_A500_plus.jpeg`, `*_A1200.jpeg`), the photograph
+decides, and in several AGA and ECS Denise cases it sides against the
+dump. A super-hires dump also records only every other 35 ns pixel.
+
+### Self-checking CPU tests
+
+Some CPU tests ship no script and no reference picture. Each measures
+something (an exception stack frame, the registers after an address
+error, a trace sequence), compares it with the values recorded on real
+machines, and paints the verdict as the background colour. A second
+test runs each of them on every CPU it carries expected values for (a
+68000, a 68010 and a 68EC020; the 68020-only tests run on the 68EC020
+alone) and reads the verdict back:
+
+```sh
+COPPERLINE_VAMIGATS_DIR=/path/to/vAmigaTS \
+COPPERLINE_VAMIGATS_OUT=/path/to/out COPPERLINE_VAMIGATS_JOBS=8 \
+cargo test --release --test vamiga_ts run_vamiga_ts_cpu_self_checks -- --ignored --nocapture
+```
+
+It writes `selfcheck.tsv` to the output directory, one
+`name<TAB>cpu<TAB>verdict` line per run, where the verdict is `pass`,
+`fail`, `no-exception` (the instruction under test did not fault, which
+is the right answer for a data access to an odd address on a 68020) or
+`wrong-exception`. `COPPERLINE_VAMIGATS_SELFCHECK_BASELINE=FILE` names
+an earlier `selfcheck.tsv`; the test then fails if a run that passed
+there no longer does. `COPPERLINE_VAMIGATS_FILTER` and
+`COPPERLINE_VAMIGATS_JOBS` apply as above.
 
 ## Importing a WinUAE state
 

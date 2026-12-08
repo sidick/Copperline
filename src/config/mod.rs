@@ -185,6 +185,8 @@ pub struct Config {
     pub denise_revision: DeniseRevision,
     /// Selected machine profile, if a `[machine]` section was given.
     pub machine: Option<MachineModel>,
+    /// Expansion bus controller fitted to the motherboard.
+    pub buster: crate::buster::Revision,
     pub gate_array: GateArray,
     /// Memory controller fitted: a Ramsey on the big-box machines.
     pub mem_controller: MemController,
@@ -236,11 +238,15 @@ pub struct Config {
     pub cd_insert_delay_secs: f64,
     /// CD32 NVRAM backing file (None = session-only EEPROM).
     pub cd32_nvram_path: Option<PathBuf>,
+    /// CDTV bookmark RAM backing file (`[cd] nvram` on a CDTV), a raw
+    /// 16 KiB image; `None` keeps the bookmark RAM session-only. Defaults
+    /// to `cdtv-bookmark.bin` when the CDTV's CD controller is fitted.
+    pub cdtv_bookmark_path: Option<PathBuf>,
     /// Whether the battery RTC at $DC0000 is fitted. Defaults to false:
     /// the base A500/A500OCS, A600, A1200, A1000, and CD32 shipped without a
     /// battery-backed clock. Only the A500+ (soldered on the Rev 8A board),
-    /// the CDTV, and the big-box A3000/A4000 carry one by default; the A600HD
-    /// and a clock-equipped A1200 set `[machine] rtc = true`.
+    /// the CDTV, and the big-box A2000/A3000/A4000 carry one by default; the
+    /// A600HD and a clock-equipped A1200 set `[machine] rtc = true`.
     pub rtc_present: bool,
     /// Which clock part answers there (`[machine] rtc_chip`): the OKI
     /// MSM6242 on most boards, the Ricoh RP5C01 on the A3000/A4000 -- a
@@ -479,8 +485,9 @@ pub struct Config {
     pub mouse_sensitivity: u8,
     /// When the host mouse is grabbed (`[input] mouse_capture` /
     /// `--mouse-capture`). Defaults to [`MouseCapture::Click`], the
-    /// historical click-the-display behaviour; `auto` grabs on focus, which
-    /// suits a fullscreen session where no host cursor is wanted.
+    /// historical click-the-display behaviour, which grabs unasked only in
+    /// a fullscreen window showing nothing but the display; `auto` grabs on
+    /// focus, which suits any session where no host cursor is wanted.
     pub mouse_capture: MouseCapture,
     /// Release a captured host mouse with middle click (`[input]
     /// middle_click_release`). Off by default, so middle click reaches the guest.
@@ -512,6 +519,17 @@ pub struct Config {
     /// electrically disconnected, so CIA-A strobes receive no FLAG acknowledge
     /// and port-B reads see the CIA's own pin state.
     pub parallel: ParallelConfig,
+    /// `[video_slot] card`: the card in the video slot.
+    pub video_slot: VideoSlotCard,
+    /// `[video_slot] media`: the card's host folder, when set.
+    pub video_slot_media: Option<PathBuf>,
+    /// `[video_slot] monitors`: open windows for the card's outputs.
+    pub video_slot_monitors: bool,
+    /// `[video_slot] preview_overlay`: the Toaster's interface over Preview.
+    pub video_slot_preview_overlay: bool,
+    /// `[video_slot] flyer`: a Video Flyer on the Zorro chain beside the
+    /// Toaster.
+    pub video_slot_flyer: bool,
 }
 
 /// How much of the overscan field the window presents. The
@@ -659,8 +677,13 @@ pub enum ShaderMode {
     /// like a slot-mask consumer tube.
     Mask,
     /// Scanlines and an aperture-grille phosphor mask together with
-    /// tube curvature and a corner vignette: the full CRT look.
+    /// tube curvature and a corner vignette: the full CRT look, modelled
+    /// on the RGB-fed 1084 monitor.
     Crt,
+    /// A domestic TV fed composite or RF: the CRT preset's tube face with
+    /// a softened, colour-bleeding picture, scanlines that swell on bright
+    /// lines, a slot mask and a glow around bright areas.
+    Tv,
     /// A user WGSL fragment shader loaded from this path at start-up.
     Custom(PathBuf),
 }
@@ -674,6 +697,7 @@ impl ShaderMode {
             ShaderMode::Scanlines => ShaderKind::Scanlines,
             ShaderMode::Mask => ShaderKind::Mask,
             ShaderMode::Crt => ShaderKind::Crt,
+            ShaderMode::Tv => ShaderKind::Tv,
             ShaderMode::Custom(_) => ShaderKind::Custom,
         }
     }
@@ -687,17 +711,19 @@ pub enum ShaderKind {
     Scanlines,
     Mask,
     Crt,
+    Tv,
     Custom,
 }
 
 impl ShaderKind {
     /// Every shader, in the order a picker offers them. `Custom` is last
     /// because it is the one that depends on a file being configured.
-    pub const MENU_ORDER: [ShaderKind; 5] = [
+    pub const MENU_ORDER: [ShaderKind; 6] = [
         ShaderKind::None,
         ShaderKind::Scanlines,
         ShaderKind::Mask,
         ShaderKind::Crt,
+        ShaderKind::Tv,
         ShaderKind::Custom,
     ];
 
@@ -710,6 +736,7 @@ impl ShaderKind {
             ShaderKind::Scanlines => "scanlines",
             ShaderKind::Mask => "mask",
             ShaderKind::Crt => "crt",
+            ShaderKind::Tv => "tv",
             ShaderKind::Custom => "custom",
         }
     }
@@ -723,9 +750,10 @@ impl ShaderKind {
             ShaderKind::None => "Disabled",
             ShaderKind::Scanlines => "Scanlines",
             ShaderKind::Mask => "Mask",
-            // Named for the monitor the preset is modelled on; the path of a
+            // Named for the set each preset is modelled on; the path of a
             // user shader is too long for a value column.
             ShaderKind::Crt => "CRT (1084)",
+            ShaderKind::Tv => "CRT (TV)",
             ShaderKind::Custom => "Custom",
         }
     }
@@ -973,7 +1001,9 @@ impl JoystickInputMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MouseCapture {
     /// Clicking the display takes the grab (the default). That click is a
-    /// window action and is not passed to the Amiga.
+    /// window action and is not passed to the Amiga. A fullscreen window
+    /// with the status bar hidden, and no strip under the display, has
+    /// nothing else to click, so there the grab is taken as in `Auto`.
     #[default]
     Click,
     /// Grab as soon as the window has the focus, and again whenever it
@@ -1246,6 +1276,15 @@ impl ParallelDevice {
 /// [`ParallelDevice::Printer`], and `sampler_input`/`sampler_gain_db` only for
 /// [`ParallelDevice::Sampler`]; the inactive fields are carried through so the
 /// configuration screen round-trips them unchanged.
+/// The card in the A2000/A3000/A4000 video slot (`[video_slot] card`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VideoSlotCard {
+    #[default]
+    None,
+    /// NewTek Video Toaster 4000 (`crate::toaster`).
+    Toaster,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParallelConfig {
     pub device: ParallelDevice,
@@ -1371,7 +1410,13 @@ pub const BOOT_PRI_NEVER: i8 = -128;
 /// (`createhd`) as well as CDs (`createcd`). A `.chd` is read to see which
 /// it holds; one that cannot be read (not there yet, say) keeps counting
 /// as a CD, so the open that follows reports the real problem.
+///
+/// A host optical drive (`D:`, `/dev/sr0`, `/dev/disk4`: see
+/// [`crate::cdrom::host`]) counts too, so any CD slot takes a real disc.
 pub fn is_cd_image_path(path: &std::path::Path) -> bool {
+    if crate::cdrom::host::is_host_drive(path) {
+        return true;
+    }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -1499,6 +1544,9 @@ pub struct ScsiConfig {
     pub timing: DriveTiming,
     /// Model the power-on spin-up of timed drives.
     pub spin_up: bool,
+    /// Tape drives by SCSI ID (`[[tape]]`). An ID holds a tape drive or a
+    /// `units` drive, never both.
+    pub tapes: [Option<TapeCartridge>; 7],
 }
 
 impl ScsiConfig {
@@ -1506,8 +1554,23 @@ impl ScsiConfig {
     /// `controller` with no ROM or drives fits nothing -- except an A2091 or
     /// A4091, which validation gives a bundled ROM, so `rom` is then set.
     pub fn enabled(&self) -> bool {
-        self.rom.is_some() || self.units.iter().any(Option::is_some)
+        self.rom.is_some()
+            || self.units.iter().any(Option::is_some)
+            || self.tapes.iter().any(Option::is_some)
     }
+}
+
+/// The cartridge in a `[[tape]]` drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapeCartridge {
+    /// A host directory (one file per tape file) or a single host file.
+    pub path: PathBuf,
+    /// The write-protect tab.
+    pub write_protect: bool,
+    /// What the cartridge is; `None` goes by what is at `path`.
+    pub kind: Option<crate::scsi::tape::Cartridge>,
+    /// Bytes of data the tape holds; `None` is a tape with no end.
+    pub capacity: Option<u64>,
 }
 
 /// `[copperhf]`: Copperline's own virtual hardfile controller
@@ -1585,8 +1648,8 @@ pub struct LideConfig {
     pub spin_up: bool,
 }
 
-/// `[recording]`: GIF clip settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `[recording]`: animated clip and video recording settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingConfig {
     /// Emulated seconds of presented frames the window keeps (default
     /// 10, at most `gifclip::MAX_CLIP_SECONDS`); 0 disables the ring and
@@ -1595,6 +1658,13 @@ pub struct RecordingConfig {
     /// Clip frame rate, 1 to `gifclip::MAX_CLIP_FPS`; 0 (the default)
     /// picks 25 on PAL and 30 on NTSC.
     pub clip_fps: u32,
+    /// What Save Clip writes: a GIF (the default) or a lossless APNG.
+    pub clip_format: crate::gifclip::ClipFormat,
+    /// What Record Video writes.
+    pub video_format: VideoFormat,
+    /// The ffmpeg MP4 recordings are made with; None looks for one
+    /// (`crate::ffmpeg::find`).
+    pub ffmpeg: Option<PathBuf>,
 }
 
 impl Default for RecordingConfig {
@@ -1602,6 +1672,50 @@ impl Default for RecordingConfig {
         Self {
             clip_seconds: crate::gifclip::DEFAULT_CLIP_SECONDS,
             clip_fps: 0,
+            clip_format: crate::gifclip::ClipFormat::default(),
+            video_format: VideoFormat::default(),
+            ffmpeg: None,
+        }
+    }
+}
+
+/// The file Record Video writes (`[recording] video_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoFormat {
+    /// The recorder's own AVI: lossless ZMBV video and PCM sound, made as
+    /// the recording runs. The default.
+    #[default]
+    Avi,
+    /// H.264 and AAC in an MP4, made from that AVI by the host's ffmpeg
+    /// once the recording stops (`crate::recorder::mp4`).
+    Mp4,
+}
+
+impl VideoFormat {
+    /// Every format, in the order a picker offers them.
+    pub const MENU_ORDER: [VideoFormat; 2] = [VideoFormat::Mp4, VideoFormat::Avi];
+
+    /// The config name (round-trips through [`parse_video_format`]).
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoFormat::Avi => "avi",
+            VideoFormat::Mp4 => "mp4",
+        }
+    }
+
+    /// What a picker shows the user.
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            VideoFormat::Avi => "AVI (lossless)",
+            VideoFormat::Mp4 => "MP4 (H.264, via ffmpeg)",
+        }
+    }
+
+    /// The short form a menu row shows as its value.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            VideoFormat::Avi => "AVI",
+            VideoFormat::Mp4 => "MP4",
         }
     }
 }
@@ -1635,9 +1749,10 @@ impl CartridgeConfig {
     pub fn parse_model(value: &str) -> Result<Option<crate::cartridge::CartridgeModel>> {
         match value.trim().to_ascii_lowercase().as_str() {
             "none" | "" => Ok(None),
+            "demon2" => Ok(Some(crate::cartridge::CartridgeModel::Demon2)),
             "hrtmon" => Ok(Some(crate::cartridge::CartridgeModel::Hrtmon)),
             other => Err(anyhow!(
-                "unknown cartridge model {other:?} (expected \"none\" or \"hrtmon\")"
+                "unknown cartridge model {other:?} (expected \"none\", \"hrtmon\" or \"demon2\")"
             )),
         }
     }
@@ -1686,6 +1801,13 @@ pub struct Emulation {
     /// as an output frame-skip level. See [`WarpSpeed`]. Adjustable at runtime
     /// from the Emulator menu and the keyboard.
     pub warp_speed: WarpSpeed,
+    /// Whether warp yields to real-time pacing while the operator holds a
+    /// host key or a button on the guest's mouse, and for a short grace
+    /// after the last one is let go, so held keys do not repeat and the
+    /// clicks of a double-click land close enough together. On by default;
+    /// off keeps warp at full speed through live input. Toggled at runtime
+    /// from the Warp Settings menu.
+    pub warp_input_yield: bool,
     /// Warp boot: run unpaced from power-on until the boot storage
     /// (floppy/HDD LEDs) has been idle for [`Emulation::warp_boot_idle`]
     /// emulated seconds, then resume real-time pacing. Windowed sessions
@@ -2000,6 +2122,10 @@ pub struct AudioConfig {
     /// `None` when unset (a bare `--audio-stems` then requires an explicit
     /// `--audio-stems-mode`, per the CLI's own validation).
     pub stem_granularity: Option<Vec<crate::audio::mux::StemGranularity>>,
+    /// Milliseconds of sound the live output keeps ahead of the host's
+    /// device, 50-1000: how long the machine may fall behind real time
+    /// before the sound stops. The default is `audio::DEFAULT_LIVE_LEAD_MS`.
+    pub live_lead_ms: u32,
 }
 
 impl Default for AudioConfig {
@@ -2014,6 +2140,7 @@ impl Default for AudioConfig {
             stereo_separation: 100,
             filter: AudioFilterMode::Auto,
             stem_granularity: None,
+            live_lead_ms: crate::audio::DEFAULT_LIVE_LEAD_MS,
         }
     }
 }
@@ -2415,6 +2542,13 @@ impl CpuModel {
         matches!(self, CpuModel::M68060 | CpuModel::M68EC060)
     }
 
+    /// Whether this is a 68040-family part (full or EC). Only the full
+    /// 68040 has the FPU whose unimplemented instructions and unsupported
+    /// data types `[cpu] unimplemented` governs.
+    pub fn is_68040(self) -> bool {
+        matches!(self, CpuModel::M68040 | CpuModel::M68EC040)
+    }
+
     /// Whether the external address bus is 32 bits wide. Only the 68000,
     /// 68010 and 68EC020 bring out 24 address lines, so they cannot reach
     /// Zorro III space or the big-box CPU-slot RAM.
@@ -2464,10 +2598,11 @@ impl CpuModel {
     }
 }
 
-/// What a 68060 does with the instructions dropped from its silicon:
-/// faithful traps (the OS-side 68060.library emulates them, as on real
-/// accelerator boards) or direct native execution for systems without
-/// the library.
+/// What a 68060 does with the instructions dropped from its silicon, and a
+/// 68040 with the floating-point instructions and data types its FPU leaves
+/// to software: faithful traps (the OS-side 68060.library or 68040.library
+/// emulates them, as on real hardware) or direct native execution for
+/// systems without the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum UnimplementedPolicy {
     #[default]
@@ -2536,8 +2671,8 @@ pub enum MachineModel {
     /// A500 Rev 6A: the ECS "Fatter" 8372A Agnus (1 MiB chip reach, software
     /// PAL/NTSC switch) with the original OCS 8362 Denise.
     A500,
-    /// Early A500 (Rev 3/5), equivalent to an A2000: the 512 KiB OCS "Fat
-    /// Agnus" (8370/8371) with OCS 8362 Denise.
+    /// Early A500 (Rev 3/5), the same chips as an early (Rev 4.x) A2000: the
+    /// 512 KiB OCS "Fat Agnus" (8370/8371) with OCS 8362 Denise.
     A500Ocs,
     A500Plus,
     A600,
@@ -2566,6 +2701,13 @@ pub enum MachineModel {
     /// Ramsey-07 with the same stock 4 MB of motherboard fast RAM. Same
     /// story on Gayle and slow RAM as the A3000.
     A4000,
+    /// A2000 (B2000 Rev 6.x): the A500 Rev 6A chips on a big-box board --
+    /// the 1 MiB ECS 8372A Agnus with the OCS 8362 Denise and a 68000 at
+    /// 7.09 MHz -- with the board's 1 MiB of soldered RAM all chip RAM, no
+    /// $C00000 RAM, and the battery-backed OKI MSM6242 clock. Gary decodes
+    /// the motherboard exactly as on the A500; the five Zorro II slots are
+    /// the autoconfig chain every profile has.
+    A2000,
 }
 
 /// Identity of a ROM image: its length and a CRC-32 of its bytes. Enough to
@@ -2611,6 +2753,8 @@ impl RomId {
 /// swapped Kickstart of the same machine shape is still flagged.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MachineDescriptor {
+    #[serde(default)]
+    pub buster_revision: crate::buster::Revision,
     pub cpu: CpuModel,
     pub chip_ram_bytes: usize,
     pub fast_ram_bytes: usize,
@@ -2637,6 +2781,7 @@ impl Default for MachineDescriptor {
     /// the loaded `Config` and the in-memory ROM.
     fn default() -> Self {
         Self {
+            buster_revision: Default::default(),
             cpu: CpuModel::M68000,
             chip_ram_bytes: 512 * 1024,
             fast_ram_bytes: 0,
@@ -2719,6 +2864,12 @@ impl MachineDescriptor {
         let mut diffs = Vec::new();
         if self.machine != other.machine {
             diffs.push(format!("profile {:?} -> {:?}", self.machine, other.machine));
+        }
+        if self.buster_revision != other.buster_revision {
+            diffs.push(format!(
+                "Buster {:?} -> {:?}",
+                self.buster_revision, other.buster_revision
+            ));
         }
         if self.cpu != other.cpu {
             diffs.push(format!("cpu {:?} -> {:?}", self.cpu, other.cpu));
@@ -2867,6 +3018,7 @@ impl Default for Config {
                 pacing_budget: PacingBudget::Cycles,
                 realtime_priority: false,
                 warp_speed: WarpSpeed::default(),
+                warp_input_yield: true,
                 warp_boot: false,
                 warp_boot_idle: 10.0,
                 warp_until: None,
@@ -2898,6 +3050,7 @@ impl Default for Config {
             agnus_revision: AgnusRevision::Ecs8372Rev4,
             denise_revision: DeniseRevision::Ocs,
             machine: None,
+            buster: crate::buster::Revision::Absent,
             gate_array: GateArray::None,
             mem_controller: MemController::None,
             rom_scsi_device_disable: false,
@@ -2913,6 +3066,7 @@ impl Default for Config {
             cd_image_path: None,
             cd_insert_delay_secs: 0.0,
             cd32_nvram_path: None,
+            cdtv_bookmark_path: None,
             // The default machine is the A500 Rev 6A, which had no battery
             // clock; only the A500+/CDTV profiles fit one (see
             // machine_profile_defaults).
@@ -2978,6 +3132,11 @@ impl Default for Config {
             parallel_joysticks: [false; 2],
             serial: SerialConfig::default(),
             parallel: ParallelConfig::default(),
+            video_slot: VideoSlotCard::None,
+            video_slot_media: None,
+            video_slot_monitors: true,
+            video_slot_preview_overlay: false,
+            video_slot_flyer: false,
             paths: crate::pathconf::Paths::default(),
         }
     }
@@ -3182,6 +3341,7 @@ impl Config {
     /// [`MachineDescriptor::set_rom_fingerprint`] once the machine is built.
     pub fn descriptor(&self) -> MachineDescriptor {
         MachineDescriptor {
+            buster_revision: self.buster,
             cpu: self.cpu,
             chip_ram_bytes: self.chip_ram_bytes,
             fast_ram_bytes: self.fast_ram_bytes,
@@ -3406,9 +3566,11 @@ pub struct ConfigOverrides {
     /// Show the MT-32's front panel (`--mt32-panel`). Same as
     /// `[serial] mt32_panel`.
     pub mt32_panel: Option<bool>,
-    /// Freezer cartridge (`--cartridge MODEL`): "none" or "hrtmon". Same
-    /// parser as `[cartridge] model`.
+    /// Freezer model (`--cartridge none|hrtmon|demon2`). Same parser as
+    /// `[cartridge] model`.
     pub cartridge: Option<String>,
+    /// Cartridge image (`--cartridge-rom PATH`). Same as `[cartridge] rom`.
+    pub cartridge_rom: Option<String>,
     /// Real host disks given to the machine (`--host-disk DEVICE [ATTACH]`, or
     /// `--host-disk-read-only` for the protected form), in command-line order.
     pub host_disks: Vec<HostDiskArg>,
@@ -3453,6 +3615,8 @@ impl ConfigOverrides {
             && self.chip.is_none()
             && self.fast.is_none()
             && self.slow.is_none()
+            && self.pcmcia_cf.is_none()
+            && self.pcmcia_sram.is_none()
             && self.ram_init.is_none()
             && self.motherboard.is_none()
             && self.accelerator.is_none()
@@ -3478,6 +3642,7 @@ impl ConfigOverrides {
             && self.run_ahead_frames.is_none()
             && self.serial.is_none()
             && self.serial_connect.is_none()
+            && self.serial_device.is_none()
             && self.serial_session.is_none()
             && self.midi_out.is_none()
             && self.midi_in.is_none()
@@ -3819,6 +3984,9 @@ impl ConfigOverrides {
         }
         if let Some(panel) = self.mt32_panel {
             raw.serial.mt32_panel = Some(panel);
+        }
+        if let Some(rom) = &self.cartridge_rom {
+            raw.cartridge.rom = Some(rom.clone());
         }
         if let Some(model) = &self.cartridge {
             raw.cartridge.model = Some(model.clone());

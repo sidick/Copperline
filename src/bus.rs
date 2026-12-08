@@ -5,9 +5,10 @@
 //! typed read/write methods for memory-mapped devices.
 
 use crate::chipset::agnus::{
-    bitplane_dma_planes_for_fmode, sprite_dma_disabled_by_bitplane_ddf, wide_fetch_word_address,
-    Agnus, AgnusRevision, AgnusTick, VideoStandard, BEAMCON0_DUAL, COLORCLOCKS_PER_LINE,
-    NTSC_LINES, NTSC_LONG_COLORCLOCKS_PER_LINE, PAL_LINES,
+    bitplane_dma_planes_for_fmode, sprite_ctl_vstart_high, sprite_dma_disabled_by_bitplane_ddf,
+    sprite_vstart_from_words, sprite_vstop_from_ctl, wide_fetch_word_address, Agnus, AgnusRevision,
+    AgnusTick, VideoStandard, BEAMCON0_DUAL, COLORCLOCKS_PER_LINE, NTSC_LINES,
+    NTSC_LONG_COLORCLOCKS_PER_LINE, PAL_LINES,
 };
 use crate::chipset::blitter::{BlitBusAccess, Blitter};
 use crate::chipset::cia::{
@@ -33,6 +34,12 @@ use std::io::Write;
 
 const CHIP_BUS_SLOT_CCK: u32 = 1;
 const BLITTER_DEADLINE_SLOT_SCAN_LIMIT: u32 = 64;
+/// Longest `[cpu] jit` batch from local memory, in colour clocks, whatever
+/// the event horizon says. It once was the only bound on host-driven
+/// devices, which now cap the horizon themselves
+/// (`event_horizon::UNPREDICTABLE_DEVICE_CAP_CCK`); it stays as the JIT's
+/// batch granularity, which interrupt latency under the JIT depends on.
+const JIT_BATCH_CEILING_CCK: u32 = 64;
 
 // Number of consecutive CPU bus-miss color clocks a busy "nice" (BLTPRI=0)
 // blitter holds the chip bus before yielding one slot to the waiting CPU.
@@ -229,7 +236,6 @@ fn diag_sprcap_matches(want: &str, beam_y: i32) -> bool {
     let want = want.trim();
     want == "all" || want.parse::<i32>().ok() == Some(beam_y)
 }
-const CPU_COPPER_BOTTOM_PALETTE_MIN_VPOS: u32 = 0xC0;
 const DMACON_DSKEN: u16 = 1 << 4;
 const DMACON_SPREN: u16 = 1 << 5;
 const DMACON_BLTEN: u16 = 1 << 6;
@@ -305,8 +311,13 @@ const DENISE_COLLISION_MATCH_DELAY_CCK: u32 = 2;
 const AGNUS_WRITE_EFFECT_DELAY_CCK: u32 = 2;
 const BPLCON0_ECSENA: u16 = 1 << 0;
 const BPLCON0_SHRES: u16 = 1 << 6;
+const BPLCON2_KILLEHB: u16 = 1 << 9;
+const BPLCON3_EXTBLKEN: u16 = 1 << 0;
 const BPLCON3_BRDSPRT: u16 = 1 << 1;
 const BPLCON3_BRDRBLNK: u16 = 1 << 5;
+/// The four BPLCON3 flip-flops ECS Denise (8373) has: BRDRBLNK, BRDNTRAN,
+/// ZDCLKEN and EXTBLKEN. Every other bit of the register is Lisa's.
+const BPLCON3_ECS_DENISE_BITS: u16 = 0x0035;
 const BPLCON3_SPRES_MASK: u16 = 0x00C0;
 const BPLCON3_SPRES_LORES: u16 = 0x0040;
 const BPLCON3_SPRES_HIRES: u16 = 0x0080;
@@ -362,6 +373,9 @@ pub struct CapturedSpriteLine {
     pub sprite: usize,
     pub hstart: i32,
     pub hsub_70ns: bool,
+    /// AGA: SPRxCTL bit 3, a further 35 ns of horizontal position.
+    #[serde(default)]
+    pub hsub_35ns: bool,
     pub beam_y: i32,
     /// First (or only) data/mask word pair; AGA wide fetches carry the
     /// remaining words in the `_ext` arrays.
@@ -412,8 +426,8 @@ struct DisplaySpriteDmaState {
     /// the stale side, and with DMA off an armed channel keeps displaying
     /// this line until a CTL fetch or poke disarms it.
     last_line: Option<DisplaySpriteLineData>,
-    /// Display line of the last DATA fetch: with SSCAN2 the hardware
-    /// fetches on every other line and redisplays in between.
+    /// Diagnostic history retained for save-state compatibility. DMA
+    /// eligibility comes from SPRxPOS and the current vertical comparator.
     last_data_fetch_vpos: i32,
     /// DATA word(s) fetched by the sprite's first DMA slot, sampled at that
     /// slot's beam time, awaiting the second slot to assemble the line.
@@ -454,18 +468,20 @@ impl Default for DisplaySpriteDmaState {
 
 impl DisplaySpriteDmaState {
     /// A POS word (fetch or poke) replaces the vertical start's low bits,
-    /// keeping the CTL-supplied high bit.
+    /// keeping the CTL-supplied high bits.
     fn poke_pos(&mut self, value: u16) {
         self.pos = value;
-        self.vstrt = (self.vstrt & 0x100) | i32::from(value >> 8);
+        self.vstrt = (self.vstrt & 0x300) | i32::from(value >> 8);
     }
 
-    /// A CTL word (fetch or poke) supplies vstart's high bit and the whole
-    /// vstop, and disarms the channel's display latches.
-    fn poke_ctl(&mut self, value: u16) {
+    /// A CTL word (fetch or poke) supplies vstart's high bits and the whole
+    /// vstop, and disarms the channel's display latches. `v9` says the
+    /// comparators are ten bits wide (ECS Agnus, Alice), so SV9 and EV9
+    /// count; on OCS those CTL bits do nothing.
+    fn poke_ctl(&mut self, value: u16, v9: bool) {
         self.ctl = value;
-        self.vstrt = (self.vstrt & 0x0FF) | (i32::from(value & 0x0004) << 6);
-        self.vstop = (i32::from(value & 0x0002) << 7) | i32::from(value >> 8);
+        self.vstrt = (self.vstrt & 0x0FF) | sprite_ctl_vstart_high(value, v9);
+        self.vstop = sprite_vstop_from_ctl(value, v9);
         self.last_line = None;
     }
 
@@ -517,6 +533,16 @@ struct BitplaneBplcon0Delay {
 struct BitplaneDdfStartMiss {
     vpos: u32,
     ddfstart: u32,
+}
+
+/// The DDFSTOP value that governs the rest of line `vpos` for the
+/// wide-FMODE value window, held because the run it ended was already over
+/// when a later DDFSTOP write reached the comparator (see
+/// `Bus::record_ddfstop_write_after_run_end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct BitplaneDdfStopHeld {
+    vpos: u32,
+    ddfstop: u16,
 }
 
 /// Cache key for the memoized bitplane slot plan: every register input that
@@ -689,6 +715,8 @@ impl Default for WideBitplaneHotLine {
 struct DisplaySpriteLineData {
     hstart: i32,
     hsub_70ns: bool,
+    #[serde(default)]
+    hsub_35ns: bool,
     data: u16,
     datb: u16,
     data_ext: [u16; 3],
@@ -732,6 +760,7 @@ pub(crate) struct RollbackState {
     frame_lines: [u32; 2],
     h_windows: [Option<(i32, u32)>; 2],
     v_windows: [Option<(i32, u32)>; 2],
+    h_blank: Option<(u32, u32)>,
 }
 
 // Save-state note: Bus and everything it owns derive serde so a snapshot can
@@ -770,6 +799,13 @@ pub struct Bus {
     /// Agnus revision's address-bus reach. Single owner; refreshed by
     /// configure_chip_dma_masks().
     chip_dma_mask: u32,
+    /// Agnus's second DRAM bank is the trapdoor RAM (an 8372A strapped for
+    /// 512 KiB of chip RAM): DMA addresses with A19 set reach `mem.slow_ram`
+    /// instead of the chip RAM image. Refreshed by configure_chip_dma_masks();
+    /// states saved before it existed load with the earlier wrap-to-chip
+    /// behaviour their pointer masks were saved with.
+    #[serde(default)]
+    dma_second_bank: bool,
     pub blitter: Blitter,
     pub floppy: FloppyController,
     /// Host-side Centronics peripheral. The CIA-A PC/data and FLAG signals are
@@ -779,15 +815,25 @@ pub struct Bus {
     parallel_port: Box<dyn crate::parallel::ParallelPort>,
     /// Card in the video slot (`crate::videoslot`), watching Denise's
     /// output and optionally driving the parallel data pins. Host-attached
-    /// like the parallel peripheral, so it survives save-state loads.
-    #[serde(skip)]
+    /// like the parallel peripheral, so the card itself survives save-state
+    /// loads; a state carries only what the card says is its emulated
+    /// state (`VideoSlotDevice::save_state`), which a load hands to the
+    /// session's card in `adopt_host_resources`.
+    #[serde(default, with = "crate::videoslot::state_serde")]
     video_slot: Option<Box<dyn crate::videoslot::VideoSlotDevice>>,
+    /// Scratch for the video-slot card's sound on its way to Paula's mixer.
+    #[serde(skip)]
+    video_slot_audio: Vec<(f32, f32)>,
     #[serde(skip)]
     video_slot_live: crate::videoslot::LiveFieldCache,
     #[serde(skip)]
     video_slot_fb: Vec<u32>,
     #[serde(skip)]
     video_slot_scratch: Vec<u32>,
+    /// Render inputs for a card that paints its own fields, refilled from
+    /// the frame each time round.
+    #[serde(skip)]
+    video_slot_inputs: crate::videoslot::RenderInputPool,
     /// `[chipset] genlock`: a stand-alone genlock is fitted.
     #[serde(default)]
     genlock_configured: bool,
@@ -849,12 +895,14 @@ pub struct Bus {
     /// accesses route here through the [`crate::zorro_device::ZorroDevice`]
     /// boundary. Serialized inline with the bus.
     pub devices: Vec<crate::zorro_device::BoardDevice>,
+    #[serde(default)]
+    pub(crate) buster: crate::buster::Buster,
     /// Emulated-time deadline keeping the front-panel HDD LED lit after the
     /// most recent Gayle IDE activity, so short synchronous transfers stay
     /// visible for a human-perceptible stretch.
     hdd_led_until_cck: u64,
     /// One-time diagnostic when software writes BPLCON3 and the write is
-    /// dropped (OCS Denise, or ECS with ENBPLCN3 clear).
+    /// dropped (OCS Denise has no such register).
     bplcon3_drop_warned: bool,
     /// AGA 32-bit fetch latch: the aligned chip longwords the CPU most
     /// recently fetched opcode words from (two entries, so a tight loop
@@ -924,13 +972,9 @@ pub struct Bus {
     /// The dormant-retarget rule above only applies to the matching list.
     copper_current_list: u8,
 
-    /// Paula interrupt bits that were pending when the current
-    /// autovector was delivered. CPU INTREQ clears use this to tell
-    /// ordinary palette setup apart from beam-timed Copper interrupt
-    /// palette changes.
+    /// Paula interrupt bits (INTENA & CPU-visible INTREQ) that were
+    /// pending when the most recent autovector was acknowledged.
     pub delivered_irq_pending: u16,
-    pub(crate) pending_copper_irq_beam: Option<(u32, u32)>,
-    pub(crate) delivered_copper_irq_beam: Option<(u32, u32)>,
     coper_cpu_irq_delay_cck: u32,
 
     /// Per-source instruction-boundary recognition deadlines, configured by
@@ -954,25 +998,30 @@ pub struct Bus {
     /// the former unmeasured external-pin path.
     #[serde(default)]
     irq_cia_request_mask: u16,
+    /// Sources a CPU write masked in INTENA while they were still requested
+    /// in INTREQ, on machines outside the measured 68000 poll model. Each
+    /// stays eligible at the IPL inputs from `irq_masked_pulse_from` until
+    /// `irq_masked_pulse_until` (see note_cpu_masked_irq_sources).
+    #[serde(default)]
+    irq_masked_pulse: u16,
+    #[serde(default)]
+    irq_masked_pulse_from: [u64; 16],
+    #[serde(default)]
+    irq_masked_pulse_until: [u64; 16],
     /// Configured IPL-pipe length in cck (from COPPERLINE_IRQ_LATENCY_CCK or the
     /// default); 0 disables the pipe and the cpu.rs boundary-sampling delay. A
     /// field (not a global) so tests can set it per-instance -- mechanism tests
     /// run with 0 to deliver IRQs immediately.
     pub(crate) irq_latency_setting: u32,
 
-    /// Palette snapshots written by CPU interrupt handlers. The top
-    /// snapshot captures the display-start palette; the bottom
-    /// snapshot tracks beam-timed Copper interrupt palettes used for
-    /// buffer reuse decisions.
-    pub beam_top_palette: Palette,
-    pub beam_bottom_palette: Palette,
-    pub beam_bottom_palette_valid: bool,
-    cpu_palette_target: CpuPaletteTarget,
-    cpu_palette_target_writes: u8,
-    cpu_palette_target_beam: Option<(u32, u32)>,
     current_frame_render_base: RenderRegisterSnapshot,
     last_frame_render_base: Option<RenderRegisterSnapshot>,
     current_frame_render_events: Vec<BeamRegisterWrite>,
+    /// Render writes journaled before the field wrap whose effect lands on
+    /// the next field's first line (`record_render_write`). They open the
+    /// next field's journal at the wrap instead of replaying in this one.
+    #[serde(default)]
+    next_field_render_events: Vec<BeamRegisterWrite>,
     current_frame_collision_events: Vec<BeamRegisterWrite>,
     current_frame_collision_control_events: Vec<BeamRegisterWrite>,
     current_frame_collision_bpldat_events: Vec<BeamRegisterWrite>,
@@ -982,26 +1031,22 @@ pub struct Bus {
     current_frame_collision_sprite_index: Option<BeamEventIndex>,
     current_frame_collision_may_have_dual_playfield: bool,
     last_frame_render_events: Vec<BeamRegisterWrite>,
-    beam_bottom_palette_events: Vec<BeamRegisterWrite>,
-    pending_beam_bottom_palette_events: Vec<BeamRegisterWrite>,
-    last_frame_beam_bottom_palette_events: Vec<BeamRegisterWrite>,
-    current_frame_beam_top_palette: Palette,
-    last_frame_beam_top_palette: Palette,
-    last_frame_beam_top_palette_end: Palette,
-    last_frame_beam_bottom_palette: Palette,
-    last_frame_beam_bottom_palette_valid: bool,
+    #[serde(with = "crate::bytes_serde")]
     current_frame_chip_ram: Vec<u8>,
+    #[serde(with = "crate::bytes_serde::arc")]
     last_frame_chip_ram: std::sync::Arc<Vec<u8>>,
     current_frame_chip_ram_writes: Vec<BeamChipRamWrite>,
     last_frame_chip_ram_writes: Vec<BeamChipRamWrite>,
     current_frame_bitplane_rows: Vec<Option<CapturedBitplaneRow>>,
     last_frame_bitplane_rows: std::sync::Arc<Vec<Option<CapturedBitplaneRow>>>,
-    /// The interlaced field completed before the last one, retained with
-    /// private copies of its chip RAM and captured rows so a native
-    /// screenshot can weave the two fields of a laced picture. Cleared by
-    /// any non-laced frame wrap. A render cache, not emulated state.
+    /// The interlaced fields completed before the last one, newest first,
+    /// up to `deinterlace::WEAVE_FLIP_FIELDS` of them, each retained with
+    /// private copies of its chip RAM and captured rows. A native
+    /// screenshot weaves the newest with the last frame, and the older ones
+    /// corroborate its weave order (`screenshot::render_native`). Cleared
+    /// by any non-laced frame wrap. A render cache, not emulated state.
     #[serde(skip)]
-    native_previous_field: Option<Box<crate::video::bitplane::RenderInput>>,
+    native_previous_fields: std::collections::VecDeque<Box<crate::video::bitplane::RenderInput>>,
     /// Released completed-frame rows retained for their eight plane
     /// allocations. Transient: captured contents are never reused, only the
     /// backing capacities.
@@ -1048,10 +1093,12 @@ pub struct Bus {
     /// window plus bitplane pointers during that line for a status bar at
     /// 285-300; the level test resumed fetching in the tail of line 284
     /// and raced the pointer writes, shearing the bar. Re-evaluated at
-    /// every line start (the video standard's fixed line 312 PAL / 262
-    /// NTSC forces a reset, so a window whose DIWSTOP the beam never
-    /// reaches stays open only to the end of its own frame; the frame
-    /// wrap's line zero then runs its own comparators) and after DIW
+    /// every line start (the last line of the field being scanned forces
+    /// a reset -- 312 PAL / 262 NTSC, one line earlier on an interlaced
+    /// short field, line zero of the next field on the A1000's DIP Agnus
+    /// -- so a window whose DIWSTOP the beam never reaches
+    /// stays open only to the end of its own field; the frame wrap's line
+    /// zero then runs its own comparators) and after DIW
     /// writes. `None` means no evaluation has happened on this timeline
     /// (unit fixtures that teleport the beam and poke registers), which
     /// falls back to the level test. Serialized: the value is
@@ -1067,11 +1114,11 @@ pub struct Bus {
     /// vs ECS/AGA VARBEAMEN programmable scan); see `FrameGeometry`.
     current_frame_geometry: FrameGeometry,
     last_frame_geometry: FrameGeometry,
-    /// Sync-anchored presentation window latched at the frame wrap with the
+    /// Presentation glass window latched at the frame wrap with the
     /// geometry, so the presented frame never mixes its latched geometry
-    /// with sync registers rewritten after the wrap. A pure presentation
-    /// cache: never serialized (restored None and recomputed after a state
-    /// load, like `FrameGeometry::frame_lines`).
+    /// with blank or sync registers rewritten after the wrap. A pure
+    /// presentation cache: never serialized (restored None and recomputed
+    /// after a state load, like `FrameGeometry::frame_lines`).
     #[serde(skip)]
     current_frame_presentation_h_window: Option<(i32, u32)>,
     #[serde(skip)]
@@ -1080,6 +1127,16 @@ pub struct Bus {
     current_frame_presentation_v_window: Option<(i32, u32)>,
     #[serde(skip)]
     last_frame_presentation_v_window: Option<(i32, u32)>,
+    /// The programmed horizontal blank the frame in progress last ran a
+    /// retrace under (`retrace_horizontal_blank`, sampled as the beam
+    /// reaches each line's programmed sync pulse), which sets that frame's
+    /// horizontal glass. Software can clear BPLCON3.EXTBLKEN partway down
+    /// a frame as a side effect -- a Copper list selecting an AGA palette
+    /// bank writes the whole register -- and the mode's active line is
+    /// still the span it blanked around. Emulated history, so it
+    /// round-trips through a state.
+    #[serde(default)]
+    frame_horizontal_blank: Option<(u32, u32)>,
     lazy_collision_vpos: u32,
     lazy_collision_hpos: u32,
     /// Sticky gate for the per-frame collision accumulation. Collision results
@@ -1363,8 +1420,8 @@ pub struct Bus {
     // device is actually observed (a CIA/custom/peripheral access) or at an
     // instruction boundary (interrupt recognition). The CIA E-clock divider and
     // every device tick are exact under batching, so observable timing is
-    // unchanged. Transient (always flushed to zero at frame boundaries, where
-    // save states are taken), so skipped from serialization.
+    // unchanged. Transient: flushed to zero at the end of every CPU slice,
+    // and a state is only taken between slices, so skipped from serialization.
     #[serde(skip)]
     pending_device_cck: u32,
     #[serde(skip)]
@@ -1394,8 +1451,10 @@ pub struct Bus {
     /// audio/sprite DMA, or a mapped CPU read). CPU reads of unmapped addresses
     /// float to this, like the Agnus-arbitrated chip bus on real hardware, which
     /// is dominated by display DMA (often 0 on a blank screen) -- not a fixed
-    /// all-ones pattern. Transient; re-established by DMA after a state load.
-    #[serde(skip)]
+    /// all-ones pattern. Carried in a state so an open-bus read before the
+    /// next DMA word sees the same value after a load; states from before it
+    /// was written read 0.
+    #[serde(default)]
     pub(crate) data_bus: u16,
     device_clock: DeviceClock,
     emulated_cck: u64,
@@ -1437,6 +1496,8 @@ pub struct Bus {
     bitplane_dmacon_delay: Option<BitplaneDmaconDelay>,
     bitplane_bplcon0_delay: Option<BitplaneBplcon0Delay>,
     bitplane_ddfstart_miss: Option<BitplaneDdfStartMiss>,
+    #[serde(default)]
+    bitplane_ddfstop_held: Option<BitplaneDdfStopHeld>,
     /// Memoized bitplane fetch plans for `bitplane_slot_active_at`, keyed on
     /// the registers that feed it. The arbiter asks for bitplane ownership on
     /// every slot candidate, and mid-line fetch-shape changes can alternate
@@ -1482,15 +1543,12 @@ pub struct Bus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum CpuPaletteTarget {
-    Top,
-    Bottom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BeamWriteSource {
+    // States saved by 1.3 and earlier tag some CPU palette writes
+    // `CpuCopperIrq`, a render-only attribution that is gone; they load as
+    // the CPU writes they were.
+    #[serde(alias = "CpuCopperIrq")]
     Cpu,
-    CpuCopperIrq,
     Copper,
 }
 
@@ -1584,7 +1642,6 @@ fn custom_register_cpu_addr(addr: u64) -> u32 {
 fn beam_write_source_name(source: BeamWriteSource) -> &'static str {
     match source {
         BeamWriteSource::Cpu => "cpu",
-        BeamWriteSource::CpuCopperIrq => "cpu_copper_irq",
         BeamWriteSource::Copper => "copper",
     }
 }
@@ -1708,7 +1765,6 @@ impl BeamChipRamWrite {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn from_bytes(vpos: u32, hpos: u32, offset: u32, src: &[u8]) -> Self {
         let mut bytes = [0; 4];
         let len = src.len().min(bytes.len());
@@ -1739,6 +1795,13 @@ pub struct RenderRegisterSnapshot {
     /// (no HARDDIS/VARBEAMEN) is what nearly all such states hold.
     #[serde(default)]
     pub beamcon0_lifts_ddf_stop: bool,
+    /// The fitted Denise. The replay needs it where the same BPLCON0
+    /// decodes differently per chip: ECS Denise pairs super-hi-res pixels
+    /// into one colour register, Lisa looks every pixel up. Fixed per
+    /// machine and recaptured each frame, so a state written before the
+    /// field reads OCS only until the next frame starts.
+    #[serde(default)]
+    pub denise_revision: DeniseRevision,
     pub dmacon: u16,
     pub bplcon0: u16,
     pub bplcon1: u16,
@@ -1781,6 +1844,21 @@ pub struct RenderRegisterSnapshot {
     pub long_field: bool,
 }
 
+impl RenderRegisterSnapshot {
+    /// The same snapshot with the sprite registers taken from the
+    /// hardware-true view (CPU/Copper writes and sprite DMA fetches) instead
+    /// of the CPU/Copper write shadow. With sprite DMA idle that view is
+    /// what Denise's display latches hold.
+    pub(crate) fn with_hardware_sprite_latch(mut self) -> Self {
+        self.sprpos = self.spr_hw_pos;
+        self.sprctl = self.spr_hw_ctl;
+        self.sprdata = self.spr_hw_data;
+        self.sprdatb = self.spr_hw_datb;
+        self.spr_armed = self.spr_hw_armed;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuBusAccessKind {
     Fetch,
@@ -1791,7 +1869,9 @@ pub enum CpuBusAccessKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CpuBusSamplePhase {
+    /// Before the granted chip-bus slot.
     Start,
+    /// After the granted slot, before the cycle's trailing colour clock.
     End,
 }
 
@@ -2740,7 +2820,12 @@ pub struct FrontPanelStatus {
     /// effective audio filter: the user's filter override changes the
     /// mix, never the LED.
     pub power_led_bright: bool,
+    /// The case's floppy LED: lit while any drive's motor is latched on.
     pub fdd_led_on: bool,
+    /// DF0-DF3's own activity LEDs, each following that drive's motor
+    /// latch whether or not it is selected; dark for a drive that is not
+    /// connected.
+    pub fdd_drive_leds: [bool; 4],
     pub fdd_track: Option<u8>,
     /// HDD activity LED: None on machines without an IDE port (no Gayle),
     /// Some(on) when the machine has one.
@@ -2760,6 +2845,7 @@ impl Default for FrontPanelStatus {
         Self {
             power_led_bright: true,
             fdd_led_on: false,
+            fdd_drive_leds: [false; 4],
             fdd_track: None,
             hdd_led: None,
             cd_led: None,
@@ -3093,7 +3179,11 @@ impl ControllerPort {
             | PortDevice::LightPen
             | PortDevice::None => mouse_joydat(self.counter_x, self.counter_y),
             PortDevice::Joystick | PortDevice::Cd32Pad => {
-                digital_joydat(self.up, self.down, self.left, self.right)
+                // The switches drive the quadrature inputs, which are bits
+                // 1-0 of each counter; bits 7-2 are still the counter the
+                // chip holds (and JOYTEST loads) whatever is plugged in.
+                (mouse_joydat(self.counter_x, self.counter_y) & !JOYDAT_QUADRATURE_BITS)
+                    | digital_joydat(self.up, self.down, self.left, self.right)
             }
             PortDevice::Analogue => {
                 // Paddle buttons are switches on the LEFT/RIGHT lines, which
@@ -3412,6 +3502,31 @@ impl InputState {
         }
     }
 
+    /// Whether the switch [`Self::set_mouse_button`] drives for `index`
+    /// is closed right now.
+    pub fn mouse_button_held(&self, port: usize, index: u8) -> bool {
+        if Self::parallel_index(port).is_some() {
+            return false;
+        }
+        let p = &self.ports[Self::port_index(port)];
+        match index {
+            0 if p.device == PortDevice::LightPen => p.button3,
+            0 => p.fire,
+            1 => p.button2,
+            _ => p.button3,
+        }
+    }
+
+    /// A port's lines as one `ControllerPort` view, whichever connector it
+    /// is on: the game ports as they are, the adapter's sockets through
+    /// [`ParallelJoystick::as_controller_port`].
+    pub fn port_view(&self, port: usize) -> ControllerPort {
+        match Self::parallel_index(port) {
+            Some(i) => self.parallel_joysticks[i].as_controller_port(),
+            None => self.ports[Self::port_index(port)],
+        }
+    }
+
     /// Set a port's digital-joystick state. Engages the Joystick device on a
     /// Mouse or empty port so JOYxDAT reports directions; a CD32 pad or
     /// analogue controller keeps its device and just has its lines driven --
@@ -3512,12 +3627,17 @@ impl InputState {
         p.pot_y_ohms = y_ohms;
     }
 
-    /// JOYTEST loads both ports' quadrature counters with the same value,
-    /// whatever devices are plugged in.
+    /// JOYTEST loads bits 7-2 of all four quadrature counters with the same
+    /// value, whatever devices are plugged in. Bits 1-0 of each counter
+    /// follow the port's quadrature input pins and are not written (HRM
+    /// appendix A, JOYTEST: data bits 9-8 and 1-0 are "not affected").
     pub fn write_joytest(&mut self, val: u16) {
+        let keep = JOYDAT_QUADRATURE_BITS;
+        let load = val & !keep;
         for p in &mut self.ports {
-            p.counter_y = (val >> 8) as u8;
-            p.counter_x = val as u8;
+            let held = mouse_joydat(p.counter_x, p.counter_y) & keep;
+            p.counter_y = ((held | load) >> 8) as u8;
+            p.counter_x = (held | load) as u8;
         }
     }
 
@@ -3526,30 +3646,44 @@ impl InputState {
         self.ports[Self::port_index(port)].joydat()
     }
 
-    /// A machine reset: the chips reset but nothing is unplugged. Each
-    /// port keeps its device and analogue knob positions (physical
-    /// state), while the chip-side quadrature counters clear, the pad
-    /// shifters reload, and the driven lines release -- the host input
-    /// path re-asserts anything still physically held on the next
-    /// quantum. The adapter and its joysticks stay plugged in with their
-    /// switches released; the pen stays where the hand holds it.
+    /// A machine reset: /RESET reaches the chips, not the controllers.
+    /// Each port keeps its device, its analogue knob positions and every
+    /// switch the hand is holding closed (buttons, directions, CD32 pad
+    /// buttons), while the chip-side quadrature counters clear and the
+    /// pad shifters reload. A held switch is a closed contact in the
+    /// controller, so the pin stays grounded straight through the reset:
+    /// holding both mouse buttons across Ctrl-Amiga-Amiga is how Kickstart
+    /// 2.0+'s Early Startup Control is reached. The adapter and its
+    /// joysticks are pure switch state and are untouched; the pen stays
+    /// where the hand holds it.
     pub fn reset_for_machine_reset(&mut self) {
         for p in &mut self.ports {
             *p = ControllerPort {
                 device: p.device,
+                fire: p.fire,
+                button2: p.button2,
+                button3: p.button3,
+                up: p.up,
+                down: p.down,
+                left: p.left,
+                right: p.right,
+                cd32_play: p.cd32_play,
+                cd32_rwd: p.cd32_rwd,
+                cd32_ffw: p.cd32_ffw,
+                cd32_green: p.cd32_green,
+                cd32_yellow: p.cd32_yellow,
                 pot_x_ohms: p.pot_x_ohms,
                 pot_y_ohms: p.pot_y_ohms,
                 ..ControllerPort::default()
             };
         }
-        for joy in &mut self.parallel_joysticks {
-            *joy = ParallelJoystick {
-                fitted: joy.fitted,
-                ..ParallelJoystick::default()
-            };
-        }
     }
 }
+
+/// Bits 1-0 of each JOYxDAT counter (Y1-Y0 in bits 9-8, X1-X0 in bits 1-0):
+/// the state of the port's two quadrature input pairs, which the counters'
+/// bits 7-2 count the wraps of.
+const JOYDAT_QUADRATURE_BITS: u16 = 0x0303;
 
 fn mouse_joydat(x: u8, y: u8) -> u16 {
     ((y as u16) << 8) | x as u16
@@ -3712,13 +3846,16 @@ impl Bus {
             denise: Denise::new(),
             denise_revision: DeniseRevision::Ocs,
             chip_dma_mask: 0x0007_FFFF,
+            dma_second_bank: false,
             blitter: Blitter::new(),
             floppy,
             parallel_port: crate::parallel::null_parallel_port(),
             video_slot: None,
+            video_slot_audio: Vec::new(),
             video_slot_live: Default::default(),
             video_slot_fb: Vec::new(),
             video_slot_scratch: Vec::new(),
+            video_slot_inputs: Vec::new(),
             genlock_configured: false,
             rtc: Rtc::default(),
             rtc_present: true,
@@ -3734,6 +3871,7 @@ impl Bus {
             akiko: None,
             cdtv: None,
             devices: Vec::new(),
+            buster: Default::default(),
             hdd_led_until_cck: 0,
             bplcon3_drop_warned: false,
             cpu_fetch_latch: [None; 2],
@@ -3750,25 +3888,21 @@ impl Bus {
             copper_active_in_frame: false,
             copper_current_list: 1,
             delivered_irq_pending: 0,
-            pending_copper_irq_beam: None,
-            delivered_copper_irq_beam: None,
             coper_cpu_irq_delay_cck: 0,
             irq_latency_visible_at: [0; 16],
             irq_latency_mask: 0,
             irq_latency_last_pending: 0,
+            irq_masked_pulse: 0,
+            irq_masked_pulse_from: [0; 16],
+            irq_masked_pulse_until: [0; 16],
             cia_irq_routes: Default::default(),
             irq_software_request_mask: 0,
             irq_cia_request_mask: 0,
             irq_latency_setting: irq_latency_setting_from_env(),
-            beam_top_palette: Palette::new(),
-            beam_bottom_palette: Palette::new(),
-            beam_bottom_palette_valid: false,
-            cpu_palette_target: CpuPaletteTarget::Top,
-            cpu_palette_target_writes: 0,
-            cpu_palette_target_beam: None,
             current_frame_render_base: RenderRegisterSnapshot::default(),
             last_frame_render_base: None,
             current_frame_render_events: Vec::new(),
+            next_field_render_events: Vec::new(),
             current_frame_collision_events: Vec::new(),
             current_frame_collision_control_events: Vec::new(),
             current_frame_collision_bpldat_events: Vec::new(),
@@ -3778,17 +3912,9 @@ impl Bus {
             current_frame_collision_sprite_index: None,
             current_frame_collision_may_have_dual_playfield: false,
             last_frame_render_events: Vec::new(),
-            beam_bottom_palette_events: Vec::new(),
-            pending_beam_bottom_palette_events: Vec::new(),
-            last_frame_beam_bottom_palette_events: Vec::new(),
-            current_frame_beam_top_palette: Palette::new(),
-            last_frame_beam_top_palette: Palette::new(),
-            last_frame_beam_top_palette_end: Palette::new(),
-            last_frame_beam_bottom_palette: Palette::new(),
-            last_frame_beam_bottom_palette_valid: false,
             current_frame_chip_ram,
             last_frame_chip_ram: std::sync::Arc::new(Vec::new()),
-            native_previous_field: None,
+            native_previous_fields: std::collections::VecDeque::new(),
             current_frame_chip_ram_writes: Vec::new(),
             last_frame_chip_ram_writes: Vec::new(),
             current_frame_bitplane_rows: empty_captured_bitplane_rows(),
@@ -3820,6 +3946,7 @@ impl Bus {
             last_frame_presentation_h_window: None,
             current_frame_presentation_v_window: None,
             last_frame_presentation_v_window: None,
+            frame_horizontal_blank: None,
             last_frame_geometry: FrameGeometry::standard(
                 RENDER_VISIBLE_START_VPOS,
                 PAL_LINES,
@@ -3917,6 +4044,7 @@ impl Bus {
             bitplane_dmacon_delay: None,
             bitplane_bplcon0_delay: None,
             bitplane_ddfstart_miss: None,
+            bitplane_ddfstop_held: None,
             bitplane_slot_plan_cache: BitplaneSlotPlanCache::new(),
             wide_bitplane_hot_line: WideBitplaneHotLine::new(),
             wide_bitplane_dynamic_vpos: std::cell::Cell::new(None),
@@ -4071,9 +4199,7 @@ impl Bus {
         }
         let writer = match source {
             BeamWriteSource::Copper => crate::regcheck::Writer::Copper(self.copper.pc()),
-            BeamWriteSource::Cpu | BeamWriteSource::CpuCopperIrq => {
-                crate::regcheck::Writer::Cpu(self.cpu_pc)
-            }
+            BeamWriteSource::Cpu => crate::regcheck::Writer::Cpu(self.cpu_pc),
         };
         let (vpos, hpos) = (
             self.agnus.vpos.min(u32::from(u16::MAX)) as u16,
@@ -4236,7 +4362,11 @@ impl Bus {
             return;
         }
         let aimed = u32::from(val) << 16;
-        if aimed & !self.chip_dma_mask == 0 {
+        // Judged against the fitted chip RAM, not the DMA reach: a pointer
+        // into a second bank that holds trapdoor RAM still points outside
+        // chip RAM.
+        let chip_mask = chip_dma_addr_mask(self.mem.chip_ram.len()) & self.chip_dma_mask;
+        if aimed & !chip_mask == 0 {
             return;
         }
         self.note_chipset_finding(
@@ -4322,10 +4452,9 @@ impl Bus {
             | 0x1CC | 0x1CE | 0x1D8 | 0x1DC | 0x1DE | 0x1E0 | 0x1E2 => {
                 self.blitter_ecs_registers_enabled()
             }
-            // ECS Denise: BPLCON3 latches only while BPLCON0.ECSENA is
-            // set, which is the gate the write dispatch applies -- so a
-            // BPLCON3 write without ECSENA is reported, which is one of
-            // the classic silent drops this validator exists to surface.
+            // BPLCON3 exists on ECS Denise and Lisa and latches every
+            // write; ECSENA only enables what its bits select, so a write
+            // made without it is not a drop.
             0x106 => self.bplcon3_write_enabled(),
             0x1E4 => self.denise_ecs_registers(),
             // AGA Lisa: BPLCON4, CLXCON2, and bitplanes 7-8.
@@ -5115,6 +5244,16 @@ impl Bus {
         })
     }
 
+    /// Write out battery-backed memory that reaches its file on a delay
+    /// (the CDTV's bookmark RAM). For a frontend about to build a new
+    /// machine while this one is still alive: the new machine reads the
+    /// same files when it is built, before this one is dropped.
+    pub fn flush_battery_ram(&mut self) {
+        if let Some(cdtv) = self.cdtv.as_mut() {
+            cdtv.flush_bookmark_ram();
+        }
+    }
+
     pub fn attach_cdtv(&mut self, cdtv: crate::cdtv::CdtvController) {
         self.cdtv = Some(cdtv);
     }
@@ -5173,12 +5312,43 @@ impl Bus {
         self.denise_revision.is_ecs()
     }
 
-    /// ECS Denise ENBPLCN3: BPLCON0 bit 0 must be set for BPLCON3 writes to
-    /// latch (8373 spec). OCS Denise has no BPLCON3 at all; AGA Lisa always
-    /// accepts the write (the palette BANK/LOCT mechanics depend on it).
+    /// BPLCON3 exists on ECS Denise and Lisa, and a write always latches:
+    /// BPLCON0 bit 0 (ENBPLCN3/ECSENA) enables the features the bits
+    /// select, not the write. The Lisa spec (391227) says the bits can
+    /// always be set and their effects are inhibited until ECSENA goes
+    /// high; the 8373 spec says that with ENBPLCN3 reset "Denise returns
+    /// to normal operation". OCS Denise has no BPLCON3 at all.
     fn bplcon3_write_enabled(&self) -> bool {
-        self.denise_is_lisa()
-            || (self.denise_ecs_registers() && self.denise.bplcon0 & BPLCON0_ECSENA != 0)
+        self.denise_ecs_registers()
+    }
+
+    /// The value a BPLCON2 or BPLCON3 write leaves in the fitted Denise,
+    /// which is also what the render replay is given. OCS Denise (8362)
+    /// has no KILLEHB flip-flop, and ECS Denise (8373) implements only
+    /// four BPLCON3 bits: the sprite-resolution, playfield 2 offset and
+    /// palette-bank fields are Lisa's, so on the 8373 the dual-playfield
+    /// colour offset stays at the fixed OCS value whatever is written.
+    fn denise_control_latch_value(&self, off: u16, val: u16) -> u16 {
+        match (off, self.denise_revision) {
+            (0x104, DeniseRevision::Ocs) => val & !BPLCON2_KILLEHB,
+            (0x106, DeniseRevision::Ecs8373) => {
+                (val & BPLCON3_ECS_DENISE_BITS) | crate::chipset::denise::BPLCON3_PF2OF_DEFAULT
+            }
+            _ => val,
+        }
+    }
+
+    /// DENISEID/LISAID as the CPU reads it. Lisa drives only the low byte
+    /// (the chip revision, $F8); the high byte is the level the motherboard
+    /// leaves on D15-D8. The A4000 board (the Lisa machine built around
+    /// Fat Gary) reads $FC there, the A1200 and CD32 boards $00.
+    fn denise_id(&self) -> Option<u16> {
+        let id = self.denise_revision.id()?;
+        Some(if self.denise_is_lisa() && self.gary.is_some() {
+            id | 0xFC00
+        } else {
+            id
+        })
     }
 
     fn denise_is_lisa(&self) -> bool {
@@ -5198,7 +5368,7 @@ impl Bus {
         // reset state, then restore the emulator's monotonic time coordinate.
         let emulated_cck = self.emulated_cck;
         let emulated_frames = self.emulated_frames;
-        self.reset_for_keyboard_reset();
+        self.reset_devices(false);
         self.emulated_cck = emulated_cck;
         self.emulated_frames = emulated_frames;
     }
@@ -5215,8 +5385,17 @@ impl Bus {
         // The writable DMA pointer high bits follow the Agnus revision's
         // address-bus reach as well as the installed chip RAM: an 8372A
         // drops bit 20 even with 2 MB fitted, and OCS stops at 512 KiB.
-        let mask = chip_dma_addr_mask(self.mem.chip_ram.len())
-            & self.agnus.revision().dma_addr_capability_mask();
+        // An 8372A strapped for 512 KiB of chip RAM keeps its full 1 MiB
+        // reach: A19 then selects the second DRAM bank, which holds the
+        // trapdoor RAM (crate::chipset::dma_ram).
+        let revision = self.agnus.revision();
+        let chip_len = self.mem.chip_ram.len();
+        self.dma_second_bank = revision.second_bank_is_trapdoor(chip_len);
+        let mask = if self.dma_second_bank {
+            revision.dma_addr_capability_mask()
+        } else {
+            chip_dma_addr_mask(chip_len) & revision.dma_addr_capability_mask()
+        };
         self.chip_dma_mask = mask;
         self.agnus.set_dma_addr_mask(mask);
         self.denise.set_dma_addr_mask(mask);
@@ -5230,6 +5409,28 @@ impl Bus {
         for ptr in &mut self.display_dma_sprpt {
             *ptr &= ptr_mask;
         }
+    }
+
+    /// The memory a chip-bus DMA address reaches right now: the chip RAM
+    /// image plus, on an 8372A strapped for 512 KiB of chip RAM, the
+    /// trapdoor RAM as Agnus's second bank. An undriven read floats to the
+    /// chip data bus.
+    pub(crate) fn dma_ram(&self) -> crate::chipset::dma_ram::DmaRam<'_> {
+        self.mem.dma_ram(self.dma_second_bank, self.data_bus)
+    }
+
+    /// One display or audio DMA word at chip-bus address `addr`, decoded as
+    /// Agnus does on a board that routes its second DRAM bank separately,
+    /// otherwise from the chip RAM image, wrapping past its end. The caller
+    /// latches the word on the data bus.
+    #[inline]
+    pub(crate) fn dma_read_word_wrapping(&self, addr: u32) -> u16 {
+        if self.dma_second_bank {
+            if let Some(word) = self.dma_ram().routed_word(addr) {
+                return word;
+            }
+        }
+        read_chip_word_wrapping(&self.mem.chip_ram, addr)
     }
 
     fn blitter_ecs_registers_enabled(&self) -> bool {
@@ -5342,16 +5543,15 @@ impl Bus {
     fn reset_frame_capture_buffers(&mut self) {
         self.last_frame_render_base = None;
         self.last_frame_render_events.clear();
-        self.last_frame_beam_bottom_palette_events.clear();
-        self.current_frame_chip_ram.clear();
-        self.current_frame_chip_ram
-            .extend_from_slice(&self.mem.chip_ram);
+        let mut image = std::mem::take(&mut self.current_frame_chip_ram);
+        self.fill_frame_ram_image(&mut image);
+        self.current_frame_chip_ram = image;
         self.last_frame_chip_ram = std::sync::Arc::new(Vec::new());
         self.current_frame_chip_ram_writes.clear();
         self.last_frame_chip_ram_writes.clear();
         self.current_frame_bitplane_rows = empty_captured_bitplane_rows();
         self.last_frame_bitplane_rows = std::sync::Arc::new(empty_captured_bitplane_rows());
-        self.native_previous_field = None;
+        self.native_previous_fields.clear();
         self.bitplane_row_pool.clear();
         self.current_frame_sprite_lines.clear();
         clear_captured_sprite_lines_by_y(&mut self.current_frame_sprite_lines_by_y);
@@ -5370,11 +5570,23 @@ impl Bus {
     }
 
     pub fn reset_for_keyboard_reset(&mut self) {
+        self.reset_devices(true);
+    }
+
+    /// The reset line's effect on every device. `restart_time` says the
+    /// emulated time coordinate really starts again from zero; the CPU
+    /// RESET instruction's caller puts the coordinate back afterwards, and
+    /// the battery clock must not hear of a restart that did not happen.
+    fn reset_devices(&mut self, restart_time: bool) {
+        self.buster.reset();
         // The serial sink hears about the reset first: an in-process
         // synthesizer releases what the interrupted guest left
         // sounding, exactly as if its line had dropped.
         self.paula.serial.machine_reset();
-        let video_standard = self.agnus.video_standard();
+        // Reset reloads BEAMCON0, so the chip comes back in the standard
+        // the board straps it to, not the one software last selected
+        // through the PAL bit.
+        let video_standard = self.agnus.board_video_standard();
         let agnus_revision = self.agnus.revision();
         self.cia_a = Cia::new(Which::A);
         self.cia_b = Cia::new(Which::B);
@@ -5390,7 +5602,7 @@ impl Bus {
         self.video_slot_live.invalidate();
         self.blitter = Blitter::new();
         self.configure_chip_dma_masks();
-        self.rtc.reset();
+        self.rtc.reset(self.emulated_seconds());
         if let Some(gayle) = self.gayle.as_mut() {
             gayle.reset();
         }
@@ -5403,9 +5615,8 @@ impl Bus {
         if let Some(gary) = self.gary.as_mut() {
             gary.reset();
         }
-        if let Some(ramsey) = self.ramsey.as_mut() {
-            ramsey.reset();
-        }
+        // Ramsey's control register is loaded by *PWRUP alone: the reset
+        // line leaves its mode, and its refresh counter, running.
         if let Some(sdmac) = self.sdmac.as_mut() {
             sdmac.reset();
         }
@@ -5445,25 +5656,21 @@ impl Bus {
         self.copper_active_in_frame = false;
         self.copper_current_list = 1;
         self.delivered_irq_pending = 0;
-        self.pending_copper_irq_beam = None;
-        self.delivered_copper_irq_beam = None;
         self.coper_cpu_irq_delay_cck = 0;
         self.irq_latency_visible_at = [0; 16];
         self.irq_latency_mask = 0;
         self.irq_latency_last_pending = 0;
+        self.irq_masked_pulse = 0;
+        self.irq_masked_pulse_from = [0; 16];
+        self.irq_masked_pulse_until = [0; 16];
         self.cia_irq_routes = Default::default();
         self.irq_software_request_mask = 0;
         self.irq_cia_request_mask = 0;
         self.trace_cia_irq_pins = (false, false);
         self.trace_intreq = 0;
-        self.beam_top_palette = Palette::new();
-        self.beam_bottom_palette = Palette::new();
-        self.beam_bottom_palette_valid = false;
-        self.cpu_palette_target = CpuPaletteTarget::Top;
-        self.cpu_palette_target_writes = 0;
-        self.cpu_palette_target_beam = None;
         self.current_frame_render_base = RenderRegisterSnapshot::default();
         self.current_frame_render_events.clear();
+        self.next_field_render_events.clear();
         self.current_frame_collision_events.clear();
         self.current_frame_collision_control_events.clear();
         self.current_frame_collision_bpldat_events.clear();
@@ -5472,13 +5679,6 @@ impl Bus {
         self.current_frame_collision_bpldat_index = None;
         self.current_frame_collision_sprite_index = None;
         self.current_frame_collision_may_have_dual_playfield = false;
-        self.beam_bottom_palette_events.clear();
-        self.pending_beam_bottom_palette_events.clear();
-        self.current_frame_beam_top_palette = self.beam_top_palette;
-        self.last_frame_beam_top_palette = Palette::new();
-        self.last_frame_beam_top_palette_end = Palette::new();
-        self.last_frame_beam_bottom_palette = Palette::new();
-        self.last_frame_beam_bottom_palette_valid = false;
         self.reset_frame_capture_buffers();
         self.display_dma_sprite_state = [DisplaySpriteDmaState::default(); 8];
         self.current_frame_display_snapshot_taken = false;
@@ -5498,6 +5698,7 @@ impl Bus {
         self.last_frame_presentation_h_window = None;
         self.current_frame_presentation_v_window = None;
         self.last_frame_presentation_v_window = None;
+        self.frame_horizontal_blank = None;
         self.lazy_collision_vpos = RENDER_VISIBLE_START_VPOS;
         self.lazy_collision_hpos = RENDER_COPPER_WAIT_HPOS_FB0;
         self.collision_tracking_active = false;
@@ -5507,6 +5708,9 @@ impl Bus {
         self.slice_bus_tick = AgnusTick::default();
         self.last_chip_bus_owner = ChipBusOwner::Idle;
         self.device_clock.reset();
+        if restart_time {
+            self.rtc.emulated_time_restarted(self.emulated_seconds());
+        }
         self.emulated_cck = 0;
         self.emulated_frames = 0;
         self.cpu_posted_write_debt = 0;
@@ -5526,6 +5730,7 @@ impl Bus {
         self.bitplane_dmacon_delay = None;
         self.bitplane_bplcon0_delay = None;
         self.bitplane_ddfstart_miss = None;
+        self.bitplane_ddfstop_held = None;
         self.wide_bitplane_hot_line.invalidate();
         self.wide_bitplane_dynamic_vpos.set(None);
         self.mem.overlay = true;
@@ -5557,6 +5762,10 @@ impl Bus {
         if let Some(gary) = self.gary.as_mut() {
             gary.power_on_reset();
         }
+        let ramsey_clock = self.ramsey_clock();
+        if let Some(ramsey) = self.ramsey.as_mut() {
+            ramsey.power_on_reset(ramsey_clock);
+        }
         // The warm-reset path above keeps a spinning disc's cached
         // lead-in; a power cycle stops the mechanism, so a mounted disc
         // pays the cold spin-up again.
@@ -5569,6 +5778,7 @@ impl Bus {
         FrontPanelStatus {
             power_led_bright: self.paula.led_filter_guest_on(),
             fdd_led_on: self.floppy.activity_led_on(),
+            fdd_drive_leds: self.floppy.drive_activity_leds(),
             fdd_track: self.floppy.selected_track(),
             hdd_led: (self.gayle.is_some()
                 || self.ide_a4000.is_some()
@@ -6124,9 +6334,27 @@ impl Bus {
         })
     }
 
+    /// Invalidate the desktop scanout if any fitted board changed, including
+    /// monitor switch writes that change which board supplies the frame.
+    pub fn take_rtg_scanout_dirty(&mut self) -> bool {
+        use crate::zorro_device::BoardDevice;
+        let mut dirty = false;
+        for board in &mut self.devices {
+            dirty |= match board {
+                BoardDevice::Z3660(z) => z.take_scanout_dirty(),
+                BoardDevice::Picasso2(p) => p.take_scanout_dirty(),
+                BoardDevice::GraffityZ2(g) => g.take_scanout_dirty(),
+                BoardDevice::GraffityZ3(g) => g.take_scanout_dirty(),
+                _ => false,
+            };
+        }
+        dirty
+    }
+
     /// Compose the active RTG board frame into `out` as
-    /// presentation pixels, returning its dimensions; `None` while no RTG
-    /// board is driving the display (native chipset output shown).
+    /// presentation pixels and return its dimensions. If no board can
+    /// supply a frame, return `None` and leave `out` untouched so callers
+    /// can keep displaying or capturing the previous picture.
     pub fn rtg_frame(&self, out: &mut Vec<u32>) -> Option<(u32, u32)> {
         self.devices.iter().find_map(|d| match d {
             crate::zorro_device::BoardDevice::Z3660(z) => z.rtg_frame(out),
@@ -6135,6 +6363,22 @@ impl Bus {
             crate::zorro_device::BoardDevice::GraffityZ3(g) => g.rtg_frame(out),
             _ => None,
         })
+    }
+
+    /// The host CD/DVD drive the machine's disc is in (`D:`, `/dev/sr0`),
+    /// when the disc is a real one rather than an image. The drive asked is
+    /// the one `cd_insert_disc`/`cd_eject_disc` act on -- the CDTV's, then
+    /// the CD32's, then a SCSI/ATAPI CD-ROM -- chosen by its presence, not
+    /// by which has a disc, so an empty built-in drive answers for itself.
+    pub fn cd_host_drive(&self) -> Option<&str> {
+        let disc = if let Some(cdtv) = self.cdtv.as_ref() {
+            cdtv.disc_ref()
+        } else if let Some(akiko) = self.akiko.as_ref() {
+            akiko.disc_ref()
+        } else {
+            self.scsi_cd_ref().and_then(crate::scsi::ScsiCdRom::disc)
+        };
+        disc.and_then(crate::cdrom::CdImage::host_drive)
     }
 
     /// Whether a disc is mounted (or waiting in the tray).
@@ -6267,8 +6511,25 @@ impl Bus {
                 board.reattach_backend()?;
             }
         }
+        // The Flyer's ribbon to the Toaster (which stays with the live
+        // video slot) is not saved: the loaded card takes the live one's.
+        for (device, old) in self.devices.iter_mut().zip(&live.devices) {
+            if let (
+                crate::zorro_device::BoardDevice::Flyer(board),
+                crate::zorro_device::BoardDevice::Flyer(old),
+            ) = (device, old)
+            {
+                board.adopt_link_from(old);
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.materialize_saved_host_disks()?;
+        // Hard-drive and CD images and plugin modules report themselves as
+        // they are reopened; these two are restored as plain data.
+        self.floppy.note_restored_images();
+        if let Some(board) = self.filesys_board() {
+            board.note_restored_mounts();
+        }
         std::mem::swap(&mut self.paula.serial, &mut live.paula.serial);
         // A host sink is not serialized. Give a stateful one one explicit
         // timeline-jump boundary after it moves, so it cannot retain data
@@ -6292,6 +6553,16 @@ impl Bus {
         std::mem::swap(&mut self.paula.audio, &mut live.paula.audio);
         std::mem::swap(&mut self.parallel_port, &mut live.parallel_port);
         std::mem::swap(&mut self.video_slot, &mut live.video_slot);
+        // The card is the live session's; what it holds is the state's. A
+        // state without any (saved with no card, or before cards were
+        // saved) puts the card back as it powers on.
+        let saved = live
+            .video_slot
+            .as_mut()
+            .and_then(|loaded| loaded.take_saved_state());
+        if let Some(card) = self.video_slot.as_mut() {
+            card.load_state(saved.as_deref());
+        }
         // The card is the live session's, the genlock setting the state's:
         // Agnus's restored sync must follow both.
         self.apply_genlock_sync();
@@ -6310,6 +6581,12 @@ impl Bus {
         // history and sequence numbers.
         if let (Some(akiko), Some(live)) = (self.akiko.as_mut(), live.akiko.as_mut()) {
             akiko.adopt_trace_from(live);
+        }
+        // The CDTV bookmark RAM's backing file is the running session's:
+        // the restored controller takes it over and owes it the restored
+        // contents.
+        if let (Some(cdtv), Some(live)) = (self.cdtv.as_mut(), live.cdtv.as_mut()) {
+            cdtv.adopt_bookmark_file_from(live);
         }
         // Drive speed is host configuration, not machine state: a loaded
         // state keeps the running session's setting.
@@ -6360,6 +6637,13 @@ impl Bus {
             .is_some_and(crate::akiko::Akiko::persistent_nvram)
         {
             return Some("persistent CD32 NVRAM");
+        }
+        if self
+            .cdtv
+            .as_ref()
+            .is_some_and(crate::cdtv::CdtvController::persistent_bookmark_ram)
+        {
+            return Some("persistent CDTV bookmark RAM");
         }
         if self.pcmcia.is_some() {
             // A card inserted from the menu after start-up never passed
@@ -6513,6 +6797,7 @@ impl Bus {
                 self.current_frame_presentation_v_window,
                 self.last_frame_presentation_v_window,
             ],
+            h_blank: self.frame_horizontal_blank,
         }
     }
 
@@ -6531,6 +6816,7 @@ impl Bus {
             self.current_frame_presentation_v_window,
             self.last_frame_presentation_v_window,
         ] = state.v_windows;
+        self.frame_horizontal_blank = state.h_blank;
         // These are derived acceleration caches. Rebuild through the dynamic
         // path until the next line, preserving all captured events and latches.
         self.wide_bitplane_hot_line.invalidate();
@@ -6621,150 +6907,6 @@ impl Bus {
     /// Attach a Centronics peripheral to CIA-A port B. The default is a null
     /// peripheral (unplugged cable), so attaching one is an explicit host-side
     /// choice and does not change ordinary machine behavior.
-    /// Fit a card in the video slot, replacing any fitted one.
-    pub fn attach_video_slot(&mut self, device: Box<dyn crate::videoslot::VideoSlotDevice>) {
-        if device.supplies_sync() {
-            self.agnus.set_genlock_sync(true);
-        }
-        self.video_slot = Some(device);
-        self.video_slot_live = Default::default();
-    }
-
-    /// Remove the video-slot card, returning it. Its sync goes with it
-    /// unless a genlock is configured independently.
-    pub fn detach_video_slot(&mut self) -> Option<Box<dyn crate::videoslot::VideoSlotDevice>> {
-        let device = self.video_slot.take();
-        if device.as_ref().is_some_and(|d| d.supplies_sync()) && !self.genlock_configured {
-            self.agnus.set_genlock_sync(false);
-        }
-        device
-    }
-
-    /// Fit or remove a stand-alone genlock (`[chipset] genlock`).
-    pub fn set_genlock(&mut self, present: bool) {
-        self.genlock_configured = present;
-        self.apply_genlock_sync();
-    }
-
-    /// Give Agnus the sync actually present: a stand-alone genlock, or a
-    /// video-slot card that supplies it. Called wherever Agnus or the card
-    /// changes under the other (a reset's new Agnus, a state load that
-    /// keeps the live card), and then reconciles the ERSY latch with
-    /// BPLCON0 as it stands: without sync, ERSY set freezes the counters
-    /// from here, as a write of it would have.
-    fn apply_genlock_sync(&mut self) {
-        let card_sync = self.video_slot.as_ref().is_some_and(|d| d.supplies_sync());
-        self.agnus
-            .set_genlock_sync(self.genlock_configured || card_sync);
-        self.agnus.set_ersy(self.denise.bplcon0 & 0x0002 != 0);
-    }
-
-    pub fn video_slot(&self) -> Option<&dyn crate::videoslot::VideoSlotDevice> {
-        self.video_slot.as_deref()
-    }
-
-    pub fn video_slot_mut(
-        &mut self,
-    ) -> Option<&mut (dyn crate::videoslot::VideoSlotDevice + 'static)> {
-        self.video_slot.as_deref_mut()
-    }
-
-    /// Live in-progress renders the video-slot tap has performed.
-    pub fn video_slot_live_renders(&self) -> u64 {
-        self.video_slot_live.renders
-    }
-
-    /// First beam line the frame capture keeps on a standard scan: the
-    /// deep-overscan minimum, or with a video-slot card fitted the first
-    /// line sprite DMA can run on (NTSC `$14`, PAL `$19`), since a card
-    /// reads the line headers software puts on those lines (the Toaster's
-    /// sprite table starts at line `$15`).
-    pub(crate) fn capture_start_vpos(&self) -> u32 {
-        if self.video_slot.is_some() {
-            sprite_dma_first_active_vpos(self.agnus.video_standard())
-                .min(RENDER_MIN_OVERSCAN_START_VPOS)
-        } else {
-            RENDER_MIN_OVERSCAN_START_VPOS
-        }
-    }
-
-    fn video_slot_beam(&self) -> crate::videoslot::BeamPos {
-        crate::videoslot::BeamPos {
-            vpos: self.agnus.vpos,
-            hpos: self.agnus.hpos,
-            cck: self.emulated_cck,
-            long_frame: self.agnus.lof,
-            frame: self.emulated_frames,
-        }
-    }
-
-    /// Frame-wrap hook: hand the just-completed field to the video-slot
-    /// card. Called after `begin_new_beam_frame` promoted the capture, so
-    /// the `frame_*` accessors describe that field.
-    pub(super) fn notify_video_slot_field_complete(&mut self) {
-        let Some(mut device) = self.video_slot.take() else {
-            return;
-        };
-        if device.wants_completed_fields() && self.last_frame_render_base.is_some() {
-            let mut fb = std::mem::take(&mut self.video_slot_fb);
-            let mut scratch = std::mem::take(&mut self.video_slot_scratch);
-            let mut input = crate::video::bitplane::RenderInput::from_bus(self);
-            let wide = crate::video::bitplane::render_wide(
-                &mut input,
-                crate::videoslot::SLOT_FIRST_CCK,
-                crate::videoslot::SLOT_LINE_CCK,
-                usize::MAX,
-                &mut fb,
-                &mut scratch,
-            );
-            // LOF has already toggled for the new field on a laced screen;
-            // the completed field was the other one.
-            let long_frame = if wide.interlaced {
-                !self.agnus.lof
-            } else {
-                self.agnus.lof
-            };
-            let field = crate::videoslot::FieldPixels {
-                pixels: &fb,
-                width: wide.stride,
-                rows: wide.rows,
-                visible_start_vpos: wide.visible_start_vpos,
-                first_cck: crate::videoslot::SLOT_FIRST_CCK,
-                canvas_scale: wide.canvas_scale,
-                long_frame,
-                interlaced: wide.interlaced,
-                valid_rows: wide.rows,
-            };
-            // The counter already moved on to the new field.
-            let mut at = self.video_slot_beam();
-            at.frame = at.frame.saturating_sub(1);
-            device.field_complete(&field, at);
-            self.video_slot_fb = fb;
-            self.video_slot_scratch = scratch;
-        }
-        self.video_slot = Some(device);
-    }
-
-    /// `$BFE101` read hook: let the video-slot card drive the data pins.
-    fn video_slot_parallel_read(&mut self) -> Option<u8> {
-        let mut device = self.video_slot.take()?;
-        let mut cache = std::mem::take(&mut self.video_slot_live);
-        let ddrb = self.cia_a.port_b_ddr();
-        let beam = self.video_slot_beam();
-        let byte = {
-            let mut live = crate::videoslot::LiveField {
-                bus: self,
-                cache: &mut cache,
-                beam,
-            };
-            device.parallel_read(&mut live, ddrb)
-        };
-        self.video_slot_live = cache;
-        self.video_slot = Some(device);
-        // Output pins stay CIA-driven whatever the card does.
-        byte.map(|b| (b & !ddrb) | (self.cia_a.port_b_pins() & ddrb))
-    }
-
     pub fn attach_parallel_port(&mut self, port: Box<dyn crate::parallel::ParallelPort>) {
         self.parallel_port = port;
     }
@@ -6812,6 +6954,12 @@ impl Bus {
 
     pub fn set_output_volume_percent(&mut self, percent: u8) {
         self.paula.set_output_volume_percent(percent);
+    }
+
+    /// The level of a video-slot card's sound in the mix: its picture
+    /// monitor's volume (host preference, not machine state).
+    pub fn set_video_slot_volume(&mut self, gain: f32) {
+        self.paula.set_video_slot_volume(gain);
     }
 
     pub fn adjust_output_volume_percent(&mut self, delta: i16) {
@@ -7223,6 +7371,58 @@ impl Bus {
         self.credit_cpu_off_chip_access(cck);
     }
 
+    pub(crate) fn ramsey_clock(&self) -> u64 {
+        self.emulated_cck * u64::from(crate::ramsey::CLOCKS_PER_CCK)
+            + u64::from(
+                self.cpu_chip_clock_phase * crate::ramsey::CLOCKS_PER_CCK / self.cpu_clocks_per_cck,
+            )
+    }
+
+    /// Bill `cycles` ROM cycles of the length Fat Gary's jumpers set, in
+    /// board clocks converted to this CPU's clocks like a Ramsey cycle.
+    /// False when the board has no jumper-timed ROM cycle (no Fat Gary, or a
+    /// state saved before the jumpers were recorded) and nothing was billed.
+    pub(crate) fn fat_gary_rom_cycles(&mut self, cycles: u32) -> bool {
+        let Some(gary) = self.gary.as_mut() else {
+            return false;
+        };
+        let Some(clocks) = gary.rom_cycle_clocks() else {
+            return false;
+        };
+        if self.cpu_bus_arbitration_enabled {
+            let total = cycles * clocks * self.cpu_clocks_per_cck + gary.rom_clock_remainder;
+            gary.rom_clock_remainder = total % crate::ramsey::CLOCKS_PER_CCK;
+            let cpu_clocks = total / crate::ramsey::CLOCKS_PER_CCK;
+            self.charge_cpu_clocks_to_cck(cpu_clocks);
+            if self.cpu_short_bus_cycle && self.cpu_access_phase_sync {
+                self.cpu_bus_overlap_clocks =
+                    self.cpu_bus_overlap_clocks.saturating_add(cpu_clocks);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn ramsey_access(&mut self, addr: u32, burst_beat: bool) {
+        let now = self.ramsey_clock();
+        let ramsey = self.ramsey.as_mut().expect("Ramsey owns this RAM cycle");
+        ramsey.advance_to(now);
+        let clocks = if burst_beat {
+            2
+        } else {
+            ramsey.access_clocks(addr)
+        };
+        if self.cpu_bus_arbitration_enabled {
+            let total = clocks * self.cpu_clocks_per_cck + ramsey.clock_remainder;
+            ramsey.clock_remainder = total % crate::ramsey::CLOCKS_PER_CCK;
+            let cpu_clocks = total / crate::ramsey::CLOCKS_PER_CCK;
+            self.charge_cpu_clocks_to_cck(cpu_clocks);
+            if self.cpu_short_bus_cycle && self.cpu_access_phase_sync {
+                self.cpu_bus_overlap_clocks =
+                    self.cpu_bus_overlap_clocks.saturating_add(cpu_clocks);
+            }
+        }
+    }
+
     /// Advance the chipset for a CPU access to a motherboard peripheral (CIA,
     /// RTC, autoconfig, undecoded space). These stay on the slow motherboard
     /// bus no matter how fast the CPU is clocked, so bill the stock 68000
@@ -7283,7 +7483,13 @@ impl Bus {
         if !self.cpu_bus_arbitration_enabled || words == 0 {
             return;
         }
-        let cck = words * 2;
+        self.cpu_peripheral_clocks(words * 2);
+    }
+
+    pub(crate) fn cpu_peripheral_clocks(&mut self, cck: u32) {
+        if !self.cpu_bus_arbitration_enabled {
+            return;
+        }
         let tick = self.advance_chipset(cck);
         self.record_slice_bus_advance(cck, tick);
         self.credit_cpu_off_chip_access(cck);
@@ -7416,7 +7622,11 @@ impl Bus {
             return;
         }
 
-        let wide_bus = self.aga_enabled();
+        // Chip RAM is a 32-bit port on the AGA boards, but the registers are
+        // not: Gayle and Fat Gary end a register cycle with DSACK1 alone
+        // (Fat Gary specification, "Chip Registers"), so the CPU runs a
+        // long access to them as two word cycles, as on a 68000 board.
+        let wide_bus = self.aga_enabled() && !matches!(kind, CpuBusAccessKind::Custom);
         if wide_bus && matches!(kind, CpuBusAccessKind::Write) {
             if let Some(addr) = addr {
                 let first = addr & !3;
@@ -7451,7 +7661,10 @@ impl Bus {
         // pending write and a second write stalls on the one in-flight cycle.
         self.settle_cpu_posted_writes();
         self.cpu_trace_slots.clear();
-        if self.cpu_short_bus_cycle && matches!(kind, CpuBusAccessKind::Write) {
+        if self.cpu_short_bus_cycle
+            && !self.buster.cpu_locked
+            && matches!(kind, CpuBusAccessKind::Write)
+        {
             // Post the write instead of stalling for its slot: the 020+ bus
             // unit accepts it at the end of its 3-clock cycle and the
             // transfer overlaps the following execution, so those clocks are
@@ -7498,7 +7711,7 @@ impl Bus {
                 || (self.cpu_short_bus_cycle && self.emulated_cck < self.cpu_chip_port_free_at)
             {
                 if self.frame_analyzer_enabled {
-                    self.cpu_bus_wait = Some(self.cpu_bus_wait_sample(kind, true));
+                    self.cpu_bus_wait = Some(self.cpu_bus_wait_sample(kind));
                 }
                 let (cck, tick) = self.advance_one_chip_bus_quantum(None);
                 wait_cck += cck;
@@ -7513,7 +7726,8 @@ impl Bus {
                 // a register write's Denise/Agnus-effective position is
                 // referenced from this slot (see `record_render_write`),
                 // not from the beam position after the bus cycle's tail.
-                // A long-word access stores its second (low-word) slot.
+                // A long access arrives as two word cycles, each applied
+                // before the next is granted, so each word has its own slot.
                 self.cpu_custom_access_slot = Some(grant_slot);
             }
             if self.wave_on {
@@ -7708,23 +7922,22 @@ impl Bus {
     }
 
     /// Advance the chipset until a posted CPU chip write has retired into a
-    /// free chip slot (the drain in `advance_one_chip_bus_quantum`). Quanta
-    /// that could not retire it count as missed CPU slots, like the grant
-    /// wait loop's.
+    /// chip slot (the drain in `advance_one_chip_bus_quantum`). Quanta that
+    /// could not retire it are colour clocks the CPU waited; the drain
+    /// itself counts them towards the blitter's yield, because the request
+    /// is pending whether or not the CPU is stalled behind it.
     fn settle_cpu_posted_writes(&mut self) {
         while self.cpu_posted_write_debt > 0 {
             let debt_before = self.cpu_posted_write_debt;
             if self.frame_analyzer_enabled {
-                // Attributed as the write it is retiring, from the ordinary
-                // arbitration the drain is subject to (no BLS yield, no
-                // fence). A quantum that does drain it records the CPU as
-                // the slot owner instead, so the sample only lands on
-                // genuinely missed clocks.
-                self.cpu_bus_wait = Some(self.cpu_bus_wait_sample(CpuBusAccessKind::Write, false));
+                // Attributed as the write it is retiring. A quantum that
+                // does drain it records the CPU as the slot owner instead,
+                // so the sample only lands on genuinely missed clocks.
+                self.cpu_bus_wait = Some(self.cpu_bus_wait_sample(CpuBusAccessKind::Write));
             }
             let (cck, tick) = self.advance_one_chip_bus_quantum(None);
             if self.cpu_posted_write_debt == debt_before {
-                self.note_cpu_missed_chip_bus_cycle(cck);
+                self.note_cpu_waited_chip_bus_cycle(cck);
             }
             self.record_slice_bus_advance(cck, tick);
         }
@@ -7734,13 +7947,12 @@ impl Bus {
 
     /// The analyzer's attribution of the colour clock the CPU is about to
     /// miss: who holds the slot from the waiting access's point of view
-    /// (`for_cpu`: the CPU's own view for a synchronous grant, the ordinary
-    /// arbitration for a posted-write drain; see `cpu_bus_denial_class`),
-    /// what access is pending, and the instruction that made it.
+    /// (see `cpu_bus_denial_class`), what access is pending, and the
+    /// instruction that made it.
     /// Side-effect free; only evaluated while the frame analyzer is armed.
-    fn cpu_bus_wait_sample(&self, kind: CpuBusAccessKind, for_cpu: bool) -> CpuWaitSample {
+    fn cpu_bus_wait_sample(&self, kind: CpuBusAccessKind) -> CpuWaitSample {
         CpuWaitSample {
-            class: self.cpu_bus_denial_class(for_cpu),
+            class: self.cpu_bus_denial_class(),
             kind,
             pc: self.cpu_pc,
         }
@@ -7770,9 +7982,21 @@ impl Bus {
         self.record_slice_bus_advance(cck, tick);
     }
 
+    /// A colour clock a synchronous CPU access waited for the chip bus.
     fn note_cpu_missed_chip_bus_cycle(&mut self, cck: u32) {
+        self.note_cpu_waited_chip_bus_cycle(cck);
+        self.note_cpu_request_passed_over();
+    }
+
+    /// Wait accounting only: a colour clock the CPU spent stalled behind a
+    /// chip-bus request.
+    fn note_cpu_waited_chip_bus_cycle(&mut self, cck: u32) {
         self.cpu_missed_chip_slots = self.cpu_missed_chip_slots.wrapping_add(1);
         self.cpu_wait_cck_total = self.cpu_wait_cck_total.wrapping_add(u64::from(cck));
+    }
+
+    /// A pending CPU chip-bus request was passed over for one quantum.
+    fn note_cpu_request_passed_over(&mut self) {
         // BLS follows the waiting CPU, not the blitter's current pipeline
         // phase. Fixed DMA can deny the CPU while a disabled blit channel
         // leaves an idle slot; those misses still count towards the yield.
@@ -7806,7 +8030,10 @@ impl Bus {
 
     fn finish_pending_blitter(&mut self) {
         let was_busy = self.blitter.busy;
-        if self.blitter.finish_scheduled_now(&mut self.mem.chip_ram) {
+        if self.blitter.finish_scheduled_now(&mut self.mem.dma_ram_mut(
+            self.dma_second_bank,
+            std::cell::Cell::from_mut(&mut self.data_bus),
+        )) {
             self.latch_blitter_completion("forced");
             self.trace_blitter_forced_finish(was_busy);
         }
@@ -7974,11 +8201,11 @@ impl Bus {
     /// deadline optimization to pay for itself.
     pub fn advance_cpu_idle_devices(&mut self, cck: u32) -> AgnusTick {
         self.flush_timed_devices();
-        let tick = self.advance_chipset_cpu_idle(cck);
+        let mut tick = self.advance_chipset_cpu_idle(cck);
         let spans = std::mem::take(&mut self.pending_device_trace_spans);
-        self.tick_timed_devices(cck, tick, &spans);
-        self.pending_device_trace_spans = spans;
-        self.pending_device_trace_spans.clear();
+        let extra = self.tick_timed_devices(cck, tick, &spans);
+        add_agnus_tick(&mut tick, extra);
+        self.recycle_device_trace_spans(spans);
         tick
     }
 
@@ -7987,11 +8214,11 @@ impl Bus {
         // this (idle/stopped-CPU or test-driven) span, so device time stays
         // ordered, then tick this span directly.
         self.flush_timed_devices();
-        let tick = self.advance_chipset(cck);
+        let mut tick = self.advance_chipset(cck);
         let spans = std::mem::take(&mut self.pending_device_trace_spans);
-        self.tick_timed_devices(cck, tick, &spans);
-        self.pending_device_trace_spans = spans;
-        self.pending_device_trace_spans.clear();
+        let extra = self.tick_timed_devices(cck, tick, &spans);
+        add_agnus_tick(&mut tick, extra);
+        self.recycle_device_trace_spans(spans);
         tick
     }
 
@@ -8004,30 +8231,27 @@ impl Bus {
         std::mem::take(&mut self.devices_wrote_memory)
     }
 
-    /// Conservative deadline for a CPU burst using only local memory. Shared
-    /// bus/MMIO accesses end the burst independently. Keep a 64-CCK ceiling for
-    /// asynchronous host devices whose arrivals cannot be predicted.
+    /// Deadline for a CPU burst using only local memory: the CPU's event
+    /// horizon (`cpu_event_horizon`, shared with the `STOP` fast-forward),
+    /// the end of the scanline, and the batch ceiling. Shared bus/MMIO
+    /// accesses end the burst independently.
     pub(crate) fn jit_event_horizon_cck(&self) -> u32 {
+        // No frame term: the frame cannot end before the scanline does
+        // (`Agnus::cck_until_next_frame` starts from the same remainder of
+        // this line), and finding its end walks every line left in the
+        // frame, once per batch.
+        let line = self.agnus.cck_until_line_ticks(1);
+        // The batch ends at the ceiling or the end of the line at the
+        // latest, so the horizon need not look for anything past the nearer
+        // of the two: a Copper WAIT for a position further down the frame
+        // would otherwise be searched for line by line on every batch.
+        let before = line
+            .unwrap_or(JIT_BATCH_CEILING_CCK)
+            .min(JIT_BATCH_CEILING_CCK);
         [
-            Some(64),
-            // Timer and alarm events, and a staged interrupt's arrival at
-            // Paula's external request input.
-            self.next_cia_event_cck(),
-            self.next_irq_visible_cck(),
-            self.agnus.cck_until_line_ticks(1),
-            self.next_copper_wakeup_cck(),
-            self.next_blitter_completion_cck(),
-            self.next_blitter_irq_cck(),
-            self.next_audio_irq_cck(),
-            self.next_serial_event_cck(),
-            self.next_storage_event_cck(),
-            self.next_keyboard_event_cck(),
-            self.next_pot_event_cck(),
-            self.next_cia_b_tod_alarm_cck(),
-            self.floppy.next_completion_cck(self.agnus.dmacon),
-            self.floppy.next_sync_irq_cck(self.agnus.dmacon),
-            self.floppy.next_index_pulse_cck(),
-            Some(self.next_frame_event_cck()),
+            Some(JIT_BATCH_CEILING_CCK),
+            self.cpu_event_horizon_before(Some(before)).cck,
+            line,
         ]
         .into_iter()
         .flatten()
@@ -8085,29 +8309,6 @@ impl Bus {
         self.paula.next_serial_event_cck()
     }
 
-    /// Colour clocks until a storage controller next changes state on its
-    /// own -- a timed drive presenting data or completing, a delayed
-    /// controller interrupt -- so a CPU halted in STOP waiting for the
-    /// disk does not nap past it.
-    pub fn next_storage_event_cck(&self) -> Option<u32> {
-        use crate::zorro_device::ZorroDevice;
-        let gayle = self.gayle.as_ref().and_then(|g| g.next_drive_event_cck());
-        let ide_a4000 = self
-            .ide_a4000
-            .as_ref()
-            .and_then(|ide| ide.next_drive_event_cck());
-        let sdmac = self.sdmac.as_ref().and_then(|s| s.next_event_cck());
-        let boards = self
-            .devices
-            .iter()
-            .filter_map(ZorroDevice::next_event_cck)
-            .min();
-        [gayle, ide_a4000, sdmac, boards]
-            .into_iter()
-            .flatten()
-            .min()
-    }
-
     pub fn next_pot_event_cck(&self) -> Option<u32> {
         // The pot counters step at H-sync, so while a scan is running cap the
         // advance at the next line boundary (the same deadline CIA-B TOD uses)
@@ -8122,6 +8323,20 @@ impl Bus {
     pub fn next_audio_irq_cck(&self) -> Option<u32> {
         let cck = self.paula.next_audio_irq_cck(self.agnus.dmacon)?;
         Some(cck.saturating_sub(self.audio_pending_cck).max(1))
+    }
+
+    pub(crate) fn gary_interrupts_disabled(&self) -> bool {
+        self.gary.as_ref().is_some_and(|g| g.interrupts_disabled)
+    }
+
+    pub(crate) fn chipset_ipl(&self) -> u8 {
+        if self.gary_interrupts_disabled()
+            || self.paula.intena & crate::chipset::paula::INT_MASTER == 0
+        {
+            0
+        } else {
+            pending_ipl(self.paula.intena & self.cpu_visible_intreq())
+        }
     }
 
     pub fn cpu_visible_intreq(&self) -> u16 {
@@ -8256,6 +8471,7 @@ impl Bus {
     /// running code. Preserve the unmeasured pin-fed unmask path.
     fn note_cpu_irq_latches_changed(&mut self) {
         if self.cpu_clocks_per_cck != 2 || self.cpu_short_bus_cycle {
+            self.note_cpu_masked_irq_sources();
             self.note_irq_latches_changed();
             return;
         }
@@ -8269,6 +8485,88 @@ impl Bus {
         }
         self.irq_latency_mask &= pending;
         self.irq_latency_last_pending = pending;
+    }
+
+    /// Paula drives the IPL pins from a registered copy of INTREQ & INTENA,
+    /// so a write that masks a source reaches the CPU no sooner than the
+    /// write that unmasked it did. A source that software unmasks for a few
+    /// colour clocks and masks again therefore still appears at the pins,
+    /// as a pulse of the same width, after the mask write has landed. Wait
+    /// loops that open such a window around a pending request depend on it:
+    /// on a 68020 the unmask, a branch and the mask write take about three
+    /// colour clocks, less than the recognition deadline, so without the
+    /// pulse the request is never seen.
+    ///
+    /// Called for a CPU INTENA/INTREQ write, before the latches are noted,
+    /// on machines outside the measured 68000 A500 poll model. A source the
+    /// write masked (still requested in INTREQ, no longer enabled) stays
+    /// eligible until the recognition deadline after the mask write, and
+    /// from the deadline its unmask armed if that has not passed yet. PORTS
+    /// keeps its immediate level path, as on unmask.
+    ///
+    /// TODO: this is one edge of a full IPL delay line. An INTREQ
+    /// acknowledge reaches the pins through the same register and should
+    /// linger the same way, which is what makes clear-then-RTE re-enter a
+    /// handler on fast CPUs; that needs the 68020-path delay measured on
+    /// hardware first, and the 68000 path needs the same check against its
+    /// A500 captures.
+    fn note_cpu_masked_irq_sources(&mut self) {
+        let setting = self.irq_latency_setting;
+        if setting == 0 {
+            self.irq_masked_pulse = 0;
+            return;
+        }
+        let now = self.emulated_cck;
+        let requested = self.paula.intreq & IRQ_SOURCE_BITS;
+        let pending = self.current_enabled_irq_sources();
+        // An acknowledged source drops out at once; an expired pulse is done.
+        let mut live = self.irq_masked_pulse & requested;
+        let mut scan = live;
+        while scan != 0 {
+            let bit = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            if now >= self.irq_masked_pulse_until[bit] {
+                live &= !(1u16 << bit);
+            }
+        }
+        let mut masked = self.irq_latency_last_pending & !pending & requested & !INT_PORTS;
+        let until = now.saturating_add(u64::from(setting));
+        while masked != 0 {
+            let bit = masked.trailing_zeros() as usize;
+            masked &= masked - 1;
+            let mask = 1u16 << bit;
+            let mut from = if self.irq_latency_mask & mask != 0 {
+                self.irq_latency_visible_at[bit]
+            } else {
+                now
+            };
+            if live & mask != 0 {
+                // An earlier window is still on its way to the pins.
+                from = from.min(self.irq_masked_pulse_from[bit]);
+            }
+            self.irq_masked_pulse_from[bit] = from;
+            self.irq_masked_pulse_until[bit] = until;
+            live |= mask;
+        }
+        self.irq_masked_pulse = live;
+    }
+
+    /// Sources inside a masked-source pulse at the IPL inputs right now
+    /// (see note_cpu_masked_irq_sources). These are presented to the CPU
+    /// whatever INTENA currently says.
+    pub(crate) fn cpu_masked_irq_pulse(&self) -> u16 {
+        let mut scan = self.irq_masked_pulse & self.paula.intreq;
+        let mut visible = 0;
+        while scan != 0 {
+            let bit = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            if self.emulated_cck >= self.irq_masked_pulse_from[bit]
+                && self.emulated_cck < self.irq_masked_pulse_until[bit]
+            {
+                visible |= 1u16 << bit;
+            }
+        }
+        visible
     }
 
     fn note_irq_source_asserted(&mut self) {
@@ -8333,6 +8631,17 @@ impl Bus {
         if self.current_frame_geometry.programmable {
             return self.current_frame_geometry.visible_start_vpos;
         }
+        // This runs on every beam advance. With no card in the video slot
+        // the capture starts at a fixed line, so keep that path on the
+        // constant bound: the clamp then needs no run-time lower bound.
+        if self.video_slot.is_none() {
+            return visible_start_vpos_for_diw(
+                self.denise.diwstrt,
+                self.denise.diwstop,
+                self.effective_diwhigh(),
+                RENDER_MIN_OVERSCAN_START_VPOS,
+            );
+        }
         visible_start_vpos_for_diw(
             self.denise.diwstrt,
             self.denise.diwstop,
@@ -8387,6 +8696,13 @@ impl Bus {
     }
 
     pub fn next_copper_wakeup_cck(&self) -> Option<u32> {
+        self.next_copper_wakeup_cck_before(None)
+    }
+
+    /// [`Self::next_copper_wakeup_cck`] for a caller that ignores anything
+    /// at or past `before` colour clocks
+    /// (see [`Self::cpu_event_horizon_before`]).
+    fn next_copper_wakeup_cck_before(&self, before: Option<u32>) -> Option<u32> {
         if !self.copper_dma_enabled() {
             return None;
         }
@@ -8405,7 +8721,7 @@ impl Bus {
             }
             return Some(2);
         };
-        self.copper_wait_wakeup_cck(wait)
+        self.copper_wait_wakeup_cck(wait, before)
     }
 
     /// Exact deadline before which the Copper state is invariant: either a
@@ -8420,7 +8736,7 @@ impl Bus {
         if let Some(cck) = self.cck_until_pending_copper_frame_start() {
             return Some(cck);
         }
-        let wait_deadline = self.copper_wait_wakeup_cck(self.copper.sleeping_wait()?)?;
+        let wait_deadline = self.copper_wait_wakeup_cck(self.copper.sleeping_wait()?, None)?;
         // A field wrap stops the current Copper and schedules the vertical-
         // blank COP1LC strobe. That state transition can precede a wait whose
         // low-byte vertical target lies in the next field, so never carry a
@@ -8428,8 +8744,8 @@ impl Bus {
         Some(wait_deadline.min(self.agnus.cck_until_next_frame()))
     }
 
-    fn copper_wait_wakeup_cck(&self, wait: CopperWait) -> Option<u32> {
-        let position_cck = self.cck_until_copper_wait_position(wait)?;
+    fn copper_wait_wakeup_cck(&self, wait: CopperWait, before: Option<u32>) -> Option<u32> {
+        let position_cck = self.cck_until_copper_wait_position_before(wait, before)?;
         if position_cck == 0 && wait.blitter_wait_enabled() && self.blitter.busy {
             return self.next_blitter_completion_cck();
         }
@@ -8490,12 +8806,66 @@ impl Bus {
         }
     }
 
+    /// Run peripheral timers up to the observation point before a plugin
+    /// can issue a synchronous DMA read and advance the beam again.
     fn tick_timed_devices(
         &mut self,
         cck: u32,
-        agnus_tick: AgnusTick,
+        tick: AgnusTick,
         trace_spans: &[BusTraceSpan],
-    ) {
+    ) -> AgnusTick {
+        self.tick_peripherals(cck, tick, trace_spans);
+        #[cfg(feature = "wasm-boards")]
+        if self.buster.wasm_slots != 0 {
+            return self.tick_wasm_masters(cck);
+        }
+        AgnusTick::default()
+    }
+
+    #[cfg(feature = "wasm-boards")]
+    fn tick_wasm_masters(&mut self, cck: u32) -> AgnusTick {
+        use crate::zorro_device::{BoardDevice, ZorroDevice};
+        let pins = self.buster.devices;
+        for (pin, index) in pins.into_iter().enumerate() {
+            if self.buster.wasm_slots & (1 << pin) == 0 {
+                continue;
+            }
+            let index = index.expect("wired plugin slot");
+            self.wasm_board_call(index, crate::wasmboard::BoardCall::Tick(cck));
+            let dev = &self.devices[index];
+            if dev.int2_line() {
+                self.paula.intreq |= INT_PORTS;
+            }
+            if dev.int6_line() {
+                self.paula.intreq |= INT_EXTER;
+            }
+        }
+        self.arm_irq_recognition_latency();
+        // A synchronous read inside tick() can have spent additional CCKs.
+        // Settle native timers now so snapshots are at the same clock as
+        // the CPU. Deliver that elapsed time to plugins at the next tick:
+        // calling tick recursively could start another DMA on every return.
+        let elapsed = std::mem::take(&mut self.pending_device_cck);
+        let tick = std::mem::take(&mut self.pending_device_tick);
+        if elapsed != 0 {
+            let spans = std::mem::take(&mut self.pending_device_trace_spans);
+            self.tick_peripherals(elapsed, tick, &spans);
+            self.recycle_device_trace_spans(spans);
+            for (pin, index) in pins.into_iter().enumerate() {
+                if self.buster.wasm_slots & (1 << pin) != 0 {
+                    let BoardDevice::Wasm(board) =
+                        &mut self.devices[index.expect("wired plugin slot")]
+                    else {
+                        unreachable!()
+                    };
+                    board.defer_tick(elapsed);
+                }
+            }
+        }
+        tick
+    }
+
+    fn tick_peripherals(&mut self, cck: u32, agnus_tick: AgnusTick, trace_spans: &[BusTraceSpan]) {
         if agnus_tick.new_frames > 0 {
             self.pending_vbi = 1;
         }
@@ -8633,22 +9003,27 @@ impl Bus {
         // -- delivering delayed interrupts and any DMA that became ready -- and
         // level-feed its INT2/INT6 lines like Gayle's.
         {
-            let Self {
-                devices,
-                mem,
-                paula,
-                devices_wrote_memory,
-                ..
-            } = self;
-            for (slot, dev) in devices.iter_mut().enumerate() {
+            let beam = crate::zorro_device::HostBeam {
+                vpos: self.agnus.vpos,
+                long_frame: self.agnus.lof,
+                frame: self.emulated_frames,
+            };
+            for (slot, dev) in self.devices.iter_mut().enumerate() {
+                #[cfg(feature = "wasm-boards")]
+                if matches!(dev, crate::zorro_device::BoardDevice::Wasm(board) if board.dma.version.is_some())
+                {
+                    continue;
+                }
+                let paula = &mut self.paula;
                 let (cd_audio, toccata_audio, mhi_audio) = paula.audio_rings_mut();
                 let mut host = crate::zorro_device::DeviceHost::for_slot_with_audio(
-                    &mut *mem,
+                    &mut self.mem,
                     slot,
                     cd_audio,
                     toccata_audio,
                     mhi_audio,
-                );
+                )
+                .with_beam(beam);
                 crate::zorro_device::ZorroDevice::tick(dev, cck, &mut host);
                 // A tick that DMA'd into guest memory (copperhf draining a
                 // completed read, a plugin board writing a buffer) wrote
@@ -8659,7 +9034,7 @@ impl Bus {
                 // mere access would clear the data cache every tick --
                 // disabling it in practice.
                 if host.wrote_memory() {
-                    *devices_wrote_memory = true;
+                    self.devices_wrote_memory = true;
                 }
                 if crate::zorro_device::ZorroDevice::int2_line(dev) {
                     paula.intreq |= INT_PORTS;
@@ -8671,6 +9046,7 @@ impl Bus {
         }
 
         self.drain_cross_board_dma();
+        self.sample_buster_requests();
 
         let cia_remainder = self.device_clock.cia_tick_remainder_cck;
         let ticks = self.device_clock.cia_ticks_for_cck(cck);
@@ -8797,7 +9173,14 @@ impl Bus {
         // already zeroed and the tails decay in Paula's mixer.
         if !self.floppy.is_idle_cached() {
             self.floppy.set_adkcon(self.paula.adkcon);
-            let disk_irq = self.floppy.tick(cck, dmacon, &mut self.mem.chip_ram);
+            let disk_irq = self.floppy.tick(
+                cck,
+                dmacon,
+                &mut self.mem.dma_ram_mut(
+                    self.dma_second_bank,
+                    std::cell::Cell::from_mut(&mut self.data_bus),
+                ),
+            );
             for transfer in self.floppy.take_dma_trace() {
                 let trace_position = if transfer.instantaneous {
                     trace_spans.last().and_then(|span| {
@@ -8981,10 +9364,13 @@ impl Bus {
         }
     }
 
-    /// The interlaced field completed immediately before the frame the
-    /// `frame_*` accessors describe, when both were laced.
-    pub(crate) fn native_previous_field(&self) -> Option<&crate::video::bitplane::RenderInput> {
-        self.native_previous_field.as_deref()
+    /// The laced fields completed before the frame the `frame_*` accessors
+    /// describe, newest first, back to the last non-laced frame or the
+    /// retention limit.
+    pub(crate) fn native_previous_fields(
+        &self,
+    ) -> impl Iterator<Item = &crate::video::bitplane::RenderInput> {
+        self.native_previous_fields.iter().map(|field| &**field)
     }
 
     pub fn frame_render_base(&self) -> RenderRegisterSnapshot {
@@ -9007,12 +9393,19 @@ impl Bus {
     /// Display geometry of the frame the renderer is about to draw
     /// (the completed frame once one exists, like `frame_render_base`).
     /// The horizontal glass window for presenting a programmable scan, as
-    /// (source x, width) in framebuffer pixels: a multisync monitor
-    /// anchors its visible raster at the horizontal sync pulse, showing
-    /// the line from the sync trailing edge to the next pulse. The
-    /// captured aperture starts 31 colour clocks into the line (fb x = 0
-    /// sits at Denise tick 62), so the sync-anchored window's origin can
-    /// be negative. None on standard frames or when the mode leaves sync
+    /// (source x, width) in framebuffer pixels: the part of the line a
+    /// multisync monitor shows across its glass. When the picture takes a
+    /// programmed horizontal blank around the programmed sync pulse, that
+    /// is the unblanked span, HBSTOP to the next HBSTRT: the mode's own
+    /// statement of its active line, which is what a monitor is adjusted
+    /// to fill (the porches, sync and retrace all lie inside the blank).
+    /// It counts when the retrace ran under the blank on any line of that
+    /// frame, not only when BPLCON3.EXTBLKEN is still set at the wrap.
+    /// Without one the monitor's raster is anchored at the sync pulse
+    /// instead, showing the line from the sync trailing edge to the next
+    /// pulse. The captured aperture starts 31 colour clocks into the line
+    /// (fb x = 0 sits at Denise tick 62), so the window's origin can be
+    /// negative. None on standard frames or when the mode leaves sync
     /// unprogrammed (the presentation then falls back to the time-linear
     /// whole-line map).
     pub fn frame_presentation_h_window(&self) -> Option<(i32, u32)> {
@@ -9023,31 +9416,89 @@ impl Bus {
         }
     }
 
-    /// Compute the window from the live Agnus sync latches and the
-    /// just-latched frame geometry; called at the frame wrap (and after a
-    /// state load) so presentation always sees a consistent snapshot.
+    /// The window for the frame in progress: the blank it has run a
+    /// retrace under so far (`frame_horizontal_blank`), else the live one,
+    /// with the latched frame geometry. Called at the frame wrap (and after
+    /// a state load) so presentation always sees a consistent snapshot, and
+    /// again whenever a line's retrace takes a different blank.
     pub(crate) fn compute_presentation_h_window(&self) -> Option<(i32, u32)> {
+        self.presentation_h_window_for(
+            self.frame_horizontal_blank
+                .or_else(|| self.retrace_horizontal_blank()),
+        )
+    }
+
+    /// The window a frame whose retraces ran under `blank` (a retrace
+    /// blank from `retrace_horizontal_blank`, or None) presents, for the
+    /// latched frame geometry and the programmed sync pulse.
+    fn presentation_h_window_for(&self, blank: Option<(u32, u32)>) -> Option<(i32, u32)> {
         const CAPTURE_APERTURE_START_CCK: i32 = 31;
+        // 35 ns ticks per colour clock, and per framebuffer pixel.
+        const TICKS_PER_CCK: u32 = 8;
+        const TICKS_PER_PIXEL: i32 = 2;
         let geometry = self.current_frame_geometry;
         if !geometry.programmable {
             return None;
         }
         let (hsstrt, hsstop) = self.agnus.programmable_hsync_window()?;
+        let line_ticks = geometry.line_cck * TICKS_PER_CCK;
+        if let Some((hbstrt, hbstop)) = blank {
+            // The blank asserts at HBSTRT and clears at HBSTOP, wrapping
+            // through the line start when it starts after it stops.
+            let unblanked = if hbstrt > hbstop {
+                hbstrt - hbstop
+            } else {
+                line_ticks - (hbstop - hbstrt)
+            };
+            let width = unblanked as i32 / TICKS_PER_PIXEL;
+            if width > 0 {
+                let src_x0 = (hbstop as i32 - CAPTURE_APERTURE_START_CCK * TICKS_PER_CCK as i32)
+                    .div_euclid(TICKS_PER_PIXEL);
+                return Some((src_x0, width as u32));
+            }
+        }
         let sync_len = hsstop - hsstrt;
         let visible_cck = geometry.line_cck.saturating_sub(sync_len).max(1);
         let src_x0 = (hsstop as i32 - CAPTURE_APERTURE_START_CCK) * 4;
         Some((src_x0, visible_cck * 4))
     }
 
+    /// The live programmed blank when it is the retrace interval: one that
+    /// encloses the programmed sync pulse within the latched line length.
+    /// A blank elsewhere on the line is a slit in the picture, and the
+    /// monitor stays anchored at the sync.
+    fn retrace_horizontal_blank(&self) -> Option<(u32, u32)> {
+        let (hsstrt, hsstop) = self.agnus.programmable_hsync_window()?;
+        let line_ticks = self.current_frame_geometry.line_cck * 8;
+        self.display_horizontal_blank().filter(|&blank| {
+            blank.0 < line_ticks
+                && blank.1 < line_ticks
+                && crate::chipset::agnus::blank_window_encloses(blank, (hsstrt * 8, hsstop * 8))
+        })
+    }
+
+    /// Settle the completed frame's window on the blank its own retraces
+    /// ran under, or the sync-anchored window when none did, before the
+    /// wrap promotes it; then start the next frame's history empty.
+    pub(super) fn settle_frame_presentation_h_window(&mut self) {
+        self.current_frame_presentation_h_window =
+            self.presentation_h_window_for(self.frame_horizontal_blank);
+        self.frame_horizontal_blank = None;
+    }
+
     /// The vertical glass window for presenting a programmable scan, as
-    /// (captured rows above the glass top negated, glass rows): a multisync
-    /// monitor locks its vertical deflection to the programmed sync pulse,
-    /// so the glass covers the frame from the sync trailing edge to the
-    /// next pulse and the picture sits where the mode's own porches place
-    /// it. The offset is the captured window's first line relative to
-    /// VSSTOP. None on standard frames or when the mode leaves vertical
-    /// sync unprogrammed (the presentation then keeps stretching the
-    /// captured rows over the full glass height).
+    /// (captured rows above the glass top negated, glass rows): the lines a
+    /// multisync monitor shows down its glass. Under a programmed vertical
+    /// blank (VARVBEN) around the programmed sync pulse the captured field
+    /// is already the unblanked window, VBSTOP to VBSTRT, and that is the
+    /// glass, like the horizontal unblanked span. Without one the
+    /// monitor's vertical deflection is locked to the sync pulse, so the
+    /// glass covers the frame from the sync trailing edge to the next pulse
+    /// and the picture sits where the mode's own porches place it; the
+    /// offset is then the captured window's first line relative to VSSTOP.
+    /// None on standard frames or when the mode leaves vertical sync
+    /// unprogrammed (the presentation then keeps stretching the captured
+    /// rows over the full glass height).
     pub fn frame_presentation_v_window(&self) -> Option<(i32, u32)> {
         if self.last_frame_render_base.is_some() {
             self.last_frame_presentation_v_window
@@ -9063,9 +9514,34 @@ impl Bus {
         if !geometry.programmable {
             return None;
         }
+        // The long field of an interlaced programmable scan runs one line
+        // past the short one. Both fields of a laced scan are given the
+        // same glass, so they present the same rows and weave.
+        let field_lines = geometry
+            .frame_lines
+            .saturating_sub(u32::from(geometry.lace && self.agnus.lof));
         let (vsstrt, vsstop) = self.agnus.programmable_vsync_window()?;
+        // Under a blank that encloses the sync pulse, as for the horizontal
+        // glass, the captured field is the glass. An unblanked window that
+        // wraps through the frame top (VBSTRT before VBSTOP) takes in the
+        // long field's extra last line: the glass takes the long field's
+        // rows, and the short field, a line shorter, leaves its last glass
+        // row blank.
+        let long_field_lines = field_lines + u32::from(geometry.lace);
+        if let Some((_, lines)) = self
+            .agnus
+            .programmable_vertical_blank()
+            .filter(|&blank| crate::chipset::agnus::blank_window_encloses(blank, (vsstrt, vsstop)))
+            .and_then(|_| self.agnus.programmable_unblanked_window())
+            .and_then(|_| {
+                self.agnus
+                    .programmable_unblanked_window_for(long_field_lines)
+            })
+        {
+            return Some((0, lines));
+        }
         let sync_len = vsstop - vsstrt;
-        let glass_lines = geometry.frame_lines.saturating_sub(sync_len).max(1);
+        let glass_lines = field_lines.saturating_sub(sync_len).max(1);
         let offset = geometry.visible_start_vpos as i32 - vsstop as i32;
         Some((offset, glass_lines))
     }
@@ -9282,7 +9758,7 @@ impl Bus {
             vpos: self.agnus.vpos,
             hpos: self.agnus.hpos,
         });
-        let ipl = pending_ipl(self.paula.intena & self.cpu_visible_intreq());
+        let ipl = self.chipset_ipl();
         let trace = if self.current_frame_bus_trace.frame == position.frame {
             Some(&mut self.current_frame_bus_trace)
         } else {
@@ -9359,9 +9835,7 @@ impl Bus {
                     cck: position.cck,
                     vpos: position.vpos,
                     hpos: position.hpos,
-                    ipl: ipl_override.unwrap_or_else(|| {
-                        pending_ipl(self.paula.intena & self.cpu_visible_intreq())
-                    }),
+                    ipl: ipl_override.unwrap_or_else(|| self.chipset_ipl()),
                 });
             }
         }
@@ -9410,13 +9884,69 @@ impl Bus {
         (events, self.bus_event_next_sequence, dropped)
     }
 
+    /// The beam has reached the programmed sync pulse: note the blank the
+    /// line's retrace runs under, if it is a retrace blank, as the frame's
+    /// (`frame_horizontal_blank`), and move the frame's window with it.
+    pub(super) fn sample_retrace_horizontal_blank(&mut self) {
+        let Some(blank) = self.retrace_horizontal_blank() else {
+            return;
+        };
+        if self.frame_horizontal_blank != Some(blank) {
+            self.frame_horizontal_blank = Some(blank);
+            self.current_frame_presentation_h_window = self.presentation_h_window_for(Some(blank));
+        }
+    }
+
+    /// Programmable horizontal blank that reaches the RGB output, as
+    /// endpoints in 35 ns ticks; None while Denise blanks on its fixed
+    /// internal decode.
+    ///
+    /// The switch is Denise's: BPLCON3.EXTBLKEN, enabled by BPLCON0.ECSENA.
+    /// OCS Denise has neither bit and always uses the fixed decode. ECS
+    /// Denise has no blank comparators of its own: EXTBLKEN makes it take
+    /// blanking from its CBL* pin, which Agnus's CSY* pin drives (8373
+    /// spec), so the window is whatever Agnus puts on that pin. Lisa
+    /// compares its own fine horizontal position.
+    pub(crate) fn display_horizontal_blank(&self) -> Option<(u32, u32)> {
+        if !self.denise_ecs_registers()
+            || self.denise.bplcon0 & BPLCON0_ECSENA == 0
+            || self.denise.bplcon3 & BPLCON3_EXTBLKEN == 0
+        {
+            return None;
+        }
+        if !self.denise_is_lisa() {
+            return self
+                .agnus
+                .csy_pin_blank_window()
+                .map(|(a, b)| (8 * a, 8 * b));
+        }
+        let [start, stop] = self.denise.horizontal_blank;
+        let fine_ticks = |word: u16| ((word & 0xff) << 3) | ((word >> 8) & 7);
+        let start = start.map_or(self.agnus.hbstrt() * 8, fine_ticks);
+        let stop = stop.map_or(self.agnus.hbstop() * 8, fine_ticks);
+        (start != stop).then_some((u32::from(start), u32::from(stop)))
+    }
+
+    /// Where the chip that owns the blank comparators asserts programmable
+    /// horizontal blank, in 35 ns ticks, for the beam trace. On ECS that
+    /// is Agnus, which compares under BEAMCON0.BLANKEN whether or not
+    /// Denise listens; on AGA it is Lisa, as in the picture.
+    fn horizontal_blank_comparator_window(&self) -> Option<(u32, u32)> {
+        if self.denise_is_lisa() {
+            return self.display_horizontal_blank();
+        }
+        self.agnus
+            .programmable_horizontal_blank()
+            .map(|(a, b)| (8 * a, 8 * b))
+    }
+
     fn beam_trace_events_at(&self, vpos: u32, hpos: u32) -> u32 {
         let mut events = self.ddf_trace_events_at(hpos);
-        if let Some((start, stop)) = self.agnus.programmable_horizontal_blank() {
-            if hpos == start {
+        if let Some((start, stop)) = self.horizontal_blank_comparator_window() {
+            if hpos == start / 8 {
                 events |= BUS_EVENT_HBS;
             }
-            if hpos == stop {
+            if hpos == stop / 8 {
                 events |= BUS_EVENT_HBE;
             }
         }
@@ -9610,40 +10140,8 @@ impl Bus {
         &self.current_frame_render_events
     }
 
-    pub fn frame_bottom_palette_events(&self) -> &[BeamRegisterWrite] {
-        if self.last_frame_render_base.is_some() {
-            &self.last_frame_beam_bottom_palette_events
-        } else {
-            &self.beam_bottom_palette_events
-        }
-    }
-
     pub fn current_render_base(&self) -> RenderRegisterSnapshot {
         self.current_frame_render_base
-    }
-
-    pub fn frame_top_palette_end(&self) -> Palette {
-        if self.last_frame_render_base.is_some() {
-            self.last_frame_beam_top_palette_end
-        } else {
-            self.beam_top_palette
-        }
-    }
-
-    pub fn frame_palette_split(&self) -> (Palette, Palette, bool) {
-        if self.last_frame_render_base.is_some() {
-            (
-                self.last_frame_beam_top_palette,
-                self.last_frame_beam_bottom_palette,
-                self.last_frame_beam_bottom_palette_valid,
-            )
-        } else {
-            (
-                self.beam_top_palette,
-                self.beam_bottom_palette,
-                self.beam_bottom_palette_valid,
-            )
-        }
     }
 
     pub fn frame_chip_ram(&self) -> &[u8] {
@@ -9651,7 +10149,7 @@ impl Bus {
             return &self.mem.chip_ram;
         }
         if self.last_frame_render_base.is_some()
-            && self.last_frame_chip_ram.len() == self.mem.chip_ram.len()
+            && self.last_frame_chip_ram.len() == self.frame_ram_image_len()
         {
             &self.last_frame_chip_ram
         } else {
@@ -9665,11 +10163,13 @@ impl Bus {
     pub(crate) fn frame_chip_ram_shared(&self) -> std::sync::Arc<Vec<u8>> {
         if !crate::envcfg::flag("COPPERLINE_RENDER_LIVE_CHIP_RAM")
             && self.last_frame_render_base.is_some()
-            && self.last_frame_chip_ram.len() == self.mem.chip_ram.len()
+            && self.last_frame_chip_ram.len() == self.frame_ram_image_len()
         {
             std::sync::Arc::clone(&self.last_frame_chip_ram)
         } else {
-            std::sync::Arc::new(self.frame_chip_ram().to_vec())
+            let mut image = Vec::new();
+            self.fill_frame_ram_image(&mut image);
+            std::sync::Arc::new(image)
         }
     }
 
@@ -9732,7 +10232,7 @@ impl Bus {
     /// beam has passed are final.
     pub(crate) fn in_progress_render_parts(&self) -> InProgressRenderParts<'_> {
         let chip_ram = if self.current_frame_display_snapshot_taken
-            && self.current_frame_chip_ram.len() == self.mem.chip_ram.len()
+            && self.current_frame_chip_ram.len() == self.frame_ram_image_len()
         {
             &self.current_frame_chip_ram[..]
         } else {
@@ -9743,15 +10243,8 @@ impl Bus {
             presentation_h_window: self.current_frame_presentation_h_window,
             presentation_v_window: self.current_frame_presentation_v_window,
             visible_start_vpos: self.current_frame_visible_start_vpos,
-            palette_split: (
-                self.beam_top_palette,
-                self.beam_bottom_palette,
-                self.beam_bottom_palette_valid,
-            ),
             render_base: self.current_frame_render_base,
             render_events: &self.current_frame_render_events,
-            bottom_palette_events: &self.beam_bottom_palette_events,
-            top_palette_end: self.beam_top_palette,
             chip_ram,
             chip_ram_writes: &self.current_frame_chip_ram_writes,
             captured_bitplane_rows: &self.current_frame_bitplane_rows,
@@ -10078,14 +10571,23 @@ impl Bus {
     // -----------------------------------------------------------------
 
     pub fn custom_read(&mut self, addr: u64, size: usize) -> u64 {
+        if size == 4 {
+            // The registers are a 16-bit port: a long is two word cycles,
+            // each granted, sampled and returned on its own. The CPU bus
+            // splits a long before the address decode, so only a caller
+            // that names the register bank directly arrives here.
+            let hi = self.custom_read(addr, 2);
+            let lo = self.custom_read(addr.wrapping_add(2), 2);
+            return (hi << 16) | lo;
+        }
         let off = (addr & 0xFFF) as u16;
-        let mut sampled_words = [None; 2];
+        let word_off = off & 0xFFE;
+        let mut sampled_word = None;
         self.grant_cpu_bus_access_sampled_phased(
             Some(custom_register_cpu_addr(addr)),
             size,
             CpuBusAccessKind::Custom,
-            |bus, slot, stride, phase| {
-                let word_off = off.wrapping_add((slot as usize * stride) as u16) & 0xFFE;
+            |bus, _slot, _stride, phase| {
                 let sample_phase = if word_off == 0x00E {
                     CpuBusSamplePhase::Start
                 } else {
@@ -10095,7 +10597,7 @@ impl Bus {
                     // CLXDAT samples/clears before the word's trailing
                     // clocks; INTREQR retains its end-of-slot sampling.
                     bus.flush_timed_devices();
-                    sampled_words[slot as usize] = Some(bus.read_custom_word(word_off));
+                    sampled_word = Some(bus.read_custom_word(word_off));
                 }
             },
         );
@@ -10117,47 +10619,23 @@ impl Bus {
         if self.regcheck.is_some() {
             self.note_cpu_custom_access(addr, off, size, true);
         }
-        self.poll_stats.tick_read_custom(off & 0xFFE);
-        let value = match size {
-            1 => {
-                let val = sampled_words[0].unwrap_or_else(|| self.read_custom_word(off & 0xFFE));
-                trace!("custom R8  off={:03X} val_word={:04X}", off, val);
-                if diag_cpu_read_matches(off & 0xFFE, size) {
-                    self.diag_cpu_read(off & 0xFFE, size, val as u64);
-                }
-                if addr & 1 == 0 {
-                    (val >> 8) as u64
-                } else {
-                    (val & 0xFF) as u64
-                }
+        self.poll_stats.tick_read_custom(word_off);
+        let val = sampled_word.unwrap_or_else(|| self.read_custom_word(word_off));
+        if diag_cpu_read_matches(word_off, size) {
+            self.diag_cpu_read(word_off, size, val as u64);
+        }
+        let value = if size == 1 {
+            trace!("custom R8  off={:03X} val_word={:04X}", off, val);
+            if addr & 1 == 0 {
+                (val >> 8) as u64
+            } else {
+                (val & 0xFF) as u64
             }
-            4 => {
-                // MOVE.L from $DFFxxx reads two consecutive register
-                // words: high word at addr, low word at addr+2. Each
-                // register is 16 bits wide on the custom chip bus.
-                let hi = sampled_words[0].unwrap_or_else(|| self.read_custom_word(off));
-                let lo_off = off.wrapping_add(2);
-                let lo = sampled_words[1].unwrap_or_else(|| self.read_custom_word(lo_off));
-                let v = ((hi as u64) << 16) | (lo as u64);
-                trace!("custom R32 off={:03X} val={:08X}", off, v);
-                if diag_cpu_read_matches(off, size) {
-                    self.diag_cpu_read(off, size, hi as u64);
-                }
-                if diag_cpu_read_matches(off.wrapping_add(2), size) {
-                    self.diag_cpu_read(off.wrapping_add(2), size, lo as u64);
-                }
-                v
-            }
-            _ => {
-                let val = sampled_words[0].unwrap_or_else(|| self.read_custom_word(off));
-                trace!("custom R16 off={:03X} val={:04X}", off, val);
-                if diag_cpu_read_matches(off, size) {
-                    self.diag_cpu_read(off, size, val as u64);
-                }
-                val as u64
-            }
+        } else {
+            trace!("custom R16 off={:03X} val={:04X}", off, val);
+            val as u64
         };
-        self.update_last_cpu_trace_data(value, size.min(4) as u8);
+        self.update_last_cpu_trace_data(value, size as u8);
         value
     }
 
@@ -10215,6 +10693,16 @@ impl Bus {
     /// should preempt the slice so the freshly-asserted IRQ can be
     /// delivered before agnus has a chance to OR in VERTB.
     pub fn custom_write(&mut self, addr: u64, size: usize, val: u64) -> bool {
+        if size == 4 {
+            // The registers are a 16-bit port: a long is two word cycles,
+            // and each word reaches its register when its own cycle ends,
+            // the first a whole cycle before the second. The CPU bus splits
+            // a long before the address decode, so only a caller that names
+            // the register bank directly arrives here.
+            let p1 = self.custom_write(addr, 2, (val >> 16) & 0xFFFF);
+            let p2 = self.custom_write(addr.wrapping_add(2), 2, val & 0xFFFF);
+            return p1 || p2;
+        }
         self.grant_cpu_bus_access_at(
             Some(custom_register_cpu_addr(addr)),
             size,
@@ -10229,7 +10717,7 @@ impl Bus {
         if self.regcheck.is_some() {
             self.note_cpu_custom_access(addr, off, size, false);
         }
-        self.update_last_cpu_trace_data(val, size.min(4) as u8);
+        self.update_last_cpu_trace_data(val, size as u8);
         match size {
             1 => {
                 // A 68000 byte write drives the byte onto BOTH halves of
@@ -10248,22 +10736,6 @@ impl Bus {
                     self.diag_cpu_write(off & 0xFFE, word);
                 }
                 self.write_custom_word_from(off & 0xFFE, word, BeamWriteSource::Cpu)
-            }
-            4 => {
-                // MOVE.L to $DFFxxx writes two consecutive register
-                // words. DiagROM relies on this for `move.l #copper,
-                // COP1LCH` setting both halves of the pointer in one
-                // instruction.
-                let hi = ((val >> 16) & 0xFFFF) as u16;
-                let lo = (val & 0xFFFF) as u16;
-                trace!("custom W32 off={:03X} val={:08X}", off, val);
-                if diag_cpu_writes_on() {
-                    self.diag_cpu_write(off, hi);
-                    self.diag_cpu_write(off.wrapping_add(2), lo);
-                }
-                let p1 = self.write_custom_word_from(off, hi, BeamWriteSource::Cpu);
-                let p2 = self.write_custom_word_from(off.wrapping_add(2), lo, BeamWriteSource::Cpu);
-                p1 || p2
             }
             _ => {
                 let word = (val & 0xFFFF) as u16;
@@ -10648,11 +11120,25 @@ impl Bus {
                 self.mem.extended_rom.len() as u32,
             ));
         }
-        if let Some(cartridge) = self.cartridge.as_ref() {
+        if let Some(cartridge) = self.cartridge.as_ref().filter(|c| c.decodes(c.base())) {
             regions.push((cartridge.base(), cartridge.size() as u32));
         }
         regions.sort_by_key(|(base, _)| *base);
         regions
+    }
+
+    /// The word the Copper fetches at `addr`, read without side effects for
+    /// Copper list disassembly. On a board that routes Agnus's second DRAM
+    /// bank separately this is Agnus's DMA view (a list at $080000 is in the
+    /// trapdoor RAM, not where the CPU sees $080000); elsewhere it matches
+    /// [`Self::peek_word_any`].
+    pub fn peek_copper_word(&self, addr: u32) -> u16 {
+        if self.dma_second_bank {
+            if let Some(word) = self.dma_ram().routed_word(addr) {
+                return word;
+            }
+        }
+        self.peek_word_any(addr)
     }
 
     /// Read a 16-bit big-endian word from whichever RAM/ROM region maps
@@ -10677,7 +11163,11 @@ impl Bus {
         // Agnus. Smaller Agnus revisions ignore their unsupported high
         // address bits, so the fitted image repeats inside that window.
         if u64::from(addr) < CHIP_WINDOW_SIZE {
-            let off = (addr & self.agnus.revision().dma_addr_capability_mask()) as usize;
+            let decode = self
+                .agnus
+                .revision()
+                .cpu_chip_decode_mask(self.mem.chip_ram.len());
+            let off = (addr & decode) as usize;
             if off
                 .checked_add(1)
                 .is_some_and(|last| last < self.mem.chip_ram.len())
@@ -10712,9 +11202,13 @@ impl Bus {
             }
         }
         // The freezer cartridge's bank.
-        if let Some(off) = self.cartridge.as_ref().and_then(|c| c.offset(addr, 2)) {
-            let bank = self.cartridge.as_ref().map_or(&[][..], |c| c.bank());
-            return ((bank[off] as u16) << 8) | bank[off + 1] as u16;
+        if let Some(cart) = self.cartridge.as_ref() {
+            if let Some(off) = cart.offset(addr, 2) {
+                return u16::from_be_bytes([
+                    cart.read_byte(off, self.data_bus),
+                    cart.read_byte(off + 1, self.data_bus),
+                ]);
+            }
         }
         0
     }
@@ -10808,12 +11302,21 @@ impl Bus {
                 .cloned()
         });
         let registers = self.frame_register_snapshot();
+        // Lines alternate 227/228 colour clocks on NTSC: size the trace for
+        // the long one, or the line-end slot of every long line (E3, the
+        // first refresh cycle with its RGA strobe) falls outside a frame
+        // that happens to start on a short line.
+        let line_cck = if self.agnus.long_line_toggles() {
+            self.agnus.line_cck_for(true)
+        } else {
+            self.agnus.current_line_cck()
+        };
         self.current_frame_bus_trace.reset_for_frame_with_level(
             self.emulated_frames,
             self.emulated_seconds(),
             self.agnus.current_frame_lines(),
             self.agnus.nominal_frame_lines(),
-            self.agnus.current_line_cck(),
+            line_cck,
             self.current_frame_visible_start_vpos,
             self.current_frame_geometry.visible_lines,
             partial,
@@ -11170,23 +11673,34 @@ impl Bus {
     /// DIWSTRT/DIWSTOP/DIWHIGH write, mirroring the continuously-running
     /// hardware comparators (an equality match on DIWSTOP.V resets the
     /// flop, one on DIWSTRT.V sets it, reset winning a tie; any other line
-    /// leaves it alone). The video standard's fixed line 312 (PAL) / 262
-    /// (NTSC) also resets the flop, winning over a DIWSTRT match on that
-    /// line, so a window whose DIWSTOP the beam never reaches stays open
-    /// only to the end of its own frame and never bleeds into the next
-    /// frame's top. On the hardwired beam schedule the comparator is the
-    /// fixed standard line exactly as vAmiga models it
-    /// (Sequencer::eolHandler, which deliberately does NOT use the current
-    /// field's last line): an interlaced short field ends one line earlier
-    /// and is not force-reset. VARBEAMEN bypasses the hardwired sync
-    /// decode, and its programmable frame may end before line 312 or run
-    /// past it mid-frame (DblPAL), so there the reset follows the
-    /// programmable frame's last line instead.
-    /// timing-test/vdiwprobe-flop pins the progressive-PAL render, where
-    /// the fixed line and the frame's last line coincide.
-    /// TODO: no hardware evidence yet pins the reset line on interlaced
-    /// short fields or programmable totals; an interlaced or VARBEAMEN
-    /// probe photographed on real hardware would.
+    /// leaves it alone). The last raster line of the field being scanned
+    /// also resets the flop, winning over a DIWSTRT match on that line, so
+    /// a window whose DIWSTOP the beam never reaches stays open only to the
+    /// end of its own field and never bleeds into the next field's top.
+    /// That line follows the field: a progressive or interlaced long field
+    /// resets on 312 (PAL) / 262 (NTSC), an interlaced short field one line
+    /// earlier on its own last line (311 / 261), and a VARBEAMEN frame on
+    /// its programmable last line (which may come before line 312 or run
+    /// past it mid-frame, DblPAL).
+    /// The short field's own reset is what keeps the two fields of an
+    /// interlaced screen aligned when its DIWSTOP is the long field's last
+    /// line: a reset on the fixed standard line only (vAmiga's
+    /// Sequencer::eolHandler) carries the short field's open window across
+    /// the wrap, and the long field then fetches from the frame's top, one
+    /// field shifted against the other. The Video Toaster 4.2 switcher is
+    /// the regression example (NTSC, DIWSTOP line 262): its planes hold
+    /// exactly the 241 + 240 lines the two fields show when the short field
+    /// closes on line 261, and the shifted long field wove its screen with
+    /// the fields swapped.
+    /// timing-test/vdiwprobe-flop pins the progressive-PAL render and
+    /// timing-test/vdiwprobe-lace the interlaced one.
+    /// The A1000's original DIP Agnus (8361/8367) has no last-line reset:
+    /// its vertical blank starts on line zero, and that is where it forces
+    /// the window closed, so an open window shows every field's last line
+    /// and the next field's line zero never fetches (WinUAE and Minimig
+    /// model the same split; see [`Self::dip_agnus_resets_window_on_line_zero`]).
+    /// TODO: no hardware photograph pins the reset line on programmable
+    /// totals yet; a VARBEAMEN probe photographed on real hardware would.
     /// An unprogrammed window (both registers zero, the power-on state)
     /// keeps the level fallback so a bare machine still scans its whole
     /// overscan canvas.
@@ -11201,12 +11715,10 @@ impl Bus {
             ));
             return;
         }
-        let forced_reset_line = match self.agnus.programmable_frame_lines() {
-            Some(lines) => lines - 1,
-            None => match self.agnus.video_standard() {
-                VideoStandard::Pal => 312,
-                VideoStandard::Ntsc => 262,
-            },
+        let forced_reset_line = if self.dip_agnus_resets_window_on_line_zero() {
+            0
+        } else {
+            self.agnus.current_frame_lines().saturating_sub(1)
         };
         let diwhigh = self.effective_diwhigh();
         let stop = u32::from(diw_v_stop(self.denise.diwstop, diwhigh));
@@ -11216,6 +11728,19 @@ impl Bus {
         } else if vpos == start {
             self.diw_vertical_open = Some(true);
         }
+    }
+
+    /// Whether the vertical display window's forced reset comes on line
+    /// zero, as on the A1000's DIP Agnus (8361/8367), rather than on the
+    /// field's last line, as on every later Agnus. The DIP Agnus has no
+    /// revision of its own here: it is the OCS Agnus of the machine with
+    /// the WCS at $FC0000, the same identification the light-pen wiring
+    /// uses (`light_pen_wired_port`), so an A1000 configured with an ECS
+    /// Agnus keeps the later rule.
+    /// TODO: model the DIP Agnus as its own `AgnusRevision` (config,
+    /// launcher, netplay and save-state names) and key this on it.
+    fn dip_agnus_resets_window_on_line_zero(&self) -> bool {
+        self.agnus.revision() == AgnusRevision::Ocs && !self.mem.wcs.is_empty()
     }
 
     /// The vertical display gate for a beam line: the live flop for the
@@ -11451,14 +11976,6 @@ fn read_chip_word_wrapping(ram: &[u8], addr: u32) -> u16 {
     u16::from_be_bytes([ram[a], ram[(a + 1) % len]])
 }
 
-fn sprite_vstart_from_words(pos: u16, ctl: u16) -> i32 {
-    (((pos >> 8) & 0x00FF) | ((ctl & 0x0004) << 6)) as i32
-}
-
-fn sprite_vstop_from_ctl(ctl: u16) -> i32 {
-    (((ctl >> 8) & 0x00FF) | ((ctl & 0x0002) << 7)) as i32
-}
-
 fn sprite_hstart_from_words(pos: u16, ctl: u16) -> i32 {
     (((pos & 0x00FF) << 1) | (ctl & 0x0001)) as i32
 }
@@ -11574,8 +12091,72 @@ struct LiveSpriteCollisionSource {
     group: usize,
     hstart: i32,
     hsub_70ns: bool,
+    /// AGA: SPRxCTL bit 3, a further 35 ns of horizontal position.
+    #[serde(default)]
+    hsub_35ns: bool,
     words: [u16; 4],
     requires_odd_enable: bool,
+    /// AGA FMODE wide sprites: pixel presence (DATA | DATB) of the words
+    /// after the first, in output order.
+    #[serde(default)]
+    wide_presence: [u16; 3],
+    /// 16-bit words the sprite serializes per line: 1 (16 pixels), 2 or 4
+    /// (FMODE SPR32/SPAGEM). 0, from a state saved before the field
+    /// existed, counts as 1.
+    #[serde(default)]
+    width_words: u8,
+}
+
+impl LiveSpriteCollisionSource {
+    /// Sprite pixels serialized per line.
+    fn pixel_count(&self) -> i32 {
+        16 * i32::from(self.width_words.clamp(1, 4))
+    }
+
+    /// Whether the sprite pixel `index` (0 = first out) is non-transparent
+    /// in this sprite's own planes (`low`) and in the second pair of
+    /// planes carried by `words[2..]` (`high`).
+    fn pixel_presence(&self, index: i32) -> (bool, bool) {
+        let mask = 0x8000u16 >> (index & 15);
+        match index >> 4 {
+            0 => (
+                (self.words[0] | self.words[1]) & mask != 0,
+                (self.words[2] | self.words[3]) & mask != 0,
+            ),
+            word @ 1..=3 => (self.wide_presence[word as usize - 1] & mask != 0, false),
+            _ => (false, false),
+        }
+    }
+}
+
+/// Pixel presence of an AGA wide sprite line's extension words, limited to
+/// the words its width uses.
+fn live_sprite_wide_presence(data_ext: [u16; 3], datb_ext: [u16; 3], width_words: u8) -> [u16; 3] {
+    let mut presence = [0u16; 3];
+    for (word, slot) in presence.iter_mut().enumerate() {
+        if word + 1 < usize::from(width_words) {
+            *slot = data_ext[word] | datb_ext[word];
+        }
+    }
+    presence
+}
+
+impl LiveSpriteCollisionSource {
+    /// The collision inputs the sprite pixel `index` drives.
+    fn presence(&self, index: i32) -> LiveSpritePixelPresence {
+        let (low, high) = self.pixel_presence(index);
+        if self.requires_odd_enable {
+            LiveSpritePixelPresence {
+                even: false,
+                odd: low,
+            }
+        } else {
+            LiveSpritePixelPresence {
+                even: low,
+                odd: high,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -11634,8 +12215,15 @@ fn live_sprite_collision_sources_with_odd_policy(
                     group,
                     hstart,
                     hsub_70ns: line.hsub_70ns,
+                    hsub_35ns: line.hsub_35ns,
                     words: [line.data, line.datb, 0, 0],
                     requires_odd_enable,
+                    wide_presence: live_sprite_wide_presence(
+                        line.data_ext,
+                        line.datb_ext,
+                        line.width_words,
+                    ),
+                    width_words: line.width_words,
                 },
             );
         }
@@ -11731,20 +12319,7 @@ fn live_sprite_sprite_collision_bits(
                     continue;
                 };
                 for x in visible_x_start..visible_x_stop {
-                    if !live_sprite_source_collision_matches_with_control(
-                        source,
-                        control,
-                        control.clxcon,
-                        x,
-                    ) {
-                        continue;
-                    }
-                    if !live_sprite_source_collision_matches_with_control(
-                        other,
-                        control,
-                        control.clxcon,
-                        x,
-                    ) {
+                    if !live_sprite_sources_meet(source, other, control_replay, control.clxcon, x) {
                         continue;
                     }
                     clxdat |= clx_bit;
@@ -11760,11 +12335,7 @@ fn live_sprite_sprite_collision_bits(
                 if !live_sprite_pixel_inside_display_window(control, beam_y, x, display_enable_x) {
                     continue;
                 }
-                if !live_sprite_source_collision_matches(source, control_replay, control.clxcon, x)
-                {
-                    continue;
-                }
-                if !live_sprite_source_collision_matches(other, control_replay, control.clxcon, x) {
+                if !live_sprite_sources_meet(source, other, control_replay, control.clxcon, x) {
                     continue;
                 }
                 clxdat |= clx_bit;
@@ -11788,6 +12359,7 @@ fn live_manual_sprite_sprite_collision_bits_in_range(
     x_stop: i32,
     display_enable_x: Option<i32>,
     latched_clxdat: u16,
+    sprite_dma_idle: bool,
 ) -> u16 {
     if beam_y < 0 {
         return 0;
@@ -11797,8 +12369,14 @@ fn live_manual_sprite_sprite_collision_bits_in_range(
     if x_start >= x_stop {
         return 0;
     }
-    let sources =
-        live_manual_sprite_collision_sources(frame_base, source_index, beam_y, x_start, x_stop);
+    let sources = live_manual_sprite_collision_sources(
+        frame_base,
+        source_index,
+        beam_y,
+        x_start,
+        x_stop,
+        sprite_dma_idle,
+    );
     if sources.len() < 2 {
         return 0;
     }
@@ -11820,33 +12398,15 @@ fn live_manual_sprite_sprite_collision_bits_in_range(
             return 0;
         };
         for x in visible_x_start..visible_x_stop {
-            let mut occupied_groups = 0u8;
-            for source in &sources {
-                if x < source.x_start || x >= source.x_stop {
-                    continue;
-                }
-                if !live_sprite_source_collision_matches_with_control(
-                    &source.source,
-                    control,
-                    control.clxcon,
-                    x,
-                ) {
-                    continue;
-                }
-                for other_group in 0..4 {
-                    if occupied_groups & (1 << other_group) != 0
-                        && other_group != source.source.group
-                    {
-                        let clx_bit = sprite_sprite_clx_bit(source.source.group, other_group);
-                        if needed_mask & clx_bit != 0 {
-                            clxdat |= clx_bit;
-                        }
-                    }
-                }
-                if clxdat & needed_mask == needed_mask {
-                    return clxdat;
-                }
-                occupied_groups |= 1 << source.source.group;
+            clxdat |= live_manual_sprite_groups_meeting(
+                &sources,
+                control_replay,
+                control.clxcon,
+                x,
+                needed_mask,
+            );
+            if clxdat & needed_mask == needed_mask {
+                return clxdat;
             }
         }
         return clxdat;
@@ -11857,32 +12417,45 @@ fn live_manual_sprite_sprite_collision_bits_in_range(
         if !live_sprite_pixel_inside_display_window(control, beam_y, x, display_enable_x) {
             continue;
         }
-        let mut occupied_groups = 0u8;
-        for source in &sources {
-            if x < source.x_start || x >= source.x_stop {
-                continue;
-            }
-            if !live_sprite_source_collision_matches(
-                &source.source,
-                control_replay,
-                control.clxcon,
-                x,
-            ) {
-                continue;
-            }
-            for other_group in 0..4 {
-                if occupied_groups & (1 << other_group) != 0 && other_group != source.source.group {
-                    let clx_bit = sprite_sprite_clx_bit(source.source.group, other_group);
-                    if needed_mask & clx_bit != 0 {
-                        clxdat |= clx_bit;
-                    }
-                }
-            }
-            if clxdat & needed_mask == needed_mask {
-                return clxdat;
-            }
-            occupied_groups |= 1 << source.source.group;
+        clxdat |= live_manual_sprite_groups_meeting(
+            &sources,
+            control_replay,
+            control.clxcon,
+            x,
+            needed_mask,
+        );
+        if clxdat & needed_mask == needed_mask {
+            return clxdat;
         }
+    }
+    clxdat
+}
+
+/// CLXDAT sprite-sprite bits for the CPU/Copper-written sources that are
+/// present together in framebuffer pixel `x` (a 70 ns column, as for
+/// DMA-fetched sprites).
+fn live_manual_sprite_groups_meeting(
+    sources: &[LiveManualSpriteCollisionSource],
+    control_replay: &LiveCollisionLineReplay,
+    clxcon: u16,
+    x: i32,
+    needed_mask: u16,
+) -> u16 {
+    let mut clxdat = 0u16;
+    let mut occupied_groups = 0u8;
+    for source in sources {
+        if x < source.x_start
+            || x >= source.x_stop
+            || !live_sprite_source_collision_matches(&source.source, control_replay, clxcon, x)
+        {
+            continue;
+        }
+        for other_group in 0..4 {
+            if occupied_groups & (1 << other_group) != 0 && other_group != source.source.group {
+                clxdat |= sprite_sprite_clx_bit(source.source.group, other_group) & needed_mask;
+            }
+        }
+        occupied_groups |= 1 << source.source.group;
     }
     clxdat
 }
@@ -11898,6 +12471,7 @@ fn live_manual_sprite_playfield_collision_bits_in_range(
     x_stop: i32,
     display_enable_x: Option<i32>,
     latched_clxdat: u16,
+    sprite_dma_idle: bool,
 ) -> u16 {
     if beam_y < 0 {
         return 0;
@@ -11907,8 +12481,14 @@ fn live_manual_sprite_playfield_collision_bits_in_range(
     if x_start >= x_stop {
         return 0;
     }
-    let sources =
-        live_manual_sprite_collision_sources(frame_base, source_index, beam_y, x_start, x_stop);
+    let sources = live_manual_sprite_collision_sources(
+        frame_base,
+        source_index,
+        beam_y,
+        x_start,
+        x_stop,
+        sprite_dma_idle,
+    );
     if sources.is_empty() {
         return 0;
     }
@@ -11936,57 +12516,38 @@ fn live_manual_sprite_playfield_collision_bits_in_range(
     };
     for x in x_start..x_stop {
         let control = playfield_control.control_for_x(x);
-        let Some(collision) = live_bitplane_collision_pixel_at(
-            row,
-            control.agnus_revision,
-            control.bplcon0,
-            control.bplcon1,
-            control.clxcon,
-            control.clxcon2,
-            control.diwstrt,
-            control.diwstop,
-            control.diwhigh,
-            control.ddfstrt,
-            control.bpldat,
-            x,
-        ) else {
+        let Some(playfield_halves) = live_playfield_collision_halves(row, control, x) else {
             continue;
         };
         for source in &sources {
             if x < source.x_start || x >= source.x_stop {
                 continue;
             }
-            let sprite_matches = if let Some(sprite_control_at_x) = sprite_constant_control {
-                live_sprite_source_collision_matches_with_control(
-                    &source.source,
-                    sprite_control_at_x,
-                    control.clxcon,
-                    x,
-                )
-            } else {
-                let sprite_control_at_x = sprite_control.control_for_x(x);
-                live_sprite_pixel_inside_display_window(
-                    sprite_control_at_x,
+            let sprite_visible = sprite_constant_control.is_some()
+                || live_sprite_pixel_inside_display_window(
+                    sprite_control.control_for_x(x),
                     beam_y,
                     x,
                     display_enable_x,
-                ) && live_sprite_source_collision_matches(
-                    &source.source,
-                    sprite_control,
-                    control.clxcon,
-                    x,
-                )
-            };
-            if !sprite_matches {
+                );
+            if !sprite_visible {
                 continue;
             }
-            if collision.pf1_match {
+            let sprite_halves = live_sprite_source_collision_halves(
+                &source.source,
+                sprite_control,
+                control.clxcon,
+                x,
+            );
+            let (pf1_match, pf2_match) =
+                live_sprite_playfield_half_matches(sprite_halves, playfield_halves);
+            if pf1_match {
                 let clx_bit = 1 << (source.source.group + 1);
                 if needed_mask & clx_bit != 0 {
                     clxdat |= clx_bit;
                 }
             }
-            if collision.pf2_match {
+            if pf2_match {
                 let clx_bit = 1 << (source.source.group + 5);
                 if needed_mask & clx_bit != 0 {
                     clxdat |= clx_bit;
@@ -12000,12 +12561,18 @@ fn live_manual_sprite_playfield_collision_bits_in_range(
     clxdat
 }
 
+/// `sprite_dma_idle` says no sprite DMA has fetched in the frame so far.
+/// Denise has no vertical comparator, so an armed sprite then serializes on
+/// every line; with sprite DMA running, the CPU/Copper write shadow in
+/// `frame_base` is not the whole register history and a source is kept to
+/// its VSTART/VSTOP window, as the renderer's replay keeps a seeded latch.
 fn live_manual_sprite_collision_sources(
     frame_base: RenderRegisterSnapshot,
     event_index: &BeamEventIndex,
     beam_y: i32,
     x_start: i32,
     x_stop: i32,
+    sprite_dma_idle: bool,
 ) -> Vec<LiveManualSpriteCollisionSource> {
     let mut sprpos = frame_base.sprpos;
     let mut sprctl = frame_base.sprctl;
@@ -12014,6 +12581,10 @@ fn live_manual_sprite_collision_sources(
     let mut spr_armed = frame_base.spr_armed;
     let mut interval_start = [0i32; 8];
     let mut sources = Vec::new();
+    // Lisa applies SPRxCTL's sub-pixel position bits in every mode; on ECS
+    // Denise the 70 ns bit counts in super-hi-res.
+    let aga = matches!(frame_base.agnus_revision, AgnusRevision::AgaAlice);
+    let hsub_70ns_applies = aga || bitplane_shres(frame_base.bplcon0);
 
     let Some(line) = beam_y
         .checked_sub(RENDER_VISIBLE_START_VPOS as i32)
@@ -12054,7 +12625,7 @@ fn live_manual_sprite_collision_sources(
             *event,
             sprpos[sprite],
             sprctl[sprite],
-            bitplane_shres(frame_base.bplcon0),
+            hsub_70ns_applies,
             frame_base.fmode,
             event_x,
             x_stop,
@@ -12067,9 +12638,11 @@ fn live_manual_sprite_collision_sources(
             sprdata[sprite],
             sprdatb[sprite],
             spr_armed[sprite],
-            bitplane_shres(frame_base.bplcon0),
+            hsub_70ns_applies,
+            frame_base.agnus_revision,
             frame_base.fmode,
             beam_y,
+            sprite_dma_idle,
             interval_start[sprite].max(x_start),
             source_stop.min(x_stop),
         );
@@ -12093,9 +12666,11 @@ fn live_manual_sprite_collision_sources(
             sprdata[sprite],
             sprdatb[sprite],
             spr_armed[sprite],
-            bitplane_shres(frame_base.bplcon0),
+            hsub_70ns_applies,
+            frame_base.agnus_revision,
             frame_base.fmode,
             beam_y,
+            sprite_dma_idle,
             interval_start[sprite].max(x_start),
             x_stop,
         );
@@ -12108,7 +12683,7 @@ fn live_manual_sprite_preserved_source_stop(
     event: BeamRegisterWrite,
     sprpos: u16,
     sprctl: u16,
-    shres: bool,
+    hsub_70ns_applies: bool,
     fmode: u16,
     event_x: i32,
     query_x_stop: i32,
@@ -12119,7 +12694,7 @@ fn live_manual_sprite_preserved_source_stop(
     }
     let hstart = sprite_hstart_for_fmode(sprite_hstart_from_words(sprpos, sprctl), fmode);
     let base_x = (hstart + SPRITE_OUTPUT_DELAY_LORES - RENDER_DIW_HSTART_FB0) * 2
-        + i32::from(shres && sprite_hsub_70ns_from_ctl(sprctl));
+        + i32::from(hsub_70ns_applies && sprite_hsub_70ns_from_ctl(sprctl));
     if event_x >= base_x {
         query_x_stop
     } else {
@@ -12199,13 +12774,19 @@ fn push_live_manual_collision_source_if_visible(
 }
 
 fn live_sprite_source_has_pixels(source: &LiveSpriteCollisionSource) -> bool {
-    source.words.iter().any(|&word| word != 0)
+    source.words.iter().any(|&word| word != 0) || source.wide_presence.iter().any(|&word| word != 0)
 }
 
 fn live_sprite_source_framebuffer_bounds(source: &LiveSpriteCollisionSource) -> (i32, i32) {
     let x_start = (source.hstart + SPRITE_OUTPUT_DELAY_LORES - RENDER_DIW_HSTART_FB0) * 2
         + i32::from(source.hsub_70ns);
-    (x_start, x_start + 32)
+    // Two framebuffer pixels per lores sprite pixel, the widest a sprite
+    // pixel gets. A 35 ns offset spills half a framebuffer pixel past
+    // the end.
+    (
+        x_start,
+        x_start + 2 * source.pixel_count() + i32::from(source.hsub_35ns),
+    )
 }
 
 fn live_sprite_source_may_overlap_x_range(
@@ -12334,28 +12915,42 @@ fn push_live_manual_sprite_source(
     sprdata: u16,
     sprdatb: u16,
     spr_armed: bool,
-    shres: bool,
+    hsub_70ns_applies: bool,
+    agnus_revision: AgnusRevision,
     fmode: u16,
     beam_y: i32,
+    sprite_dma_idle: bool,
     x_start: i32,
     x_stop: i32,
 ) {
     if x_start >= x_stop || !spr_armed {
         return;
     }
-    let vstart = sprite_vstart_from_words(sprpos, sprctl);
-    let vstop = sprite_vstop_from_ctl(sprctl);
-    if beam_y < vstart || beam_y >= vstop {
-        return;
+    let aga = matches!(agnus_revision, AgnusRevision::AgaAlice);
+    if !sprite_dma_idle {
+        let v9 = agnus_revision.sprite_v9();
+        let vstart = sprite_vstart_from_words(sprpos, sprctl, v9);
+        let vstop = sprite_vstop_from_ctl(sprctl, v9);
+        if beam_y < vstart || beam_y >= vstop {
+            return;
+        }
     }
+    let width_words = sprite_fetch_quantum(fmode) as u8;
     sources.push(LiveManualSpriteCollisionSource {
         sprite,
         source: LiveSpriteCollisionSource {
             group: sprite / 2,
             hstart: sprite_hstart_for_fmode(sprite_hstart_from_words(sprpos, sprctl), fmode),
-            hsub_70ns: shres && sprite_hsub_70ns_from_ctl(sprctl),
+            hsub_70ns: hsub_70ns_applies && sprite_hsub_70ns_from_ctl(sprctl),
+            // SPRxCTL bit 3, Lisa's 35 ns position bit.
+            hsub_35ns: aga && sprctl & 0x0008 != 0,
             words: [sprdata, sprdatb, 0, 0],
             requires_odd_enable: sprite & 1 != 0,
+            // A manually written data word repeats across a wide sprite's
+            // serializer, as the renderer draws it. FMODE reads zero off
+            // AGA, so the width stays one word there.
+            wide_presence: live_sprite_wide_presence([sprdata; 3], [sprdatb; 3], width_words),
+            width_words,
         },
         x_start,
         x_stop,
@@ -12368,24 +12963,53 @@ struct LiveSpritePixelPresence {
     odd: bool,
 }
 
+impl LiveSpritePixelPresence {
+    fn merge(&mut self, other: Self) {
+        self.even |= other.even;
+        self.odd |= other.odd;
+    }
+}
+
+/// Where the source's first pixel starts, in 35 ns samples (two per
+/// framebuffer pixel).
+fn live_sprite_source_base_subpixel(source: &LiveSpriteCollisionSource) -> i32 {
+    ((source.hstart + SPRITE_OUTPUT_DELAY_LORES - RENDER_DIW_HSTART_FB0) * 2
+        + i32::from(source.hsub_70ns))
+        * 2
+        + i32::from(source.hsub_35ns)
+}
+
 fn live_sprite_source_pixel_presence(
     source: &LiveSpriteCollisionSource,
     control_replay: &LiveCollisionLineReplay,
     x: i32,
 ) -> LiveSpritePixelPresence {
+    live_sprite_source_presence_in_subpixels(source, control_replay, x * 2, x * 2 + 2)
+}
+
+/// Presence of the source in the 35 ns samples `target_start..target_stop`.
+fn live_sprite_source_presence_in_subpixels(
+    source: &LiveSpriteCollisionSource,
+    control_replay: &LiveCollisionLineReplay,
+    target_start: i32,
+    target_stop: i32,
+) -> LiveSpritePixelPresence {
     if let Some(control) = control_replay.constant_control() {
-        return live_sprite_source_pixel_presence_with_control(source, control, x);
+        let mut presence = LiveSpritePixelPresence::default();
+        for subpixel in target_start..target_stop {
+            presence.merge(live_sprite_source_presence_at_subpixel(
+                source, control, subpixel,
+            ));
+        }
+        return presence;
     }
 
-    let (sprite_base_x, sprite_stop_x) = live_sprite_source_framebuffer_bounds(source);
-    if x < sprite_base_x || x >= sprite_stop_x {
-        return LiveSpritePixelPresence::default();
-    }
-    let target_start = x * 2;
-    let target_stop = target_start + 2;
-    let mut subpixel_cursor = sprite_base_x * 2;
+    let mut subpixel_cursor = live_sprite_source_base_subpixel(source);
     let mut presence = LiveSpritePixelPresence::default();
-    for bit in (0..16).rev() {
+    if target_stop <= subpixel_cursor {
+        return presence;
+    }
+    for index in 0..source.pixel_count() {
         let sprite_control = control_replay.control_for_x(subpixel_cursor.div_euclid(2));
         let sprite_pixel_repeat = sprite_pixel_repeat_subpixels_for_control(
             sprite_control.agnus_revision,
@@ -12394,14 +13018,7 @@ fn live_sprite_source_pixel_presence(
         );
         let subpixel_stop = subpixel_cursor + sprite_pixel_repeat;
         if subpixel_cursor < target_stop && subpixel_stop > target_start {
-            let low = source.words[0] & (1 << bit) != 0 || source.words[1] & (1 << bit) != 0;
-            let high = source.words[2] & (1 << bit) != 0 || source.words[3] & (1 << bit) != 0;
-            if source.requires_odd_enable {
-                presence.odd |= low;
-            } else {
-                presence.even |= low;
-                presence.odd |= high;
-            }
+            presence.merge(source.presence(index));
         }
         subpixel_cursor = subpixel_stop;
         if subpixel_cursor >= target_stop {
@@ -12411,40 +13028,53 @@ fn live_sprite_source_pixel_presence(
     presence
 }
 
-fn live_sprite_source_pixel_presence_with_control(
+/// Presence of the source in one 35 ns sample, for a line whose sprite
+/// controls do not change.
+fn live_sprite_source_presence_at_subpixel(
     source: &LiveSpriteCollisionSource,
     control: LiveCollisionControl,
-    x: i32,
+    subpixel: i32,
 ) -> LiveSpritePixelPresence {
-    let sprite_base_x = (source.hstart + SPRITE_OUTPUT_DELAY_LORES - RENDER_DIW_HSTART_FB0) * 2
-        + i32::from(source.hsub_70ns);
+    let offset = subpixel - live_sprite_source_base_subpixel(source);
+    if offset < 0 {
+        return LiveSpritePixelPresence::default();
+    }
     let sprite_pixel_repeat = sprite_pixel_repeat_subpixels_for_control(
         control.agnus_revision,
         control.bplcon0,
         control.bplcon3,
     );
-    let offset = x * 2 - sprite_base_x * 2;
-    if offset < 0 {
+    let index = offset / sprite_pixel_repeat;
+    if index >= source.pixel_count() {
         return LiveSpritePixelPresence::default();
     }
-    let mut presence = LiveSpritePixelPresence::default();
-    for subpixel in offset..offset + 2 {
-        let bit_offset = subpixel / sprite_pixel_repeat;
-        if !(0..16).contains(&bit_offset) {
-            continue;
-        }
-        let bit = 15 - bit_offset;
-        let mask = 1 << bit;
-        let low = source.words[0] & mask != 0 || source.words[1] & mask != 0;
-        let high = source.words[2] & mask != 0 || source.words[3] & mask != 0;
-        if source.requires_odd_enable {
-            presence.odd |= low;
-        } else {
-            presence.even |= low;
-            presence.odd |= high;
-        }
+    source.presence(index)
+}
+
+/// Whether the source takes part in a collision in each 35 ns half of
+/// framebuffer pixel `x`. Lisa compares at that pitch; on OCS/ECS Denise
+/// the model keeps one answer for the whole 70 ns pixel.
+fn live_sprite_source_collision_halves(
+    source: &LiveSpriteCollisionSource,
+    control_replay: &LiveCollisionLineReplay,
+    clxcon: u16,
+    x: i32,
+) -> [bool; 2] {
+    let takes_part = |presence: LiveSpritePixelPresence| {
+        presence.even || (presence.odd && clxcon & (1 << (12 + source.group)) != 0)
+    };
+    if !control_replay.control_for_x(x).aga() {
+        return [takes_part(live_sprite_source_pixel_presence(source, control_replay, x)); 2];
     }
-    presence
+    std::array::from_fn(|half| {
+        let subpixel = x * 2 + half as i32;
+        takes_part(live_sprite_source_presence_in_subpixels(
+            source,
+            control_replay,
+            subpixel,
+            subpixel + 1,
+        ))
+    })
 }
 
 fn live_sprite_source_collision_matches(
@@ -12454,16 +13084,6 @@ fn live_sprite_source_collision_matches(
     x: i32,
 ) -> bool {
     let presence = live_sprite_source_pixel_presence(source, control_replay, x);
-    presence.even || (presence.odd && clxcon & (1 << (12 + source.group)) != 0)
-}
-
-fn live_sprite_source_collision_matches_with_control(
-    source: &LiveSpriteCollisionSource,
-    control: LiveCollisionControl,
-    clxcon: u16,
-    x: i32,
-) -> bool {
-    let presence = live_sprite_source_pixel_presence_with_control(source, control, x);
     presence.even || (presence.odd && clxcon & (1 << (12 + source.group)) != 0)
 }
 
@@ -12682,6 +13302,8 @@ struct LiveCollisionControl {
     diwhigh: DiwHigh,
     ddfstrt: u16,
     bpldat: [u16; 8],
+    /// FMODE, for the width Lisa's BPLCON1 scroll wraps at.
+    fmode: u16,
 }
 
 impl LiveCollisionControl {
@@ -12710,7 +13332,17 @@ impl LiveCollisionControl {
             diwhigh,
             ddfstrt,
             bpldat,
+            fmode: 0,
         }
+    }
+
+    fn with_fmode(mut self, fmode: u16) -> Self {
+        self.fmode = fmode;
+        self
+    }
+
+    fn aga(&self) -> bool {
+        matches!(self.agnus_revision, AgnusRevision::AgaAlice)
     }
 
     fn from_snapshot(snapshot: RenderRegisterSnapshot) -> Self {
@@ -12726,6 +13358,7 @@ impl LiveCollisionControl {
             diwhigh: snapshot.diwhigh,
             ddfstrt: snapshot.ddfstrt,
             bpldat: snapshot.bpldat,
+            fmode: snapshot.fmode,
         }
     }
 
@@ -12945,48 +13578,33 @@ fn live_sprite_playfield_collision_bits_in_range(
         };
         for x in source_x_start..source_x_stop {
             let control = playfield_control.control_for_x(x);
-            let sprite_matches = if let Some(sprite_control_at_x) = sprite_constant_control {
-                live_sprite_source_collision_matches_with_control(
-                    source,
-                    sprite_control_at_x,
-                    control.clxcon,
-                    x,
-                )
-            } else {
-                let sprite_control_at_x = sprite_control.control_for_x(x);
-                live_sprite_pixel_inside_display_window(
-                    sprite_control_at_x,
+            let sprite_visible = sprite_constant_control.is_some()
+                || live_sprite_pixel_inside_display_window(
+                    sprite_control.control_for_x(x),
                     beam_y,
                     x,
                     display_enable_x,
-                ) && live_sprite_source_collision_matches(source, sprite_control, control.clxcon, x)
-            };
-            if !sprite_matches {
+                );
+            if !sprite_visible {
                 continue;
             }
-            let Some(collision) = live_bitplane_collision_pixel_at(
-                row,
-                control.agnus_revision,
-                control.bplcon0,
-                control.bplcon1,
-                control.clxcon,
-                control.clxcon2,
-                control.diwstrt,
-                control.diwstop,
-                control.diwhigh,
-                control.ddfstrt,
-                control.bpldat,
-                x,
-            ) else {
+            let sprite_halves =
+                live_sprite_source_collision_halves(source, sprite_control, control.clxcon, x);
+            if sprite_halves == [false; 2] {
+                continue;
+            }
+            let Some(playfield_halves) = live_playfield_collision_halves(row, control, x) else {
                 continue;
             };
-            if collision.pf1_match {
+            let (pf1_match, pf2_match) =
+                live_sprite_playfield_half_matches(sprite_halves, playfield_halves);
+            if pf1_match {
                 let clx_bit = 1 << (source.group + 1);
                 if needed_mask & clx_bit != 0 {
                     clxdat |= clx_bit;
                 }
             }
-            if collision.pf2_match {
+            if pf2_match {
                 let clx_bit = 1 << (source.group + 5);
                 if needed_mask & clx_bit != 0 {
                     clxdat |= clx_bit;
@@ -13016,6 +13634,7 @@ fn live_manual_bpl_collision_bits_in_range(
     x_stop: i32,
     vertical_open: bool,
     display_enable_x: Option<i32>,
+    sprite_dma_idle: bool,
 ) -> u16 {
     const MANUAL_BPL_WORD_BITS: usize = 16;
     const MAX_BPLCON1_DELAY: usize = 15;
@@ -13065,6 +13684,7 @@ fn live_manual_bpl_collision_bits_in_range(
                 MAX_MANUAL_BPL_NATIVE_SAMPLES,
                 vertical_open,
                 display_enable_x,
+                sprite_dma_idle,
             );
         }
     }
@@ -13104,6 +13724,7 @@ fn live_manual_bpl_word_collision_bits(
     max_native_samples: usize,
     vertical_open: bool,
     display_enable_x: Option<i32>,
+    sprite_dma_idle: bool,
 ) -> u16 {
     const MANUAL_BPL_WORD_BITS: usize = 16;
 
@@ -13124,8 +13745,14 @@ fn live_manual_bpl_word_collision_bits(
         SpriteDmaMatchTimeline::new(frame_base.fmode, std::iter::empty())
     };
     let sources = live_sprite_playfield_collision_sources(sprite_lines, beam_y, &sprite_timeline);
-    let manual_sources =
-        live_manual_sprite_collision_sources(frame_base, sprite_index, beam_y, x_start, x_stop);
+    let manual_sources = live_manual_sprite_collision_sources(
+        frame_base,
+        sprite_index,
+        beam_y,
+        x_start,
+        x_stop,
+        sprite_dma_idle,
+    );
     let mut clxdat = 0u16;
     let mut x_cursor = segment_x;
     let mut native_idx = 0usize;
@@ -13346,6 +13973,159 @@ fn live_bitplane_collision_pixel_at(
         clxcon2,
         bplcon0 & 0x0400 != 0,
     ))
+}
+
+/// The playfield's collision state in each 35 ns half of framebuffer
+/// pixel `framebuffer_x`.
+///
+/// On OCS/ECS both halves are the pixel's one answer. Lisa compares at the
+/// 35 ns pitch: its BPLCON1 scroll counters have bits below a lo-res and a
+/// hi-res pixel (H1/H0), each playfield has its own, and the two samples of
+/// a super-hi-res pixel are separate.
+fn live_playfield_collision_halves(
+    row: &CapturedBitplaneRow,
+    control: LiveCollisionControl,
+    framebuffer_x: i32,
+) -> Option<[LivePlayfieldCollisionPixel; 2]> {
+    if !control.aga() {
+        return live_bitplane_collision_pixel_at(
+            row,
+            control.agnus_revision,
+            control.bplcon0,
+            control.bplcon1,
+            control.clxcon,
+            control.clxcon2,
+            control.diwstrt,
+            control.diwstop,
+            control.diwhigh,
+            control.ddfstrt,
+            control.bpldat,
+            framebuffer_x,
+        )
+        .map(|pixel| [pixel; 2]);
+    }
+    if framebuffer_x < 0 {
+        return None;
+    }
+    let (window_x_start, window_x_stop) =
+        live_display_window_x(control.diwstrt, control.diwstop, control.diwhigh);
+    if framebuffer_x < window_x_start
+        || (window_x_stop > window_x_start && framebuffer_x >= window_x_stop)
+    {
+        return None;
+    }
+    let samples_per_native = live_scroll_samples_per_native(control.bplcon0) as i64;
+    let position = 2 * i64::from(framebuffer_x - window_x_start);
+    let fetch_start_native_x = live_fetch_start_native_x(
+        control.agnus_revision,
+        control.bplcon0,
+        control.diwstrt,
+        control.diwhigh,
+        control.ddfstrt,
+    ) as i64;
+    if position.div_euclid(samples_per_native) < fetch_start_native_x {
+        return None;
+    }
+    let origin_offset = live_fetch_origin_native_offset(
+        control.agnus_revision,
+        control.bplcon0,
+        control.diwstrt,
+        control.diwhigh,
+        control.ddfstrt,
+    ) as i64;
+    let fetched_pixels = (row.words_per_row * 16) as i64;
+    let mode = BitplaneMode::from_bplcon0(control.bplcon0, true);
+    let nplanes = mode.display_planes().min(row.nplanes);
+    let dma_planes = mode.dma_planes().min(nplanes);
+    let scroll: [i64; 2] = std::array::from_fn(|playfield| {
+        live_aga_scroll_35ns(
+            control.bplcon0,
+            control.bplcon1,
+            control.fmode,
+            playfield == 1,
+        ) as i64
+    });
+    Some(std::array::from_fn(|half| {
+        let mut idx = 0u8;
+        for plane in 0..nplanes {
+            let scroll = scroll[plane & 1];
+            let delay = scroll / samples_per_native;
+            let subsamples = scroll % samples_per_native;
+            let relative = (position + half as i64 - subsamples).div_euclid(samples_per_native)
+                - fetch_start_native_x;
+            let fetch_x = relative + origin_offset - delay;
+            if relative < 0 || fetch_x < 0 || fetch_x >= fetched_pixels {
+                continue;
+            }
+            let fetch_x = fetch_x as usize;
+            let word = if plane < dma_planes {
+                row.planes[plane][fetch_x / 16]
+            } else {
+                control.bpldat[plane]
+            };
+            if word & (0x8000 >> (fetch_x & 0x0F)) != 0 {
+                idx |= 1 << plane;
+            }
+        }
+        live_playfield_collision_pixel(
+            idx,
+            control.clxcon,
+            control.clxcon2,
+            control.bplcon0 & 0x0400 != 0,
+        )
+    }))
+}
+
+/// Whether two sprite sources are both present in framebuffer pixel `x`.
+/// Sprite-sprite collisions keep the 70 ns column pitch on every chipset:
+/// two 35 ns sprite samples that share a column meet.
+fn live_sprite_sources_meet(
+    a: &LiveSpriteCollisionSource,
+    b: &LiveSpriteCollisionSource,
+    control_replay: &LiveCollisionLineReplay,
+    clxcon: u16,
+    x: i32,
+) -> bool {
+    live_sprite_source_collision_matches(a, control_replay, clxcon, x)
+        && live_sprite_source_collision_matches(b, control_replay, clxcon, x)
+}
+
+/// Which playfields a sprite meets in a framebuffer pixel: it must be
+/// present in the same 35 ns half as the playfield match.
+fn live_sprite_playfield_half_matches(
+    sprite: [bool; 2],
+    playfield: [LivePlayfieldCollisionPixel; 2],
+) -> (bool, bool) {
+    let any = |matches: fn(&LivePlayfieldCollisionPixel) -> bool| {
+        (0..2).any(|half| sprite[half] && matches(&playfield[half]))
+    };
+    (any(|pixel| pixel.pf1_match), any(|pixel| pixel.pf2_match))
+}
+
+/// 35 ns samples per native pixel: 4 lo-res, 2 hi-res, 1 super-hi-res.
+fn live_scroll_samples_per_native(bplcon0: u16) -> usize {
+    if bitplane_shres(bplcon0) {
+        1
+    } else if bitplane_hires(bplcon0) {
+        2
+    } else {
+        4
+    }
+}
+
+/// A playfield's BPLCON1 scroll on Lisa, in 35 ns samples: H0..H7 are bits
+/// 8, 9, 0, 1, 2, 3, 10, 11 for playfield 1 and 12, 13, 4, 5, 6, 7, 14, 15
+/// for playfield 2, wrapped to the fetched width (16, 32 or 64 native
+/// pixels by FMODE). The renderer decodes the same value.
+fn live_aga_scroll_35ns(bplcon0: u16, bplcon1: u16, fmode: u16, playfield2: bool) -> usize {
+    let field = if playfield2 { bplcon1 >> 4 } else { bplcon1 };
+    let scroll = ((field >> 8) & 0x0003) | ((field & 0x000F) << 2) | ((field >> 4) & 0x00C0);
+    let fetch_quantum = match fmode & 0x0003 {
+        0 => 1,
+        3 => 4,
+        _ => 2,
+    };
+    usize::from(scroll) & (16 * fetch_quantum * live_scroll_samples_per_native(bplcon0) - 1)
 }
 
 fn live_playfield_collision_pixel(
@@ -13575,22 +14355,17 @@ fn is_audio_timing_custom_write(off: u16) -> bool {
     matches!(off, 0x096 | 0x09C | 0x09E | 0x0A0..=0x0DF | 0x1C0 | 0x1DC)
 }
 
-fn palette_event_sequences_equivalent(a: &[BeamRegisterWrite], b: &[BeamRegisterWrite]) -> bool {
-    !a.is_empty()
-        && a.len() == b.len()
-        && a.iter().zip(b).all(|(a, b)| {
-            (a.offset & 0x01FE) == (b.offset & 0x01FE)
-                && color_register_value(a.value) == color_register_value(b.value)
-                && matches!(a.offset & 0x01FE, 0x180..=0x1BE)
-        })
-}
-
 mod cia_irq;
 mod collisions;
+mod cpu_side;
 mod custom_regs;
 mod ddf_line;
 mod dma_slots;
+mod event_horizon;
+mod expansion;
+pub(crate) use cpu_side::CpuSideBusState;
 mod frame_capture;
+mod video_slot;
 mod wave;
 
 #[cfg(test)]
@@ -13605,11 +14380,8 @@ pub(crate) struct InProgressRenderParts<'a> {
     pub presentation_h_window: Option<(i32, u32)>,
     pub presentation_v_window: Option<(i32, u32)>,
     pub visible_start_vpos: u32,
-    pub palette_split: (Palette, Palette, bool),
     pub render_base: RenderRegisterSnapshot,
     pub render_events: &'a [BeamRegisterWrite],
-    pub bottom_palette_events: &'a [BeamRegisterWrite],
-    pub top_palette_end: Palette,
     pub chip_ram: &'a [u8],
     pub chip_ram_writes: &'a [BeamChipRamWrite],
     pub captured_bitplane_rows: &'a [Option<CapturedBitplaneRow>],

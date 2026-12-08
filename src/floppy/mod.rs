@@ -10,10 +10,11 @@
 //! an HD disk inserted, so Paula still sees 2 us cells: an HD track
 //! holds 22 sectors and its revolution simply takes twice as long.
 
+use crate::chipset::dma_ram::{AsDmaRam, AsDmaRamMut, DmaRamMut};
 use crate::chipset::paula::PAULA_CLOCK_HZ;
 use crate::config::{FloppyConfig, FloppyDriveConfig};
 use crate::gzip;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use formats::{
     FloppyImage, FloppyImageBacking, FloppyImageData, FloppyTrackImage, GZIP_IMAGE_LIMIT,
 };
@@ -94,6 +95,13 @@ impl FloppyDensity {
 }
 // IPF and SCP represent cylinders 0..=83, including unformatted slots.
 const MAX_EXTENDED_TRACKS: usize = 2 * 84;
+
+/// The innermost cylinder a 3.5" mechanism's head reaches. The stepper
+/// carries it a few cylinders past the 80 that AmigaDOS formats before it
+/// meets the inner end stop (the room copiers' 82-track modes use), so a
+/// loader that steps past cylinder 79 and then counts its steps back out
+/// lands where it expects. WinUAE and vAmiga stop at the same cylinder.
+const HEAD_INNER_STOP_CYLINDER: u8 = 83;
 const SCP_TRACKS: usize = 168;
 
 const CIAA_DSKCHANGE: u8 = 1 << 2;
@@ -674,7 +682,25 @@ impl FloppyController {
         None
     }
 
+    /// Each drive's activity LED. A mechanism's LED follows its motor
+    /// latch, which /SELx samples on the selecting edge and then holds, so
+    /// it stays lit while the drive is deselected with its motor running
+    /// -- the seconds trackdisk.device leaves a motor on after an access
+    /// -- and two drives can be lit at once (a DF0 to DF1 copy). A drive
+    /// that is not connected has no LED.
+    pub fn drive_activity_leds(&self) -> [bool; 4] {
+        std::array::from_fn(|idx| self.drive_connected(idx) && self.drives[idx].motor_on)
+    }
+
+    /// The front panel's single floppy LED: lit while any drive's is.
     pub fn activity_led_on(&self) -> bool {
+        self.drive_activity_leds().contains(&true)
+    }
+
+    /// Whether the drive the controller has selected right now is
+    /// spinning. Narrower than the LEDs: a motor latched on behind a
+    /// deselected drive does not count.
+    pub fn selected_drive_spinning(&self) -> bool {
         self.selected_drive()
             .is_some_and(|idx| self.drives[idx].motor_on)
     }
@@ -692,6 +718,17 @@ impl FloppyController {
         self.drives
             .get(drive_idx)
             .is_some_and(|drive| drive.external_id != 0)
+    }
+
+    /// A save state was restored into this controller: a file-backed image
+    /// writes the guest's changes back to the path the state recorded, so
+    /// check each against what the running session had opened.
+    pub(crate) fn note_restored_images(&self) {
+        for image in self.drives.iter().filter_map(|drive| drive.image.as_ref()) {
+            if image.backing == FloppyImageBacking::File {
+                crate::hostbind::restored(crate::hostbind::Kind::Floppy, &image.path);
+            }
+        }
     }
 
     pub fn disk_inserted(&self, drive_idx: usize) -> bool {
@@ -1678,7 +1715,63 @@ impl FloppyController {
         self.idle_cache
     }
 
-    pub fn tick(&mut self, cck: u32, dmacon: u16, chip_ram: &mut [u8]) -> bool {
+    /// Whether a drive's platter is winding up to speed or coasting to a
+    /// stop: its spin level, which the drive sounds follow, then changes
+    /// with every colour clock.
+    pub fn motor_changing_speed(&self) -> bool {
+        self.drives.iter().any(|drive| {
+            let winding = if drive.motor_on {
+                drive.motor_cck < MOTOR_READY_CCK
+            } else {
+                drive.motor_cck > 0
+            };
+            winding && !drive.is_bridged()
+        })
+    }
+
+    /// Colour clocks until the controller goes idle on its own: with no DMA,
+    /// no selected drive and every motor off, it is left counting down
+    /// platter coast, settle and index-pulse timers, and stops ticking once
+    /// they run out. A tick is tested for idle before it runs, so a single
+    /// tick across that moment advances the drives' clocks by all of it,
+    /// where a run of short ones would stop at the transition. `None` when
+    /// it is idle, or busy until the CPU or a DMA event changes that.
+    pub fn cck_until_idle(&self) -> Option<u32> {
+        if self.is_idle()
+            || self.dma.is_some()
+            || self.direct_write.is_some()
+            || self.selected_drive().is_some()
+            || self.drives.iter().any(|drive| drive.motor_on)
+        {
+            return None;
+        }
+        let drives = self
+            .drives
+            .iter()
+            .map(|drive| {
+                drive
+                    .motor_cck
+                    .max(drive.seek_settle_cck)
+                    .max(drive.status_settle_cck)
+            })
+            .max()
+            .unwrap_or(0);
+        Some(
+            drives
+                .max(self.index_pulse_cck)
+                .max(self.index_flag_sync_cck)
+                .max(1),
+        )
+    }
+
+    pub fn tick<M: AsDmaRamMut + ?Sized>(
+        &mut self,
+        cck: u32,
+        dmacon: u16,
+        chip_ram: &mut M,
+    ) -> bool {
+        let mut chip_ram = chip_ram.dma_ram_mut();
+        let chip_ram = &mut chip_ram;
         self.dma_trace.clear();
         self.idle_cache = self.is_idle();
         if self.idle_cache {
@@ -1749,7 +1842,7 @@ impl FloppyController {
     /// `TURBO_DMA_GRACE_CCK` window stands in for its two-scanline delay.
     /// A sync word that never matches leaves the DMA to normal pacing, like
     /// FS-UAE falling back to its bit engine.
-    fn turbo_burst(&mut self, cck: u32, dmacon: u16, chip_ram: &mut [u8]) -> bool {
+    fn turbo_burst(&mut self, cck: u32, dmacon: u16, chip_ram: &mut DmaRamMut<'_>) -> bool {
         if self.turbo_grace_cck > 0 {
             self.turbo_grace_cck = self.turbo_grace_cck.saturating_sub(cck);
             if self.turbo_grace_cck > 0 {
@@ -1825,7 +1918,7 @@ impl FloppyController {
         data_scale: u32,
         dmacon: u16,
         is_selected: bool,
-        chip_ram: &mut [u8],
+        chip_ram: &mut DmaRamMut<'_>,
         instantaneous: bool,
     ) -> bool {
         // A bridged bay retains a filler track while its physical drive is
@@ -1984,7 +2077,7 @@ impl FloppyController {
         cck: u32,
         data_scale: u32,
         is_selected: bool,
-        chip_ram: &mut [u8],
+        chip_ram: &mut DmaRamMut<'_>,
         instantaneous: bool,
     ) -> bool {
         // Match the read path: a bridge filler track must not make an empty
@@ -2545,6 +2638,16 @@ impl FloppyController {
         let mut evicted: Vec<crate::diskfault::HeldWrite> = Vec::new();
         let fault = &mut image.fault;
         let write_result: Result<()> = match &mut image.data {
+            FloppyImageData::StandardAdf(image_data)
+                if adf_sector_offset_for(track + 1, 0, adf_sectors_per_track(image_data.len()))
+                    > image_data.len() =>
+            {
+                // The head can reach cylinders the image has no room for;
+                // a real disk would take the write, the file cannot.
+                Err(anyhow!(
+                    "track {track} lies past the image's last cylinder; write discarded"
+                ))
+            }
             FloppyImageData::StandardAdf(image_data) => {
                 let sectors_per_track = adf_sectors_per_track(image_data.len());
                 let decoded = decode_non_empty_track_write(track, write_words, sectors_per_track);
@@ -2633,7 +2736,10 @@ impl FloppyController {
                     } else {
                         encode_uae_extended_adf(tracks)
                     }?;
-                    std::fs::write(&path, encoded).context("writing extended ADF image")
+                    // Every track write re-encodes the whole image, so
+                    // the file is replaced, never truncated and refilled.
+                    crate::paths::write_replacing(&path, &encoded)
+                        .context("writing extended ADF image")
                 }
                 FloppyImageBacking::Memory => Ok(()),
             }),
@@ -3023,8 +3129,9 @@ impl FloppyController {
         }
 
         if let Some(image) = drive.image.as_mut() {
-            if let Some(stream) = image.track_stream(track) {
-                drive.cached.revs = stream.revs;
+            match image.track_stream(track) {
+                Some(stream) if !stream.revs.is_empty() => drive.cached.revs = stream.revs,
+                _ => drive.load_unformatted_revolution(track),
             }
             drive.cached_track = Some(track);
             drive.clamp_head();
@@ -3217,6 +3324,10 @@ struct FloppyDrive {
     // Cumulative spin time, for the COPPERLINE_DISK_SPEED_AFTER gate (lets the disk
     // run at full speed through boot, then be slowed for the demo).
     elapsed_cck: u64,
+    // Revolutions of noise drawn for unformatted tracks so far, the seed
+    // of the next one; see `load_unformatted_revolution`.
+    #[serde(default)]
+    unformatted_revolutions: u64,
 }
 
 impl Default for FloppyDrive {
@@ -3277,6 +3388,7 @@ impl Default for FloppyDrive {
             external_id_bit: 0,
             external_id_hold_deactivate: false,
             elapsed_cck: 0,
+            unformatted_revolutions: 0,
         }
     }
 }
@@ -3525,7 +3637,9 @@ impl FloppyDrive {
         }
         let previous = self.cylinder;
         self.cylinder = if inward {
-            self.cylinder.saturating_add(1).min((CYLINDERS - 1) as u8)
+            self.cylinder
+                .saturating_add(1)
+                .min(self.inner_stop_cylinder())
         } else {
             self.cylinder.saturating_sub(1)
         };
@@ -3610,6 +3724,34 @@ impl FloppyDrive {
         self.cached.revs.len().max(1)
     }
 
+    /// Puts an unformatted track under the head: noise at the inserted
+    /// medium's rotation speed (see [`unformatted_revolution`]). The seed
+    /// mixes the track with how many such revolutions the drive has drawn,
+    /// so every pass and every track reads differently, however the
+    /// emulated time is cut into ticks, and a resumed state reads the same
+    /// cells.
+    fn load_unformatted_revolution(&mut self, track: usize) {
+        let seed = self
+            .unformatted_revolutions
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (track as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        self.unformatted_revolutions = self.unformatted_revolutions.wrapping_add(1);
+        self.cached.revs = vec![unformatted_revolution(self.density(), seed)];
+        self.cached.unformatted = true;
+    }
+
+    /// The last cylinder the head can step in to: the mechanism's inner
+    /// end stop, or for a physical drive on a bridge the last cylinder that
+    /// drive reports, so the emulated head never asks the real one for a
+    /// cylinder it cannot reach.
+    fn inner_stop_cylinder(&self) -> u8 {
+        #[cfg(feature = "fluxbridge")]
+        if let Some(bridge) = self.bridge.as_ref() {
+            return HEAD_INNER_STOP_CYLINDER.min(bridge.cylinders().saturating_sub(1));
+        }
+        HEAD_INNER_STOP_CYLINDER
+    }
+
     fn cur_rev(&self) -> Option<&TrackRev> {
         self.cached.rev(self.rotation_rev)
     }
@@ -3691,6 +3833,12 @@ impl FloppyDrive {
         if self.rotation_bit >= bit_len {
             self.rotation_bit = 0;
             self.rotation_rev = (self.rotation_rev + 1) % self.rev_count();
+            // Noise does not repeat from one turn to the next.
+            if self.cached.unformatted {
+                if let Some(track) = self.cached_track {
+                    self.load_unformatted_revolution(track);
+                }
+            }
             // A revolution that does not close on itself -- neither
             // index-aligned nor verified clean -- is good for exactly one
             // pass under the head. Mark it done; `ensure_track` replaces it
@@ -3972,6 +4120,43 @@ impl TrackRev {
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct CachedTrack {
     revs: Vec<TrackRev>,
+    /// The track holds no recording, so `revs` is one revolution of
+    /// read-channel noise (see [`unformatted_revolution`]), drawn afresh
+    /// each time the index passes.
+    #[serde(default)]
+    unformatted: bool,
+}
+
+/// One revolution of a track that holds no recording: past the medium's
+/// last formatted cylinder, or a slot the image leaves empty. With no flux
+/// to follow, the drive's read amplifier turns its gain up until the noise
+/// floor crosses the pulse threshold, so the data separator hands Paula
+/// cells at random. The platter still turns at the medium's speed, so the
+/// revolution keeps its nominal length and the index still pulses once per
+/// turn. A sync search over it eventually matches by chance, as it does on
+/// hardware; a read that waited for a sync word that never came would
+/// stall the machine instead.
+///
+/// The cells come from SplitMix64 seeded by the caller, which keeps them a
+/// pure function of emulated state.
+fn unformatted_revolution(density: FloppyDensity, seed: u64) -> TrackRev {
+    let words = encoded_track_words_for(density.sectors_per_track());
+    let mut state = seed;
+    let mut cells = Vec::with_capacity(words);
+    while cells.len() < words {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        for shift in [48, 32, 16, 0] {
+            if cells.len() < words {
+                cells.push((mixed >> shift) as u16);
+            }
+        }
+    }
+    let word_cck = FloppyController::word_cck_for_revolution(words, density);
+    TrackRev::new(cells, words * 16, word_cck)
 }
 
 /// What a physical drive's track is known to hold. Only a faithful recording
@@ -4837,10 +5022,13 @@ fn encoded_track_words_for(sectors_per_track: usize) -> usize {
         + TRACK_TRAILER_WORDS
 }
 
-fn encode_adf_track(track: usize, adf: &[u8]) -> Vec<u16> {
+/// The MFM revolution for one track of a standard ADF, or `None` past the
+/// image's last cylinder, where the medium holds no recording.
+fn encode_adf_track(track: usize, adf: &[u8]) -> Option<Vec<u16>> {
     let sectors_per_track = FloppyDensity::from_adf_len(adf.len()).sectors_per_track();
     let off = adf_sector_offset_for(track, 0, sectors_per_track);
-    encode_amigados_track(track, &adf[off..off + sectors_per_track * BYTES_PER_SECTOR])
+    let data = adf.get(off..off + sectors_per_track * BYTES_PER_SECTOR)?;
+    Some(encode_amigados_track(track, data))
 }
 
 fn encode_amigados_track(track: usize, track_data: &[u8]) -> Vec<u16> {
@@ -5041,17 +5229,35 @@ fn adf_sectors_per_track(adf_len: usize) -> usize {
     FloppyDensity::from_adf_len(adf_len).sectors_per_track()
 }
 
-fn read_chip_word(chip_ram: &[u8], addr: u32) -> u16 {
+/// A disk write-DMA fetch, putting the word on the chip data bus. On a
+/// board that routes Agnus's second DRAM bank separately the pointer
+/// decodes as Agnus does there ([`crate::chipset::dma_ram`]); everything
+/// else wraps in the chip RAM.
+fn read_chip_word<M: AsDmaRam + ?Sized>(ram: &M, addr: u32) -> u16 {
+    let ram = ram.dma_ram();
+    if let Some(word) = ram.routed_word(addr) {
+        return word;
+    }
+    let chip_ram = ram.chip;
     if chip_ram.is_empty() {
         return 0;
     }
     let off = (addr as usize) % chip_ram.len();
     let hi = chip_ram[off];
     let lo = chip_ram[(off + 1) % chip_ram.len()];
-    u16::from_be_bytes([hi, lo])
+    let word = u16::from_be_bytes([hi, lo]);
+    ram.drive(word);
+    word
 }
 
-fn write_chip_word(chip_ram: &mut [u8], addr: u32, word: u16) {
+/// A disk read-DMA store; routed like [`read_chip_word`].
+fn write_chip_word<M: AsDmaRamMut + ?Sized>(ram: &mut M, addr: u32, word: u16) {
+    let mut ram = ram.dma_ram_mut();
+    if ram.write_routed_word(addr, word) {
+        return;
+    }
+    ram.drive(word);
+    let chip_ram = ram.chip;
     if chip_ram.is_empty() {
         return;
     }

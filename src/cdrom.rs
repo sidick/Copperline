@@ -3,7 +3,7 @@
 //! CD image backend: cue/bin, NRG, and CHD parsing and sector access.
 //!
 //! Supports single-file and multi-file cue layouts with MODE1/2048,
-//! MODE1/2352, MODE2/2336, MODE2/2352, and AUDIO tracks, including INDEX 00 pregaps stored in
+//! MODE1/2352, MODE2/2336, MODE2/2352, AUDIO, and CDG tracks, including INDEX 00 pregaps stored in
 //! the files and PREGAP/POSTGAP gaps that are not (they read as zero
 //! fill, like a CHD's unstored gaps). A `FILE` is `BINARY` (raw sector
 //! bytes) or, for audio tracks, `WAVE` or `MP3` -- the packaged form a
@@ -15,7 +15,9 @@
 //! sectors, no cue sheet) loads as a single-track data disc, and a `.chd`
 //! loads through the compressed CHD backend in the `chd` child module. Nero
 //! `.nrg` images use their footer's CUE/DAO or ETN layout to address the same
-//! plain-file extent backend.
+//! plain-file extent backend. A host CD/DVD drive (`D:`, `/dev/sr0`,
+//! `/dev/disk4`) stands in for an image anywhere one is taken: the `host`
+//! child module reads the disc in it.
 
 use anyhow::{bail, Context, Result};
 use std::fs::File;
@@ -24,12 +26,15 @@ use std::path::{Path, PathBuf};
 
 mod audio;
 mod chd;
+pub mod host;
 #[cfg(feature = "cd-mp3")]
 mod mp3;
 mod nrg;
+pub(crate) mod subcode;
 mod wav;
 
 pub use audio::FileFormat;
+pub use subcode::SUBCODE_FRAME_BYTES;
 
 pub const SECTORS_PER_SECOND: u32 = 75;
 pub const DATA_SECTOR_BYTES: usize = 2048;
@@ -66,7 +71,7 @@ impl TrackKind {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CdTrack {
     pub number: u8,
     pub kind: TrackKind,
@@ -95,7 +100,14 @@ enum Storage {
     Source { source: usize, byte_offset: u64 },
     /// A PREGAP/POSTGAP no file holds: zero fill.
     Gap,
+    /// A cue sheet `CDG` track: each sector is its 2352 audio bytes
+    /// followed by its 96 subcode bytes, one symbol per byte as the
+    /// drive reads them.
+    SourceWithSubcode { source: usize, byte_offset: u64 },
 }
+
+/// Bytes one sector of a `CDG` track takes in its file.
+const CDG_SECTOR_BYTES: u64 = (RAW_SECTOR_BYTES + SUBCODE_FRAME_BYTES) as u64;
 
 #[derive(Debug)]
 pub struct CdImage {
@@ -115,11 +127,13 @@ pub struct CdImage {
 }
 
 /// Sector storage behind a `CdImage`: cue sheet files (or a bare ISO)
-/// addressed by extent, or a compressed CHD hunk store.
+/// addressed by extent, a compressed CHD hunk store, or the disc in a host
+/// optical drive.
 #[derive(Debug)]
 enum Backend {
     Bin(BinBackend),
     Chd(Box<chd::ChdImage>),
+    Host(Box<host::HostCd>),
 }
 
 /// The plain-file backend shared by cue sheets and bare ISO images.
@@ -127,6 +141,52 @@ enum Backend {
 struct BinBackend {
     sources: Vec<Source>,
     extents: Vec<Extent>,
+    /// The image file's stored subcode, when a `.sub` file sits beside it.
+    subcode: Option<SubFile>,
+}
+
+/// A CloneCD-style `.sub` file: 96 bytes of subcode for every sector of
+/// the image file it sits beside, in the image's own sector order, each
+/// frame stored channel after channel (see [`subcode`]).
+#[derive(Debug)]
+struct SubFile {
+    path: PathBuf,
+    file: File,
+    /// Sector size of the image file the frames are counted against.
+    sector_bytes: u64,
+}
+
+impl SubFile {
+    /// Open `path` as the subcode of an image of `sectors` sectors.
+    fn open(path: &Path, sectors: u64, sector_bytes: u64) -> Result<Self> {
+        let file =
+            File::open(path).with_context(|| format!("opening subcode {}", path.display()))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
+        if len != sectors * SUBCODE_FRAME_BYTES as u64 {
+            bail!(
+                "{}: {len} bytes is not 96 bytes of subcode for each of the image's \
+                 {sectors} sectors",
+                path.display()
+            );
+        }
+        crate::hostbind::opened(crate::hostbind::Kind::Cd, path);
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            sector_bytes,
+        })
+    }
+
+    fn read(&mut self, frame: u64) -> Result<[u8; SUBCODE_FRAME_BYTES]> {
+        let mut stored = [0u8; SUBCODE_FRAME_BYTES];
+        self.file
+            .seek(SeekFrom::Start(frame * SUBCODE_FRAME_BYTES as u64))?;
+        self.file.read_exact(&mut stored)?;
+        Ok(subcode::from_channel_order(&stored))
+    }
 }
 
 /// One `FILE` of a cue sheet (or the bare ISO itself) as sector storage.
@@ -167,6 +227,7 @@ impl Source {
                 (SourceData::Audio(Box::new(audio)), len)
             }
         };
+        crate::hostbind::opened(crate::hostbind::Kind::Cd, path);
         Ok(Self {
             path: path.to_path_buf(),
             format,
@@ -216,7 +277,9 @@ struct SourceSpec {
 
 impl SourceSpec {
     fn reopen(&self) -> Result<Source> {
-        let source = Source::open(&state_path(&self.path, true)?, self.format)?;
+        let path = state_path(&self.path, true)?;
+        crate::hostbind::restored(crate::hostbind::Kind::Cd, &path);
+        let source = Source::open(&path, self.format)?;
         if source.byte_len != self.byte_len {
             bail!(
                 "{} changed since the state was saved ({} bytes of sector data, was {})",
@@ -245,9 +308,28 @@ enum CdImageState {
         total_sectors: u32,
         #[serde(default)]
         fault: Box<crate::diskfault::FaultPolicySet>,
+        /// The `.sub` file the image was loaded with, reopened like the
+        /// sources so a resumed run reads the same subcode.
+        #[serde(default)]
+        subcode: Option<PathBuf>,
     },
     Chd {
         path: PathBuf,
+        #[serde(default)]
+        fault: Box<crate::diskfault::FaultPolicySet>,
+    },
+    /// A host drive is reopened by name, and the table of contents and
+    /// fingerprint recorded here are what prove the disc in it now is the
+    /// one the state was saved with. `released` is a drive the machine had
+    /// let go (its emulated tray open): resuming opens it only when the
+    /// guest reads it again, since the disc may be out of it.
+    Host {
+        drive: String,
+        toc: host::Toc,
+        fingerprint: Option<String>,
+        released: bool,
+        tracks: Vec<CdTrack>,
+        total_sectors: u32,
         #[serde(default)]
         fault: Box<crate::diskfault::FaultPolicySet>,
     },
@@ -267,9 +349,24 @@ impl serde::Serialize for CdImage {
                 extents: bin.extents.clone(),
                 total_sectors: self.total_sectors,
                 fault: self.fault.clone(),
+                subcode: bin
+                    .subcode
+                    .as_ref()
+                    .map(|sub| state_path(&sub.path, false))
+                    .transpose()
+                    .map_err(serde::ser::Error::custom)?,
             },
             Backend::Chd(chd) => CdImageState::Chd {
                 path: state_path(chd.path(), false).map_err(serde::ser::Error::custom)?,
+                fault: self.fault.clone(),
+            },
+            Backend::Host(drive) => CdImageState::Host {
+                drive: drive.name().to_string(),
+                toc: drive.toc().clone(),
+                fingerprint: drive.fingerprint().map(str::to_string),
+                released: drive.is_released(),
+                tracks: self.tracks.clone(),
+                total_sectors: self.total_sectors,
                 fault: self.fault.clone(),
             },
         }
@@ -286,6 +383,7 @@ impl<'de> serde::Deserialize<'de> for CdImage {
                 extents,
                 total_sectors,
                 fault,
+                subcode,
             } => {
                 let sources = sources
                     .iter()
@@ -298,15 +396,41 @@ impl<'de> serde::Deserialize<'de> for CdImage {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                let mut bin = BinBackend {
+                    sources,
+                    extents,
+                    subcode: None,
+                };
+                if let Some(path) = subcode {
+                    // Subcode is an extra: an image loads without its
+                    // `.sub` file, with regenerated subcode, and so does a
+                    // state whose `.sub` file has gone or no longer fits.
+                    // Failing here would cost every save state of the disc
+                    // for the sake of data most titles never read.
+                    let reopened = state_path(&path, true).and_then(|local| {
+                        crate::hostbind::restored(crate::hostbind::Kind::Cd, &local);
+                        bin.open_subcode(&local)
+                    });
+                    if let Err(e) = reopened {
+                        log::warn!(
+                            "cd: the state's subcode file {} cannot be reopened ({e:#}); \
+                             continuing with regenerated subcode",
+                            path.display()
+                        );
+                    }
+                }
                 Ok(Self {
                     tracks,
                     total_sectors,
-                    backend: Backend::Bin(BinBackend { sources, extents }),
+                    backend: Backend::Bin(bin),
                     fault,
                 })
             }
             CdImageState::Chd { path, fault } => state_path(&path, true)
-                .and_then(|p| Self::load_chd(&p))
+                .and_then(|p| {
+                    crate::hostbind::restored(crate::hostbind::Kind::Cd, &p);
+                    Self::load_chd(&p)
+                })
                 .map(|mut img| {
                     img.fault = fault;
                     img
@@ -317,6 +441,27 @@ impl<'de> serde::Deserialize<'de> for CdImage {
                         path.display()
                     ))
                 }),
+            CdImageState::Host {
+                drive,
+                toc,
+                fingerprint,
+                released,
+                tracks,
+                total_sectors,
+                fault,
+            } => {
+                crate::hostbind::restored(crate::hostbind::Kind::Cd, Path::new(&drive));
+                host::HostCd::restore(&drive, toc, fingerprint, &tracks, total_sectors, released)
+                    .map(|backend| Self {
+                        tracks,
+                        total_sectors,
+                        backend: Backend::Host(Box::new(backend)),
+                        fault,
+                    })
+                    .map_err(|e| {
+                        serde::de::Error::custom(format!("reopening CD drive {drive}: {e:#}"))
+                    })
+            }
         }
     }
 }
@@ -325,6 +470,8 @@ impl<'de> serde::Deserialize<'de> for CdImage {
 struct RawTrack {
     number: u8,
     kind: TrackKind,
+    /// A `CDG` track: audio sectors stored with their subcode.
+    cdg: bool,
     /// File-relative sector of INDEX 00, when present (pregap start).
     index0: Option<u32>,
     /// File-relative sector of INDEX 01.
@@ -338,8 +485,19 @@ struct RawTrack {
 
 impl CdImage {
     /// Load a CD image: a cue sheet (with its BINARY/WAVE/MP3 files), a
-    /// bare `.iso` data image, a Nero `.nrg`, or a `.chd`.
+    /// bare `.iso` data image, a Nero `.nrg`, or a `.chd` -- or the disc in
+    /// the host optical drive `path` names (see [`host`]).
     pub fn load(path: &Path) -> Result<Self> {
+        if let Some(drive) = host::drive_name(path) {
+            return Self::load_host(&drive);
+        }
+        if host::names_a_device(path) {
+            bail!(
+                "{} is not a CD or DVD drive with a disc in it \
+                 (`copperline --list-cd-drives` lists the host's drives)",
+                path.display()
+            );
+        }
         let ext = path.extension().and_then(|e| e.to_str());
         if ext.is_some_and(|e| e.eq_ignore_ascii_case("chd")) {
             Self::load_chd(path)
@@ -352,9 +510,22 @@ impl CdImage {
         }
     }
 
+    /// Open the disc in the host optical drive `drive` (as
+    /// [`host::drive_name`] gives it).
+    fn load_host(drive: &str) -> Result<Self> {
+        let (backend, tracks, total_sectors) = host::HostCd::open(drive)?;
+        Ok(Self {
+            tracks,
+            total_sectors,
+            backend: Backend::Host(Box::new(backend)),
+            fault: Box::new(crate::diskfault::FaultPolicySet::default()),
+        })
+    }
+
     /// Load a CHD (MAME "Compressed Hunks of Data") CD image.
     fn load_chd(path: &Path) -> Result<Self> {
         let (backend, tracks, total_sectors) = chd::ChdImage::load(path)?;
+        crate::hostbind::opened(crate::hostbind::Kind::Cd, path);
         Ok(Self {
             tracks,
             total_sectors,
@@ -374,6 +545,20 @@ impl CdImage {
             );
         }
         let sectors = (len / DATA_SECTOR_BYTES as u64) as u32;
+        let mut bin = BinBackend {
+            sources: vec![source],
+            extents: vec![Extent {
+                disc_start: 0,
+                sector_count: sectors,
+                kind: TrackKind::Mode1_2048,
+                storage: Storage::Source {
+                    source: 0,
+                    byte_offset: 0,
+                },
+            }],
+            subcode: None,
+        };
+        bin.find_subcode();
         Ok(Self {
             tracks: vec![CdTrack {
                 number: 1,
@@ -383,18 +568,7 @@ impl CdImage {
             }],
             total_sectors: sectors,
             fault: Box::new(crate::diskfault::FaultPolicySet::default()),
-            backend: Backend::Bin(BinBackend {
-                sources: vec![source],
-                extents: vec![Extent {
-                    disc_start: 0,
-                    sector_count: sectors,
-                    kind: TrackKind::Mode1_2048,
-                    storage: Storage::Source {
-                        source: 0,
-                        byte_offset: 0,
-                    },
-                }],
-            }),
+            backend: Backend::Bin(bin),
         })
     }
 
@@ -403,6 +577,9 @@ impl CdImage {
         let text = std::fs::read_to_string(cue_path)
             .with_context(|| format!("reading cue sheet {}", cue_path.display()))?;
         let dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
+        // A byte order mark is not whitespace, so it would otherwise hide
+        // the first line's keyword.
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
 
         let mut files: Vec<(String, FileFormat)> = Vec::new();
         let mut raw_tracks: Vec<RawTrack> = Vec::new();
@@ -437,20 +614,24 @@ impl CdImage {
                         .next()
                         .and_then(|s| s.parse().ok())
                         .with_context(|| format!("{}: bad TRACK line", cue_path.display()))?;
-                    let kind = match words.next() {
+                    let type_name = words.next();
+                    let kind = match type_name {
                         Some("MODE1/2048") => TrackKind::Mode1_2048,
                         Some("MODE1/2352") => TrackKind::Mode1_2352,
                         Some("MODE2/2336") => TrackKind::Mode2_2336,
                         Some("MODE2/2352") => TrackKind::Mode2_2352,
-                        Some("AUDIO") => TrackKind::Audio,
+                        // CDG is an audio track whose sectors are stored
+                        // with their 96 bytes of subcode (2448 in all).
+                        Some("AUDIO" | "CDG") => TrackKind::Audio,
                         other => bail!(
                             "{}: track {} type {:?} is not supported (MODE1/2048, \
-                             MODE1/2352, MODE2/2336, MODE2/2352, AUDIO)",
+                             MODE1/2352, MODE2/2336, MODE2/2352, AUDIO, CDG)",
                             cue_path.display(),
                             number,
                             other
                         ),
                     };
+                    let cdg = type_name == Some("CDG");
                     let Some((file_name, format)) = files.last() else {
                         bail!("{}: TRACK before FILE", cue_path.display());
                     };
@@ -464,9 +645,20 @@ impl CdImage {
                             format.cue_type()
                         );
                     }
+                    if cdg && *format != FileFormat::Binary {
+                        bail!(
+                            "{}: track {} is a CDG track, but {} is a {} file; \
+                             CDG tracks need a BINARY file",
+                            cue_path.display(),
+                            number,
+                            file_name,
+                            format.cue_type()
+                        );
+                    }
                     raw_tracks.push(RawTrack {
                         number,
                         kind,
+                        cdg,
                         index0: None,
                         index1: None,
                         pregap: 0,
@@ -558,6 +750,11 @@ impl CdImage {
             let file_len = sources[file_index].byte_len;
             let mut byte_offset = 0u64;
             for (j, track) in file_tracks.iter().enumerate() {
+                // Bytes a sector of this track takes in the file.
+                let stride = match track.cdg {
+                    true => CDG_SECTOR_BYTES,
+                    false => track.kind.sector_bytes() as u64,
+                };
                 if track.pregap > 0 {
                     extents.push(Extent {
                         disc_start: disc,
@@ -567,15 +764,21 @@ impl CdImage {
                     });
                     advance(&mut disc, track.pregap)?;
                 }
-                let region_start = track.index0.unwrap_or_else(|| track.index1.unwrap());
+                let first_index = track.index0.unwrap_or_else(|| track.index1.unwrap());
                 let index1 = track.index1.unwrap();
-                if index1 < region_start {
+                if index1 < first_index {
                     bail!(
                         "{}: track {} INDEX 01 before INDEX 00",
                         cue_path.display(),
                         track.number
                     );
                 }
+                // INDEX times are positions within the file, and the file
+                // is laid out whole. Its first track therefore owns the
+                // file from byte 0: sectors ahead of that track's first
+                // index are its pregap, not skipped, or every later track
+                // in the file would land that many sectors early.
+                let region_start = if j == 0 { 0 } else { first_index };
                 let region_end_sector = match file_tracks.get(j + 1) {
                     Some(next) => next.index0.unwrap_or_else(|| next.index1.unwrap()),
                     None => {
@@ -592,14 +795,14 @@ impl CdImage {
                                 files[file_index].0,
                             );
                         };
-                        if !remaining.is_multiple_of(track.kind.sector_bytes() as u64) {
+                        if !remaining.is_multiple_of(stride) {
                             bail!(
                                 "{}: track {} does not end on a sector boundary",
                                 cue_path.display(),
                                 track.number
                             );
                         }
-                        let sectors = u32::try_from(remaining / track.kind.sector_bytes() as u64)
+                        let sectors = u32::try_from(remaining / stride)
                             .ok()
                             .and_then(|s| region_start.checked_add(s))
                             .with_context(|| {
@@ -623,9 +826,15 @@ impl CdImage {
                     disc_start: disc,
                     sector_count: region_sectors,
                     kind: track.kind,
-                    storage: Storage::Source {
-                        source: file_index,
-                        byte_offset,
+                    storage: match track.cdg {
+                        true => Storage::SourceWithSubcode {
+                            source: file_index,
+                            byte_offset,
+                        },
+                        false => Storage::Source {
+                            source: file_index,
+                            byte_offset,
+                        },
                     },
                 });
                 let index1_offset = index1 - region_start;
@@ -648,7 +857,7 @@ impl CdImage {
                     start_sector: region_start_disc + index1_offset,
                     sector_count,
                 });
-                byte_offset += u64::from(region_sectors) * track.kind.sector_bytes() as u64;
+                byte_offset += u64::from(region_sectors) * stride;
                 if track.postgap > 0 {
                     extents.push(Extent {
                         disc_start: disc,
@@ -670,11 +879,25 @@ impl CdImage {
             }
             i = in_file;
         }
+        // Sector headers and the lead-out are addressed LEADIN_SECTORS past
+        // the logical block.
+        if disc.checked_add(LEADIN_SECTORS).is_none() {
+            bail!(
+                "{}: cue layout exceeds the disc address space",
+                cue_path.display()
+            );
+        }
 
+        let mut bin = BinBackend {
+            sources,
+            extents,
+            subcode: None,
+        };
+        bin.find_subcode();
         Ok(Self {
             tracks,
             total_sectors: disc,
-            backend: Backend::Bin(BinBackend { sources, extents }),
+            backend: Backend::Bin(bin),
             fault: Box::new(crate::diskfault::FaultPolicySet::default()),
         })
     }
@@ -693,6 +916,7 @@ impl CdImage {
         match &self.backend {
             Backend::Bin(bin) => bin.extent_for_sector(sector).map(|e| e.kind),
             Backend::Chd(chd) => chd.sector_kind(sector),
+            Backend::Host(drive) => drive.sector_kind(sector),
         }
     }
 
@@ -702,6 +926,7 @@ impl CdImage {
         match &mut self.backend {
             Backend::Bin(bin) => bin.read_payload(sector, buf),
             Backend::Chd(chd) => chd.read_payload(sector, buf),
+            Backend::Host(drive) => drive.read_payload(sector, buf),
         }
     }
 
@@ -830,6 +1055,40 @@ impl CdImage {
         self.apply_read_fault(sector, buf)
     }
 
+    /// The subcode frame the pickup reads with `sector`, one symbol per
+    /// byte (P in bit 7 ... W in bit 0). R-W come from the image when it
+    /// stored them (a `.sub` file, a CHD with raw subcode) and are blank
+    /// otherwise; Q is the image's when its CRC checks, and otherwise the
+    /// position regenerated from the track layout. See [`subcode`].
+    pub fn subcode_frame(&mut self, sector: u32) -> [u8; SUBCODE_FRAME_BYTES] {
+        let stored = match &mut self.backend {
+            Backend::Bin(bin) => bin.read_subcode(sector),
+            Backend::Chd(chd) => chd.read_subcode(sector),
+            // Not read from the drive: Q is regenerated from the TOC, which
+            // is what the drive's own Q says anyway, and R-W is blank.
+            Backend::Host(_) => None,
+        };
+        match stored {
+            Some(frame) => subcode::with_position(frame, &self.tracks, sector),
+            None => subcode::regenerated_frame(&self.tracks, sector),
+        }
+    }
+
+    /// Whether the image stores subcode of its own (R-W content).
+    pub fn has_stored_subcode(&self) -> bool {
+        match &self.backend {
+            Backend::Bin(bin) => {
+                bin.subcode.is_some()
+                    || bin
+                        .extents
+                        .iter()
+                        .any(|e| matches!(e.storage, Storage::SourceWithSubcode { .. }))
+            }
+            Backend::Chd(chd) => chd.has_raw_subcode(),
+            Backend::Host(_) => false,
+        }
+    }
+
     /// Whether `sector` falls inside an audio track region.
     pub fn is_audio_sector(&self, sector: u32) -> bool {
         self.sector_kind(sector).is_some_and(|k| !k.is_data())
@@ -850,6 +1109,89 @@ impl CdImage {
 }
 
 impl BinBackend {
+    /// The one sector size every stored extent uses, if the image is a
+    /// single plain file laid out that uniformly -- the only shape a
+    /// `.sub` file's frame count can be matched against.
+    fn uniform_sector_bytes(&self) -> Option<u64> {
+        let [source] = self.sources.as_slice() else {
+            return None;
+        };
+        if !matches!(source.data, SourceData::Binary(_)) {
+            return None;
+        }
+        // A CDG track carries its own subcode and does not have the
+        // image's plain sector size: no `.sub` file can be laid against it.
+        if self
+            .extents
+            .iter()
+            .any(|e| matches!(e.storage, Storage::SourceWithSubcode { .. }))
+        {
+            return None;
+        }
+        let mut sizes = self
+            .extents
+            .iter()
+            .filter(|e| matches!(e.storage, Storage::Source { .. }))
+            .map(|e| e.kind.sector_bytes() as u64);
+        let first = sizes.next()?;
+        sizes.all(|size| size == first).then_some(first)
+    }
+
+    /// Attach the subcode file at `path`.
+    fn open_subcode(&mut self, path: &Path) -> Result<()> {
+        let sector_bytes = self
+            .uniform_sector_bytes()
+            .context("subcode needs an image stored in one file with one sector size")?;
+        let sectors = self.sources[0].byte_len / sector_bytes;
+        self.subcode = Some(SubFile::open(path, sectors, sector_bytes)?);
+        Ok(())
+    }
+
+    /// Look for `<image>.sub` beside the image file and attach it. A file
+    /// that is there but does not fit the image is reported and ignored:
+    /// the disc still loads, with regenerated subcode.
+    fn find_subcode(&mut self) {
+        let Some(source) = self.sources.first() else {
+            return;
+        };
+        let path = source.path.with_extension("sub");
+        if !path.is_file() || self.uniform_sector_bytes().is_none() {
+            return;
+        }
+        match self.open_subcode(&path) {
+            Ok(()) => log::info!("cd: subcode from {}", path.display()),
+            Err(e) => log::warn!("cd: ignoring subcode file: {e:#}"),
+        }
+    }
+
+    /// The stored subcode frame of `sector`, if the image has one for it.
+    fn read_subcode(&mut self, sector: u32) -> Option<[u8; SUBCODE_FRAME_BYTES]> {
+        let extent = self.extent_for_sector(sector)?;
+        let in_extent = u64::from(sector - extent.disc_start);
+        match extent.storage {
+            Storage::Gap => None,
+            Storage::Source { byte_offset, .. } => {
+                let sub = self.subcode.as_mut()?;
+                sub.read(byte_offset / sub.sector_bytes + in_extent).ok()
+            }
+            // The subcode follows the sector's audio in the file, already
+            // one symbol per byte.
+            Storage::SourceWithSubcode {
+                source,
+                byte_offset,
+            } => {
+                let mut frame = [0u8; SUBCODE_FRAME_BYTES];
+                self.sources[source]
+                    .read_at(
+                        byte_offset + in_extent * CDG_SECTOR_BYTES + RAW_SECTOR_BYTES as u64,
+                        &mut frame,
+                    )
+                    .ok()?;
+                Some(frame)
+            }
+        }
+    }
+
     fn extent_for_sector(&self, sector: u32) -> Option<&Extent> {
         self.extents
             .iter()
@@ -871,6 +1213,11 @@ impl BinBackend {
                 source,
                 byte_offset,
             } => self.sources[source].read_at(byte_offset + in_extent * sector_bytes, buf),
+            // The audio is the first 2352 bytes of each 2448-byte slot.
+            Storage::SourceWithSubcode {
+                source,
+                byte_offset,
+            } => self.sources[source].read_at(byte_offset + in_extent * CDG_SECTOR_BYTES, buf),
         }
     }
 }
@@ -985,6 +1332,32 @@ fn synthesize_mode1_sector(
     mode1_ecc(&prefix[12..], 52, 43, 86, 88, &mut parity[..104]);
 }
 
+/// The 2336 bytes after the header of a Mode 2 Form 1 sector carrying
+/// `data`: a data subheader (submode `$08`, both copies), the user data,
+/// its EDC over subheader and data, and P/Q parity computed with the
+/// address bytes zeroed, as Form 1 defines it. For a host drive that gives
+/// a Form 1 sector's user data but not its raw bytes
+/// (`host::read_mode2_by_form`); the subheader's file, channel and coding
+/// bytes are zero rather than the disc's, which a reader of Form 1 data
+/// does not consult.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mode2_form1_payload(data: &[u8; DATA_SECTOR_BYTES]) -> [u8; MODE2_SECTOR_BYTES] {
+    const SUBMODE_DATA: u8 = 0x08;
+    const EDC_AT: usize = 24 + DATA_SECTOR_BYTES;
+    let mut raw = [0u8; RAW_SECTOR_BYTES];
+    raw[16..24].copy_from_slice(&[0, 0, SUBMODE_DATA, 0, 0, 0, SUBMODE_DATA, 0]);
+    raw[24..EDC_AT].copy_from_slice(data);
+    let edc = mode1_edc(&raw[16..EDC_AT]);
+    raw[EDC_AT..EDC_AT + 4].copy_from_slice(&edc.to_le_bytes());
+    let (prefix, parity) = raw.split_at_mut(MODE1_ECC_P_OFFSET);
+    mode1_ecc(&prefix[12..], 86, 24, 2, 86, &mut parity[..172]);
+    let (prefix, parity) = raw.split_at_mut(MODE1_ECC_Q_OFFSET);
+    mode1_ecc(&prefix[12..], 52, 43, 86, 88, &mut parity[..104]);
+    let mut out = [0u8; MODE2_SECTOR_BYTES];
+    out.copy_from_slice(&raw[16..]);
+    out
+}
+
 /// Add the sync/address header omitted by a MODE2/2336 image. The stored
 /// bytes already contain the duplicated XA subheader, user data, EDC and
 /// (for Form 1) ECC, so no payload bytes are regenerated here.
@@ -1076,8 +1449,35 @@ fn state_path(path: &Path, reading: bool) -> Result<PathBuf> {
 impl CdImage {
     pub fn source_paths(&self) -> Vec<PathBuf> {
         match &self.backend {
-            Backend::Bin(bin) => bin.sources.iter().map(|s| s.path.clone()).collect(),
+            // The subcode file is a source like the image it belongs to:
+            // a frontend that maps or verifies media sees it too.
+            Backend::Bin(bin) => bin
+                .sources
+                .iter()
+                .map(|s| s.path.clone())
+                .chain(bin.subcode.iter().map(|sub| sub.path.clone()))
+                .collect(),
             Backend::Chd(chd) => vec![chd.path().to_path_buf()],
+            Backend::Host(drive) => vec![PathBuf::from(drive.name())],
+        }
+    }
+
+    /// The host drive this disc is in, when it is a real disc rather than an
+    /// image.
+    pub fn host_drive(&self) -> Option<&str> {
+        match &self.backend {
+            Backend::Host(drive) => Some(drive.name()),
+            Backend::Bin(_) | Backend::Chd(_) => None,
+        }
+    }
+
+    /// The emulated drive's tray has opened: a disc in a host drive lets the
+    /// drive go, so the host can eject it, and is opened again (the same
+    /// disc, or an error) only if it is read again. An image holds nothing
+    /// anybody else wants.
+    pub fn release_host_drive(&self) {
+        if let Backend::Host(drive) = &self.backend {
+            drive.release();
         }
     }
 }
@@ -1109,6 +1509,27 @@ mod tests {
         assert_eq!(parse_msf("62:03:74").unwrap(), (62 * 60 + 3) * 75 + 74);
         assert!(parse_msf("00:60:00").is_err());
         assert!(parse_msf("00:00:75").is_err());
+    }
+
+    #[test]
+    fn a_rebuilt_form1_sector_carries_its_data_and_edc() {
+        let data: [u8; DATA_SECTOR_BYTES] = std::array::from_fn(|i| (i * 7) as u8);
+        let payload = mode2_form1_payload(&data);
+        // Both copies of the subheader say data (submode bit 3).
+        assert_eq!(&payload[..8], &[0, 0, 0x08, 0, 0, 0, 0x08, 0]);
+        assert_eq!(&payload[8..8 + DATA_SECTOR_BYTES], &data[..]);
+        // The EDC covers subheader and data, little-endian, as in Mode 1.
+        let edc_at = 8 + DATA_SECTOR_BYTES;
+        assert_eq!(
+            &payload[edc_at..edc_at + 4],
+            &mode1_edc(&payload[..edc_at]).to_le_bytes()
+        );
+        assert!(payload[edc_at + 4..].iter().any(|&b| b != 0), "P/Q parity");
+        // Read back through a Mode 2 image's path, the cooked data is intact.
+        let mut raw = [0u8; RAW_SECTOR_BYTES];
+        synthesize_mode2_sector(20, &payload, &mut raw);
+        assert_eq!(raw[15], 2);
+        assert_eq!(&raw[24..24 + DATA_SECTOR_BYTES], &data[..]);
     }
 
     #[test]
@@ -1164,6 +1585,214 @@ mod tests {
 
         let _ = std::fs::remove_file(&cue);
         let _ = std::fs::remove_file(&bin);
+    }
+
+    /// A two-track raw image (one MODE1/2352 sector, three audio sectors)
+    /// with its cue sheet; returns (cue, bin).
+    fn write_raw_disc(name: &str) -> (PathBuf, PathBuf) {
+        let cue = temp_path(&format!("{name}.cue"));
+        let bin = cue.with_extension("bin");
+        let mut bytes = vec![0u8; RAW_SECTOR_BYTES];
+        for s in 0..3u8 {
+            bytes.extend(std::iter::repeat_n(0xA0 + s, RAW_SECTOR_BYTES));
+        }
+        write_file(&bin, &bytes);
+        write_file(
+            &cue,
+            format!(
+                "FILE \"{}\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n  \
+                 TRACK 02 AUDIO\n    INDEX 01 00:00:01\n",
+                bin.file_name().unwrap().to_string_lossy()
+            )
+            .as_bytes(),
+        );
+        (cue, bin)
+    }
+
+    /// A `.sub` file for `sectors` sectors: P and Q blank, and each of
+    /// R-W holding `sector + channel` in its twelve bytes.
+    fn sub_file_bytes(sectors: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        for sector in 0..sectors {
+            out.extend_from_slice(&[0u8; 24]);
+            for channel in 2..8u8 {
+                out.extend_from_slice(&[sector + channel; 12]);
+            }
+        }
+        out
+    }
+
+    /// Channel `channel` (0 = P ... 7 = W) of a symbol-per-byte frame.
+    fn channel_of(frame: &[u8; SUBCODE_FRAME_BYTES], channel: u8) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (i, symbol) in frame.iter().enumerate() {
+            if symbol & (0x80 >> channel) != 0 {
+                out[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_image_without_stored_subcode_gets_the_position_in_q_and_blank_r_to_w() {
+        let (cue, bin) = write_raw_disc("nosub");
+        let mut image = CdImage::load(&cue).unwrap();
+        assert!(!image.has_stored_subcode());
+        let frame = image.subcode_frame(2);
+        assert_eq!(
+            channel_of(&frame, 1),
+            subcode::q_channel_position(image.tracks(), 2)
+        );
+        assert!(frame.iter().all(|&symbol| symbol & !0x40 == 0));
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+    }
+
+    #[test]
+    fn a_sub_file_beside_the_image_supplies_r_to_w() {
+        let (cue, bin) = write_raw_disc("withsub");
+        let sub = bin.with_extension("sub");
+        write_file(&sub, &sub_file_bytes(4));
+        let mut image = CdImage::load(&cue).unwrap();
+        assert!(image.has_stored_subcode());
+        assert_eq!(image.source_paths(), vec![bin.clone(), sub.clone()]);
+        for sector in 0..4u8 {
+            let frame = image.subcode_frame(u32::from(sector));
+            for channel in 2..8u8 {
+                assert_eq!(
+                    channel_of(&frame, channel),
+                    [sector + channel; 12],
+                    "sector {sector} channel {channel}"
+                );
+            }
+            // The file's Q was blank, so the position is regenerated.
+            assert_eq!(
+                channel_of(&frame, 1),
+                subcode::q_channel_position(image.tracks(), u32::from(sector))
+            );
+            assert_eq!(channel_of(&frame, 0), [0u8; 12]);
+        }
+
+        // A save state reopens the subcode file with the image.
+        let encoded = bincode::serialize(&image).unwrap();
+        let mut restored: CdImage = bincode::deserialize(&encoded).unwrap();
+        assert!(restored.has_stored_subcode());
+        assert_eq!(restored.subcode_frame(3), image.subcode_frame(3));
+        // Without the file the state still loads, as the image itself
+        // would: the disc is there, its subcode is the regenerated one.
+        drop(restored);
+        std::fs::remove_file(&sub).unwrap();
+        let mut restored: CdImage = bincode::deserialize(&encoded).unwrap();
+        assert!(!restored.has_stored_subcode());
+        let frame = restored.subcode_frame(3);
+        assert_eq!(
+            channel_of(&frame, 1),
+            subcode::q_channel_position(restored.tracks(), 3)
+        );
+        assert!(frame.iter().all(|&symbol| symbol & !0x40 == 0));
+        // The same for a file that no longer fits the image.
+        write_file(&sub, &sub_file_bytes(3));
+        let restored: CdImage = bincode::deserialize(&encoded).unwrap();
+        assert!(!restored.has_stored_subcode());
+        let _ = std::fs::remove_file(&sub);
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+    }
+
+    #[test]
+    fn a_sub_file_keeps_a_valid_stored_q() {
+        let (cue, bin) = write_raw_disc("subq");
+        let sub = bin.with_extension("sub");
+        // Sector 1 carries a valid position packet for some other
+        // address; the image's word is taken for it.
+        let foreign = subcode::q_channel_position(
+            &[CdTrack {
+                number: 7,
+                kind: TrackKind::Audio,
+                start_sector: 0,
+                sector_count: 100,
+            }],
+            40,
+        );
+        let mut bytes = sub_file_bytes(4);
+        bytes[SUBCODE_FRAME_BYTES + 12..SUBCODE_FRAME_BYTES + 24].copy_from_slice(&foreign);
+        write_file(&sub, &bytes);
+        let mut image = CdImage::load(&cue).unwrap();
+        assert_eq!(channel_of(&image.subcode_frame(1), 1), foreign);
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+        let _ = std::fs::remove_file(&sub);
+    }
+
+    #[test]
+    fn a_cdg_track_serves_its_audio_and_the_subcode_stored_with_it() {
+        // Track 1 plain audio (2352-byte sectors), track 2 CDG: three
+        // sectors of 2352 audio bytes then 96 subcode bytes each.
+        let cue = temp_path("cdg.cue");
+        let bin = cue.with_extension("bin");
+        let mut bytes = vec![0x11u8; 2 * RAW_SECTOR_BYTES];
+        for s in 0..3u8 {
+            bytes.extend(std::iter::repeat_n(0xA0 + s, RAW_SECTOR_BYTES));
+            // R-W symbols 0x21 + s; P and Q blank.
+            bytes.extend(std::iter::repeat_n(0x21 + s, SUBCODE_FRAME_BYTES));
+        }
+        write_file(&bin, &bytes);
+        write_file(
+            &cue,
+            format!(
+                "FILE \"{}\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  \
+                 TRACK 02 CDG\n    INDEX 01 00:00:02\n",
+                bin.file_name().unwrap().to_string_lossy()
+            )
+            .as_bytes(),
+        );
+        let mut image = CdImage::load(&cue).unwrap();
+        assert_eq!(image.total_sectors(), 5);
+        assert_eq!(image.tracks()[1].kind, TrackKind::Audio);
+        assert_eq!(image.tracks()[1].sector_count, 3);
+        assert!(image.has_stored_subcode());
+        let mut audio = [0u8; RAW_SECTOR_BYTES];
+        for s in 0..3u8 {
+            let sector = 2 + u32::from(s);
+            // The audio is the audio: no subcode bytes leak into it.
+            image.read_audio_sector(sector, &mut audio).unwrap();
+            assert!(audio.iter().all(|&b| b == 0xA0 + s), "sector {sector}");
+            let frame = image.subcode_frame(sector);
+            assert!(frame.iter().all(|&symbol| symbol & 0x3F == 0x21 + s));
+            // The stored Q was blank: the position is regenerated.
+            assert_eq!(
+                channel_of(&frame, 1),
+                subcode::q_channel_position(image.tracks(), sector)
+            );
+        }
+        // The plain audio track before it has no stored subcode.
+        assert!(image.subcode_frame(1).iter().all(|&s| s & !0x40 == 0));
+        image.read_audio_sector(1, &mut audio).unwrap();
+        assert!(audio.iter().all(|&b| b == 0x11));
+
+        // The layout survives a save state.
+        let encoded = bincode::serialize(&image).unwrap();
+        let mut restored: CdImage = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(restored.subcode_frame(4), image.subcode_frame(4));
+
+        // A file that is not whole 2448-byte sectors is refused.
+        write_file(&bin, &bytes[..bytes.len() - 96]);
+        assert!(CdImage::load(&cue).is_err());
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+    }
+
+    #[test]
+    fn a_sub_file_of_the_wrong_size_is_ignored() {
+        let (cue, bin) = write_raw_disc("badsub");
+        let sub = bin.with_extension("sub");
+        write_file(&sub, &sub_file_bytes(3));
+        let mut image = CdImage::load(&cue).unwrap();
+        assert!(!image.has_stored_subcode());
+        assert!(image.subcode_frame(1).iter().all(|&s| s & !0x40 == 0));
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+        let _ = std::fs::remove_file(&sub);
     }
 
     #[test]
@@ -1695,6 +2324,112 @@ mod tests {
         for p in [&cue, &bin, &wav] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// Four audio sectors, each filled with its own position in the file.
+    fn numbered_audio_bin(path: &Path) {
+        let mut bytes = Vec::new();
+        for sector in 0..4u8 {
+            bytes.extend(std::iter::repeat_n(sector, RAW_SECTOR_BYTES));
+        }
+        write_file(path, &bytes);
+    }
+
+    /// INDEX times are positions within the FILE. When the first index in a
+    /// file is not at its start, the bytes before it still occupy the disc
+    /// (as the first track's pregap), so later tracks keep their positions.
+    #[test]
+    fn a_file_whose_first_index_is_not_at_its_start_keeps_later_tracks_in_place() {
+        let cue = temp_path("lead.cue");
+        let bin = temp_path("lead.bin");
+        numbered_audio_bin(&bin);
+        std::fs::write(
+            &cue,
+            format!(
+                "{}  TRACK 01 AUDIO\n    INDEX 01 00:00:01\n  \
+                 TRACK 02 AUDIO\n    INDEX 01 00:00:03\n",
+                file_line(&bin, "BINARY")
+            ),
+        )
+        .unwrap();
+        let mut image = CdImage::load(&cue).unwrap();
+        assert_eq!(image.total_sectors(), 4);
+        let starts: Vec<u32> = image.tracks().iter().map(|t| t.start_sector).collect();
+        assert_eq!(starts, [1, 3]);
+        let mut raw = [0u8; RAW_SECTOR_BYTES];
+        for sector in 0..4u32 {
+            image.read_audio_sector(sector, &mut raw).unwrap();
+            assert!(raw.iter().all(|&b| b == sector as u8), "sector {sector}");
+        }
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+    }
+
+    /// Editors on Windows save cue sheets with a UTF-8 byte order mark.
+    #[test]
+    fn a_cue_sheet_may_start_with_a_byte_order_mark() {
+        let cue = temp_path("bom.cue");
+        let bin = temp_path("bom.bin");
+        write_file(&bin, &[0x33u8; DATA_SECTOR_BYTES]);
+        std::fs::write(
+            &cue,
+            format!(
+                "{}{}  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n",
+                '\u{FEFF}',
+                file_line(&bin, "BINARY")
+            ),
+        )
+        .unwrap();
+        let mut image = CdImage::load(&cue).unwrap();
+        let mut data = [0u8; DATA_SECTOR_BYTES];
+        image.read_data_sector(0, &mut data).unwrap();
+        assert!(data.iter().all(|&b| b == 0x33));
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+    }
+
+    /// Every sector's header and the lead-out are addressed 150 sectors
+    /// past the logical block, so a layout has to leave room for that.
+    #[test]
+    fn a_cue_layout_too_long_to_address_past_the_lead_in_is_refused() {
+        let cue = temp_path("huge.cue");
+        let bin = temp_path("huge.bin");
+        write_file(&bin, &[0u8; DATA_SECTOR_BYTES]);
+        std::fs::write(
+            &cue,
+            format!(
+                "{}  TRACK 01 MODE1/2048\n    PREGAP 954437:08:46\n    INDEX 01 00:00:00\n",
+                file_line(&bin, "BINARY")
+            ),
+        )
+        .unwrap();
+        let Err(err) = CdImage::load(&cue) else {
+            panic!("the layout must be refused");
+        };
+        assert!(format!("{err:#}").contains("disc address space"), "{err:#}");
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&bin);
+    }
+
+    /// Each sector read gathers the source frames it resamples from, so a
+    /// header claiming an absurd sample rate turns every read into a large
+    /// allocation. No audio file has such a rate.
+    #[test]
+    fn a_wave_file_with_an_absurd_sample_rate_is_refused() {
+        let wav = temp_path("fast.wav");
+        // Long enough to hold audio at that rate, so that only the rate
+        // stands between this file and a load.
+        write_wav16(&wav, 100_000_000, &[(0, 0); 8192]);
+        let cue = single_audio_track_cue(&wav, "WAVE");
+        let Err(err) = CdImage::load(&cue) else {
+            panic!("the rate must be refused");
+        };
+        assert!(format!("{err:#}").contains("Hz"), "{err:#}");
+        // The highest rate in real use still loads.
+        write_wav16(&wav, 768_000, &[(0, 0); 588]);
+        CdImage::load(&cue).unwrap();
+        let _ = std::fs::remove_file(&cue);
+        let _ = std::fs::remove_file(&wav);
     }
 
     #[test]

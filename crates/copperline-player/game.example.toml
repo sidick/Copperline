@@ -10,6 +10,9 @@
 # expects it as a sidecar file next to the binary at runtime (tools/publish
 # assembles the bundle). With the variable unset, this example manifest is
 # built, which is only useful for checking that the crate compiles.
+#
+# The same file packs a floppy title as a single-file browser page:
+# tools/publish-web --manifest /path/to/game.toml (docs/guide/publishing.md).
 
 [game]
 # Window title, and the name the player identifies itself by.
@@ -42,8 +45,8 @@ cd = "game.iso"
 # sha256 = "0123456789abcdef..."
 
 [machine]
-# Any Copperline machine model: A500, A500+, A600, A1200, A3000, A4000,
-# A1000, CDTV, CD32.
+# Any Copperline machine model: A500, A500+, A2000, A600, A1200, A3000,
+# A4000, A1000, CDTV, CD32.
 model = "CD32"
 # Optional RAM overrides on the model profile ("512K", "2M", "8M", ...).
 # chip = "2M"
@@ -53,7 +56,7 @@ model = "CD32"
 [display]
 # Defaults only; the end user can change all of these in the in-game menu,
 # and their choices persist per user.
-shader = "crt"          # none | scanlines | mask | crt
+shader = "crt"          # none | scanlines | mask | crt | tv
 bezel = "1084"          # off | 1084 | classic
 fullscreen = true
 

@@ -8,7 +8,7 @@ name: Homebrew formula
 # Scoped to formula changes so it does not run on unrelated commits.
 on:
   push:
-    branches: [main, v1]
+    branches: [main]
     paths:
       - "Formula/**"
       - ".github/workflows/homebrew.yml"
@@ -19,15 +19,21 @@ on:
 
 concurrency:
   group: homebrew-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   audit:
     name: Style and audit
     runs-on: macos-latest
+    # The install step is an uncached fat-LTO release build of three
+    # binaries on a 7 GB runner: the macOS disk image's slice of the same
+    # three takes 35 to 55 minutes there even with a warm crate cache, and
+    # Homebrew's build starts cold.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
-      - uses: Homebrew/actions/setup-homebrew@main
+      # Pinned to a commit: the action has no release tags.
+      - uses: Homebrew/actions/setup-homebrew@b4c226ae32acab42c7c2c0745ad224a1e9958022 # main, 2026-11-06
       - name: Style
         run: brew style "$GITHUB_WORKSPACE/Formula/copperline.rb"
       - name: Audit

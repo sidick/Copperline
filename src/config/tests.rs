@@ -43,6 +43,29 @@ fn host_monitor_selectors_validate_and_round_trip() -> Result<()> {
 }
 
 #[test]
+fn every_single_override_counts_as_specified() {
+    // `is_empty` decides whether a command line named a machine at all (a
+    // bare launch opens the launcher), so each override has to register.
+    assert!(ConfigOverrides::default().is_empty());
+    for overrides in [
+        ConfigOverrides {
+            pcmcia_cf: Some("card.hdf".into()),
+            ..Default::default()
+        },
+        ConfigOverrides {
+            pcmcia_sram: Some("2M".into()),
+            ..Default::default()
+        },
+        ConfigOverrides {
+            serial_device: Some("/dev/ttyUSB0".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(!overrides.is_empty(), "{overrides:?}");
+    }
+}
+
+#[test]
 fn host_monitor_override_replaces_config_and_can_restore_auto() -> Result<()> {
     let mut raw = RawConfig::parse("[display]\nmonitor = \"primary\"\n")?;
     let overrides = ConfigOverrides {
@@ -514,10 +537,13 @@ fn rtc_chip_defaults_per_profile_and_implies_a_fitted_clock() -> Result<()> {
         assert!(cfg.rtc_present, "{profile}");
         assert_eq!(cfg.rtc_chip, RtcChip::Rp5c01, "{profile}");
     }
-    // The clock-equipped small boxes keep the OKI one.
-    let cfg = parse_config("[machine]\nprofile = \"A500+\"\n")?;
-    assert!(cfg.rtc_present);
-    assert_eq!(cfg.rtc_chip, RtcChip::Msm6242);
+    // The clock-equipped small boxes keep the OKI one, and so does the
+    // A2000: the Ricoh part arrived with the A3000.
+    for profile in ["A500+", "A2000"] {
+        let cfg = parse_config(&format!("[machine]\nprofile = \"{profile}\"\n"))?;
+        assert!(cfg.rtc_present, "{profile}");
+        assert_eq!(cfg.rtc_chip, RtcChip::Msm6242, "{profile}");
+    }
 
     // Naming a chip fits the clock on a machine that has none...
     let cfg = parse_config("[machine]\nrtc_chip = \"RP5C01\"\n")?;
@@ -575,6 +601,151 @@ fn the_battery_ram_follows_the_paths_in_force() -> Result<()> {
             battmem.parent().is_some_and(|p| p.ends_with("elsewhere")),
             "the section in force did not site the battery RAM: {battmem:?}"
         );
+    }
+    Ok(())
+}
+
+/// `[[tape]]` puts a tape drive on a SCSI ID of the `[scsi]` controller. A
+/// tape alone is enough to fit the default controller, as a unit is, and an
+/// ID holds one device.
+#[test]
+fn tape_entries_put_drives_on_scsi_ids() -> Result<()> {
+    let cfg = parse_config(
+        "[[tape]]\nunit = 4\npath = \"backups\"\n\n\
+         [[tape]]\nunit = 5\npath = \"one.tar\"\nwrite_protect = true\n\
+         kind = \"file\"\ncapacity = \"150M\"\n",
+    )?;
+    assert_eq!(
+        cfg.scsi.tapes[4],
+        Some(TapeCartridge {
+            path: PathBuf::from("backups"),
+            write_protect: false,
+            kind: None,
+            capacity: None,
+        })
+    );
+    assert_eq!(
+        cfg.scsi.tapes[5],
+        Some(TapeCartridge {
+            path: PathBuf::from("one.tar"),
+            write_protect: true,
+            kind: Some(crate::scsi::tape::Cartridge::File),
+            capacity: Some(150 * 1024 * 1024),
+        })
+    );
+    assert!(cfg.scsi.tapes[0].is_none());
+    // The tape fitted the default controller with its bundled ROM.
+    assert!(cfg.scsi.enabled());
+    assert_eq!(cfg.scsi.controller, ScsiController::A2091);
+    assert!(cfg.scsi.rom.is_some());
+
+    // On an A3000 the tape sits on the motherboard controller, and the
+    // ROM's scsi.device is kept because there is a device for it to find.
+    let cfg = parse_config("[machine]\nprofile = \"A3000\"\n\n[[tape]]\nunit = 3\npath = \"t\"\n")?;
+    assert_eq!(cfg.scsi.controller, ScsiController::A3000);
+    assert!(cfg.scsi.tapes[3].is_some());
+    assert!(!cfg.rom_scsi_device_disable);
+    Ok(())
+}
+
+#[test]
+fn tape_entries_are_checked_against_the_bus() {
+    for (text, needle) in [
+        ("[[tape]]\nunit = 7\npath = \"t\"\n", "not a SCSI ID"),
+        ("[[tape]]\nunit = 2\npath = \"  \"\n", "no path"),
+        (
+            "[scsi]\nunit2 = \"disk.hdf\"\n\n[[tape]]\nunit = 2\npath = \"t\"\n",
+            "both on SCSI ID 2",
+        ),
+        (
+            "[[tape]]\nunit = 1\npath = \"a\"\n\n[[tape]]\nunit = 1\npath = \"b\"\n",
+            "already has a tape drive",
+        ),
+        (
+            "[[tape]]\nunit = 1\npath = \"a\"\nspeed = 3\n",
+            "unknown field",
+        ),
+        (
+            "[[tape]]\nunit = 1\npath = \"a\"\nkind = \"reel\"\n",
+            "not a kind of cartridge",
+        ),
+        (
+            "[[tape]]\nunit = 1\npath = \"a\"\ncapacity = \"0\"\n",
+            "capacity is zero",
+        ),
+    ] {
+        let err = match toml::from_str::<RawConfig>(text) {
+            Ok(raw) => match Config::try_from(raw) {
+                Ok(_) => panic!("accepted: {text}"),
+                Err(e) => format!("{e:#}"),
+            },
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(needle), "{text}: {err}");
+    }
+}
+
+/// A raw configuration with tapes serializes them back as `[[tape]]`.
+#[test]
+fn tape_entries_round_trip_through_the_raw_config() -> Result<()> {
+    let text = "[[tape]]\nunit = 4\npath = \"backups\"\nwrite_protect = true\n";
+    let raw: RawConfig = toml::from_str(text)?;
+    let written = toml::to_string(&raw)?;
+    let again: RawConfig = toml::from_str(&written)?;
+    assert_eq!(again.tape, raw.tape);
+    assert!(written.contains("[[tape]]"), "{written}");
+    Ok(())
+}
+
+/// A session's CDTV bookmark RAM is persisted by default, in the same folder
+/// as the other battery-backed memories; `[cd] nvram` moves it and an empty
+/// string turns it off. A machine without the CDTV's controller has no
+/// bookmark RAM to back, whatever `[cd] nvram` says (on a CD32 that key is
+/// the EEPROM's).
+#[test]
+fn the_cdtv_bookmark_ram_gets_a_backing_file() -> Result<()> {
+    let _guard = crate::paths::adopted_store_lock();
+    crate::paths::adopt(crate::pathconf::Paths {
+        nvram: Some(PathBuf::from("elsewhere")),
+        ..Default::default()
+    });
+    // Until a frontend asks for the default file there is none: a test, a
+    // library user or a `--factory` run starts every CDTV with blank
+    // bookmark RAM and leaves no file behind.
+    crate::cdtv::set_default_bookmark_file(false);
+    let cfg = parse_config("[machine]\nprofile = \"CDTV\"\n")?;
+    assert_eq!(cfg.cdtv_bookmark_path, None);
+    crate::cdtv::set_default_bookmark_file(true);
+    let cfg = parse_config("[machine]\nprofile = \"CDTV\"\n")?;
+    crate::cdtv::set_default_bookmark_file(false);
+    let bookmark = cfg
+        .cdtv_bookmark_path
+        .expect("a CDTV has bookmark RAM to persist");
+    assert_eq!(
+        bookmark.file_name().and_then(|n| n.to_str()),
+        Some("cdtv-bookmark.bin")
+    );
+    // No host-data directory, or a legacy file in the working directory,
+    // leaves the bare name (the documented degradation).
+    if crate::paths::config_dir().is_some() && !Path::new("cdtv-bookmark.bin").is_file() {
+        assert!(
+            bookmark.parent().is_some_and(|p| p.ends_with("elsewhere")),
+            "the section in force did not site the bookmark RAM: {bookmark:?}"
+        );
+    }
+    assert!(cfg.cd32_nvram_path.is_none());
+
+    let cfg = parse_config("[machine]\nprofile = \"CDTV\"\n\n[cd]\nnvram = \"my-cdtv.bin\"\n")?;
+    assert_eq!(cfg.cdtv_bookmark_path, Some(PathBuf::from("my-cdtv.bin")));
+
+    let cfg = parse_config("[machine]\nprofile = \"CDTV\"\n\n[cd]\nnvram = \"\"\n")?;
+    assert_eq!(cfg.cdtv_bookmark_path, None);
+
+    for profile in ["A500", "CD32"] {
+        let cfg = parse_config(&format!(
+            "[machine]\nprofile = \"{profile}\"\n\n[cd]\nnvram = \"x.bin\"\n"
+        ))?;
+        assert_eq!(cfg.cdtv_bookmark_path, None, "{profile}");
     }
     Ok(())
 }
@@ -725,6 +896,17 @@ fn rtc_time_cli_override_matches_the_config_field() -> Result<()> {
 }
 
 #[test]
+fn parse_size_refuses_a_size_too_large_to_count_in_bytes() {
+    // (2^44 + 8) MiB is 2^64 + 8 MiB: the byte count does not fit, and a
+    // wrapped product would read as a plausible 8 MiB.
+    for text in ["17592186044424M", "18014398509481985K", "17179869185G"] {
+        let err = parse_size(text, "test").unwrap_err();
+        assert!(err.to_string().contains("too large"), "{text}: {err}");
+    }
+    assert_eq!(parse_size("8M", "test").unwrap(), 8 * 1024 * 1024);
+}
+
+#[test]
 fn format_size_inverts_parse_size() {
     for (bytes, text) in [
         (0usize, "0"),
@@ -834,6 +1016,7 @@ fn raw_config_serialize_round_trips() {
             rtc_frozen: Some(true),
             battmem: Some("battmem.nvram".to_string()),
             mem_controller: Some("ramsey-07".to_string()),
+            buster_revision: None,
             rom_scsi_device_disable: Some(true),
         },
         cpu: RawCpu {
@@ -949,6 +1132,16 @@ fn missing_emulation_uses_defaults() -> Result<()> {
     assert!(cfg.emulation.power_on);
     assert_eq!(cfg.emulation.pacing_budget, PacingBudget::Cycles);
     assert_eq!(cfg.emulation.warp_speed, WarpSpeed::Max);
+    assert!(cfg.emulation.warp_input_yield);
+    Ok(())
+}
+
+#[test]
+fn warp_input_yield_can_be_turned_off() -> Result<()> {
+    let cfg = parse_config("[emulation]\nwarp_input_yield = false\n")?;
+    assert!(!cfg.emulation.warp_input_yield);
+    let cfg = parse_config("[emulation]\nwarp_input_yield = true\n")?;
+    assert!(cfg.emulation.warp_input_yield);
     Ok(())
 }
 
@@ -1776,7 +1969,7 @@ fn machine_profile_defaults_match_bare_profile_configs() -> Result<()> {
     // the guest size 1 MiB of the 2 MiB fitted chip RAM.
     use MachineModel::*;
     for model in [
-        A1000, A500, A500Ocs, A500Plus, A600, A1200, A3000, A4000, Cdtv, Cd32,
+        A1000, A500, A500Ocs, A500Plus, A600, A1200, A3000, A4000, Cdtv, Cd32, A2000,
     ] {
         let direct = machine_profile_defaults(model);
         let piped = parse_config(&format!("[machine]\nprofile = \"{model:?}\"\n"))?;
@@ -2202,6 +2395,142 @@ fn a500ocs_profile_is_a_plain_512k_ocs_machine() -> Result<()> {
 }
 
 #[test]
+fn a2000_profile_is_the_rev6_board_with_1mb_chip_and_a_clock() -> Result<()> {
+    // The B2000 Rev 6.x board: the 1 MiB 8372A Agnus with the OCS 8362
+    // Denise, the board's 1 MiB of soldered RAM all chip RAM (so nothing
+    // at $C00000), a 68000 at the PAL 7.09 MHz, the OKI clock on the
+    // motherboard, and the A500's Gary (no Gayle, no Fat Gary, no Ramsey).
+    let cfg = parse_config(
+        r#"
+            [machine]
+            profile = "A2000"
+            "#,
+    )?;
+    assert_eq!(cfg.machine, Some(MachineModel::A2000));
+    assert_eq!(cfg.chipset, Chipset::Ecs);
+    assert_eq!(cfg.agnus_revision, AgnusRevision::Ecs8372Rev4);
+    assert_eq!(cfg.denise_revision, DeniseRevision::Ocs);
+    assert_eq!(cfg.cpu, CpuModel::M68000);
+    assert!(
+        (cfg.cpu_clock_mhz - 7.09).abs() < 0.01,
+        "{}",
+        cfg.cpu_clock_mhz
+    );
+    assert!(!cfg.fpu);
+    assert_eq!(cfg.chip_ram_bytes, 1024 * 1024);
+    assert_eq!(cfg.slow_ram_bytes, 0);
+    assert_eq!(cfg.fast_ram_bytes, 0);
+    assert_eq!(cfg.mb_ram_bytes, 0);
+    assert!(cfg.rtc_present);
+    assert_eq!(cfg.rtc_chip, crate::rtc::RtcChip::Msm6242);
+    assert_eq!(cfg.gate_array, GateArray::None);
+    assert_eq!(cfg.mem_controller, MemController::None);
+    assert!(!cfg.sdmac);
+    assert_eq!(cfg.rtg, RtgCard::None);
+    assert_eq!(cfg.floppy_connected, [true, false, false, false]);
+
+    // The name parses the way every model name does.
+    for name in ["a2000", "A-2000", "A 2000"] {
+        assert_eq!(parse_machine_model(name)?, MachineModel::A2000, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a2000_agnus_reach_and_chipset_overrides_select_the_other_board_revisions() -> Result<()> {
+    // The 8372A reaches 1 MiB and no further: 2 MiB of chip RAM is
+    // rejected rather than silently fitting the A500+'s 8375.
+    let err = parse_config(
+        r#"
+            [machine]
+            profile = "A2000"
+            [memory]
+            chip = "2M"
+            "#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Agnus address reach"), "{err:#}");
+
+    // The Rev 4.x board: the 512 KiB OCS Fat Agnus, with the second half
+    // megabyte decoded at $C00000 instead. The clock stays.
+    let cfg = parse_config(
+        r#"
+            [machine]
+            profile = "A2000"
+            [chipset]
+            revision = "OCS"
+            [memory]
+            chip = "512K"
+            slow = "512K"
+            "#,
+    )?;
+    assert_eq!(cfg.machine, Some(MachineModel::A2000));
+    assert_eq!(cfg.agnus_revision, AgnusRevision::Ocs);
+    assert_eq!(cfg.denise_revision, DeniseRevision::Ocs);
+    assert_eq!(cfg.slow_ram_bytes, 512 * 1024);
+    assert!(cfg.rtc_present);
+
+    // The OCS Fat Agnus cannot address the Rev 6.x board's 1 MiB as chip
+    // RAM, so the preset alone is refused instead of losing half of it.
+    let err = parse_config(
+        r#"
+            [machine]
+            profile = "A2000"
+            [chipset]
+            revision = "OCS"
+            "#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("chipset maximum"), "{err:#}");
+
+    // The late Rev 6 boards fitted the ECS Denise beside the same Agnus.
+    let cfg = parse_config(
+        r#"
+            [machine]
+            profile = "A2000"
+            [chipset]
+            revision = "ECS"
+            "#,
+    )?;
+    assert_eq!(cfg.agnus_revision, AgnusRevision::Ecs8372Rev4);
+    assert_eq!(cfg.denise_revision, DeniseRevision::Ecs8373);
+    assert_eq!(cfg.chip_ram_bytes, 1024 * 1024);
+    Ok(())
+}
+
+#[test]
+fn a2000_zorro_slots_take_ram_and_a_scsi_board_without_further_setup() -> Result<()> {
+    // The slots are the Zorro II autoconfig chain: 8 MiB of fast RAM and
+    // an A2091 configure on the stock machine with nothing else set.
+    let cfg = parse_config(
+        r#"
+            [machine]
+            profile = "A2000"
+            [memory]
+            fast = "8M"
+            [scsi]
+            controller = "a2091"
+            "#,
+    )?;
+    assert_eq!(cfg.fast_ram_bytes, 8 * 1024 * 1024);
+    assert_eq!(cfg.scsi.controller, ScsiController::A2091);
+    assert!(cfg.scsi.enabled());
+
+    // Zorro III and the A3000's motherboard SCSI are not on this board.
+    let err = parse_config(
+        r#"
+            [machine]
+            profile = "A2000"
+            [memory]
+            z3 = "16M"
+            "#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("32-bit"), "{err:#}");
+    Ok(())
+}
+
+#[test]
 fn a1000_profile_is_an_ocs_machine_with_wcs_defaults() -> Result<()> {
     // The original Amiga: OCS 8361/8367 Agnus + OCS 8362 Denise, 256 KiB
     // stock chip RAM, no slow RAM, no RTC, no gate array. The `rom` is the
@@ -2345,6 +2674,27 @@ fn chipset_agnus_denise_overrides_parse() -> Result<()> {
     )
     .unwrap_err();
     assert!(err.to_string().contains("unknown chipset agnus"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn the_agnus_error_names_every_accepted_revision() -> anyhow::Result<()> {
+    // 8372B is accepted (it selects the same Agnus as 8375), so the message
+    // that lists the choices has to offer it.
+    let cfg = parse_config("[chipset]\nagnus = \"8372B\"\n")?;
+    assert_eq!(cfg.agnus_revision, AgnusRevision::Ecs8375);
+    let err = parse_config("[chipset]\nagnus = \"8378\"\n").unwrap_err();
+    let message = format!("{err:#}");
+    for name in [
+        "OCS", "8370", "8371", "8372", "8372A", "8372B", "8375", "8374", "ALICE",
+    ] {
+        assert!(
+            message
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == name),
+            "{name} missing from: {message}"
+        );
+    }
     Ok(())
 }
 
@@ -3654,6 +4004,26 @@ fn the_memory_controller_can_be_selected() -> anyhow::Result<()> {
 }
 
 #[test]
+fn the_memory_controller_name_is_trimmed_and_case_folded() -> anyhow::Result<()> {
+    for (written, expected) in [
+        ("Ramsey-07", MemController::Ramsey7),
+        (" RAMSEY-07 ", MemController::Ramsey7),
+        ("None", MemController::None),
+    ] {
+        let cfg = parse_config(&format!(
+            "[machine]\nprofile = \"A1200\"\nmem_controller = {written:?}\n"
+        ))?;
+        assert_eq!(cfg.mem_controller, expected, "{written:?}");
+    }
+    // A wrong name is still reported as it was written.
+    let err = parse_config("[machine]\nmem_controller = \"Ramsey-08\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("\"Ramsey-08\""), "{err}");
+    Ok(())
+}
+
+#[test]
 fn log_unmapped_takes_all_or_a_hex_range() -> anyhow::Result<()> {
     let cfg = parse_config(
         r#"
@@ -4226,6 +4596,17 @@ fn toccata_is_absent_by_default_and_fits_when_enabled() -> Result<()> {
 }
 
 #[test]
+fn the_video_flyer_fits_only_beside_a_toaster() -> Result<()> {
+    assert!(!parse_config("")?.video_slot_flyer);
+    let cfg = parse_config("[video_slot]\ncard = \"toaster\"\nflyer = true\n")?;
+    assert!(cfg.video_slot_flyer);
+    assert!(!parse_config("[video_slot]\ncard = \"toaster\"\n")?.video_slot_flyer);
+    let err = parse_config("[video_slot]\nflyer = true\n").unwrap_err();
+    assert!(err.to_string().contains("flyer needs card"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn recording_clip_settings_default_and_validate() -> Result<()> {
     let cfg = parse_config("")?;
     assert_eq!(
@@ -4233,6 +4614,9 @@ fn recording_clip_settings_default_and_validate() -> Result<()> {
         RecordingConfig {
             clip_seconds: crate::gifclip::DEFAULT_CLIP_SECONDS,
             clip_fps: 0,
+            clip_format: crate::gifclip::ClipFormat::Gif,
+            video_format: VideoFormat::Avi,
+            ffmpeg: None,
         }
     );
     let cfg = parse_config("[recording]\nclip_seconds = 30\nclip_fps = 15\n")?;
@@ -4260,6 +4644,56 @@ fn recording_clip_settings_default_and_validate() -> Result<()> {
         parse_config("[recording]\nclip_len = 3\n").is_err(),
         "unknown [recording] keys are rejected"
     );
+    Ok(())
+}
+
+#[test]
+fn recording_video_format_and_ffmpeg_parse_and_validate() -> Result<()> {
+    let cfg = parse_config("[recording]\nvideo_format = \"MP4\"\nffmpeg = \" /opt/ff/ffmpeg \"\n")?;
+    assert_eq!(cfg.recording.video_format, VideoFormat::Mp4);
+    assert_eq!(
+        cfg.recording.ffmpeg.as_deref(),
+        Some(Path::new("/opt/ff/ffmpeg"))
+    );
+    let cfg = parse_config("[recording]\nvideo_format = \"avi\"\nffmpeg = \"\"\n")?;
+    assert_eq!(cfg.recording.video_format, VideoFormat::Avi);
+    assert_eq!(
+        cfg.recording.ffmpeg, None,
+        "an empty path means look for one"
+    );
+    for format in VideoFormat::MENU_ORDER {
+        assert_eq!(parse_video_format(format.label())?, format);
+    }
+    let err = parse_config("[recording]\nvideo_format = \"mkv\"\n").unwrap_err();
+    assert!(format!("{err:#}").contains("video_format"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn recording_clip_format_parses_and_validates() -> Result<()> {
+    use crate::gifclip::ClipFormat;
+    assert_eq!(parse_config("")?.recording.clip_format, ClipFormat::Gif);
+    let cfg = parse_config("[recording]\nclip_format = \" APNG \"\n")?;
+    assert_eq!(cfg.recording.clip_format, ClipFormat::Apng);
+    for format in ClipFormat::MENU_ORDER {
+        let cfg = parse_config(&format!(
+            "[recording]\nclip_format = \"{}\"\n",
+            format.label()
+        ))?;
+        assert_eq!(cfg.recording.clip_format, format);
+    }
+    let err = parse_config("[recording]\nclip_format = \"webp\"\n").unwrap_err();
+    assert!(format!("{err:#}").contains("clip_format"), "{err:#}");
+    Ok(())
+}
+
+#[cfg(feature = "frontend")]
+#[test]
+fn the_recording_menus_clip_format_is_kept_with_the_menu_settings() -> Result<()> {
+    let mut base = RawConfig::parse("")?;
+    let overlay = RawConfig::parse("[recording]\nclip_format = \"apng\"\n")?;
+    base.merge_menu_settings(&overlay);
+    assert_eq!(base.recording.clip_format.as_deref(), Some("apng"));
     Ok(())
 }
 
@@ -4302,6 +4736,32 @@ fn cartridge_rejects_unknown_models_and_an_image_without_a_cartridge() {
         err.to_string().contains("[cartridge] rom applies only"),
         "{err}"
     );
+}
+
+#[test]
+fn demon2_needs_its_own_image_and_an_a500_side_port() -> Result<()> {
+    let cartridge = "[cartridge]\nmodel = \"demon2\"\nrom = \"/roms/demon2.rom\"";
+    for model in ["A500", "A500OCS", "A500+", "A1200"] {
+        let config = parse_config(&format!("[machine]\nprofile = \"{model}\"\n{cartridge}"));
+        if model == "A1200" {
+            assert!(config
+                .unwrap_err()
+                .to_string()
+                .contains("side expansion port"));
+        } else {
+            let cart = config?.cartridge;
+            assert_eq!(cart.model, Some(crate::cartridge::CartridgeModel::Demon2));
+            assert_eq!(
+                cart.rom.as_deref(),
+                Some(std::path::Path::new("/roms/demon2.rom"))
+            );
+        }
+    }
+    assert!(parse_config("[cartridge]\nmodel = \"demon2\"")
+        .unwrap_err()
+        .to_string()
+        .contains("256 KiB EPROM"));
+    Ok(())
 }
 
 #[test]
@@ -4584,28 +5044,37 @@ fn fastest_cpu_speed_blocks_run_ahead() -> Result<()> {
 }
 
 #[test]
-fn cpu_unimplemented_policy_parses_and_is_68060_only() -> Result<()> {
-    let cfg = parse_config(
-        r#"
-            [cpu]
-            model = "68060"
-            unimplemented = "native"
-            "#,
-    )?;
-    assert_eq!(cfg.cpu_unimplemented, UnimplementedPolicy::Native);
+fn cpu_unimplemented_policy_parses_and_is_68040_and_68060_only() -> Result<()> {
+    // The 68060 family and the 68040 family both leave instructions to an
+    // OS-side software package; the key defaults to faithful traps.
+    for model in ["68060", "68EC060", "68040", "68EC040"] {
+        let cfg = parse_config(&format!(
+            "[cpu]\nmodel = \"{model}\"\nunimplemented = \"native\""
+        ))?;
+        assert_eq!(
+            cfg.cpu_unimplemented,
+            UnimplementedPolicy::Native,
+            "{model}"
+        );
+        let cfg = parse_config(&format!(
+            "[cpu]\nmodel = \"{model}\"\nunimplemented = \"trap\""
+        ))?;
+        assert_eq!(cfg.cpu_unimplemented, UnimplementedPolicy::Trap, "{model}");
+        let cfg = parse_config(&format!("[cpu]\nmodel = \"{model}\""))?;
+        assert_eq!(cfg.cpu_unimplemented, UnimplementedPolicy::Trap, "{model}");
+    }
 
-    let err = parse_config(
-        r#"
-            [cpu]
-            model = "68040"
-            unimplemented = "native"
-            "#,
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("applies only to the 68060"),
-        "{err}"
-    );
+    for model in ["68000", "68020", "68030", "68EC030"] {
+        let err = parse_config(&format!(
+            "[cpu]\nmodel = \"{model}\"\nunimplemented = \"native\""
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("applies only to the 68040 and 68060"),
+            "{model}: {err}"
+        );
+    }
 
     let err = parse_config(
         r#"
@@ -5397,6 +5866,20 @@ fn audio_stem_granularity_defaults_to_none_and_parses() -> Result<()> {
     );
     assert!(parse_config("[audio]\nstem_granularity = \"bogus\"\n").is_err());
     assert!(parse_config("[audio]\nstem_granularity = \"\"\n").is_err());
+    Ok(())
+}
+
+#[test]
+fn audio_live_lead_defaults_to_150_ms_and_validates() -> Result<()> {
+    assert_eq!(parse_config("")?.audio.live_lead_ms, 150);
+    assert_eq!(
+        parse_config("[audio]\nlive_lead_ms = 400\n")?
+            .audio
+            .live_lead_ms,
+        400
+    );
+    assert!(parse_config("[audio]\nlive_lead_ms = 20\n").is_err());
+    assert!(parse_config("[audio]\nlive_lead_ms = 5000\n").is_err());
     Ok(())
 }
 
@@ -6663,4 +7146,87 @@ fn bad_drive_profiles_are_rejected() {
     let twice = "[[drive_profile]]\nid = \"x\"\nbase = \"wd-ac2120\"\n\
                  [[drive_profile]]\nid = \"x\"\nbase = \"wd-ac2120\"\n";
     assert!(format!("{:#}", parse_config(twice).unwrap_err()).contains("defined twice"));
+}
+
+#[test]
+fn buster_follows_the_motherboard_and_accepts_super_buster_upgrades() {
+    use crate::buster::Revision::*;
+    for (profile, expected) in [
+        ("A500", Absent),
+        ("A2000", A2000),
+        ("A3000", Rev7),
+        ("A4000", Rev11),
+    ] {
+        let toml = format!("[machine]\nprofile = \"{profile}\"\n");
+        assert_eq!(parse_config(&toml).unwrap().buster, expected);
+        for (number, rev) in [(7, Rev7), (9, Rev9), (11, Rev11)] {
+            let cfg = parse_config(&format!("{toml}buster_revision = {number}"));
+            if matches!(profile, "A3000" | "A4000") {
+                assert_eq!(cfg.unwrap().descriptor().buster_revision, rev);
+            } else {
+                assert!(cfg.is_err());
+            }
+        }
+        assert!(parse_config(&format!("{toml}buster_revision = 8")).is_err());
+    }
+}
+
+#[test]
+fn buster_rejects_unreachable_boards_and_accepts_supported_upgrades() -> Result<()> {
+    let a2000 = "[machine]\nprofile='A2000'\n[cpu]\nmodel='68030'\n";
+    for extra in [
+        "[memory]\nz3='1M'",
+        "[rtg]\ncard='graffityz3'",
+        "[scsi]\ncontroller='a4091'",
+        "[zz9k]\nenabled=true\nzorro=3",
+    ] {
+        let err = parse_config(&format!("{a2000}{extra}")).unwrap_err();
+        assert!(err.to_string().contains("A2000 backplane"), "{err:#}");
+    }
+    let a3000 = "[machine]\nprofile='A3000'\n";
+    let scsi = "[scsi]\ncontroller='a4091'";
+    assert!(parse_config(&format!("{a3000}{scsi}"))
+        .unwrap_err()
+        .to_string()
+        .contains("buster_revision = 9 or 11"));
+    parse_config(&format!("{a3000}buster_revision=9\n{scsi}"))?;
+    let mut cfg = parse_config(&format!("{a3000}[memory]\nz3='1M'"))?;
+    let mut plugin =
+        crate::zz9k::board_config(crate::zorro::ZorroVersion::III, 4 << 20, false, None);
+    plugin.manifest.caps.dma = true;
+    cfg.wasm_boards.push(plugin);
+    assert!(cfg
+        .validate_buster_boards()
+        .unwrap_err()
+        .to_string()
+        .contains("buster_revision"));
+    cfg.wasm_boards[0].manifest.caps.dma = false;
+    cfg.validate_buster_boards()?;
+    // The default accelerator RTG function leaves all four Zorro slots free.
+    for _ in 0..3 {
+        let mut spec = BoardSpec::fast_ram(65536);
+        spec.connector = Some(true);
+        cfg.zorro_boards.push(spec);
+    }
+    cfg.validate_buster_boards()?;
+    cfg.toccata = true;
+    assert!(cfg
+        .validate_buster_boards()
+        .unwrap_err()
+        .to_string()
+        .contains("5 physical Zorro cards in 4 expansion slots"));
+    let mut a2000 = parse_config(a2000)?;
+    for _ in 0..5 {
+        let mut board = BoardSpec::fast_ram(65536);
+        board.connector = Some(true);
+        a2000.zorro_boards.push(board);
+    }
+    a2000.validate_buster_boards()?;
+    a2000.toccata = true;
+    assert!(a2000
+        .validate_buster_boards()
+        .unwrap_err()
+        .to_string()
+        .contains("6 physical Zorro cards in 5 expansion slots"));
+    Ok(())
 }

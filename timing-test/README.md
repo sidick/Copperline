@@ -28,7 +28,7 @@ The A500 hardware-review boundary probes are registered in
 `tests/probe_golden.rs`, with their source and assembled binaries committed:
 
 - `a500-blit-boundaries`: raw DMACONR, destination words and beam samples
-  after 0–7 NOP gaps. Separate rows exercise D-only startup, zero-result A-to-D
+  after 0-7 NOP gaps. Separate rows exercise D-only startup, zero-result A-to-D
   copies, and descending two-word destination restores under BLTPRI.
 - `a500-display-boundaries`: paired single/dual-playfield early CLXDAT reads
   and clears, BPL2PTL writes around initial fetch, and CPU beam reads across
@@ -37,9 +37,9 @@ The A500 hardware-review boundary probes are registered in
 Both load at `$30000`, disable interrupts, and render raw result bits as pixels.
 Their goldens protect the emulator's snapshots; they do not turn a screenshot
 into a hardware timing reference. Corresponding versioned A500 measurements
-and qualification rules remain in `amiga-hardware-probes/references/` and its
-`docs/pr-810-review.md`. Assemble with the existing vasm workflow; use
-`-m68000 -no-opt` to preserve the explicit instruction gaps.
+and qualification rules live in the external `amiga-hardware-probes` repository
+(with summaries in `docs/internals/a500-*.md`). Assemble with the existing vasm
+workflow; use `-m68000 -no-opt` to preserve the explicit instruction gaps.
 
 `cia-movem-irq.asm` is an asset-free CPU/CIA interrupt regression fixture,
 loaded directly by `cpu::tests::cia_timer_irqs_preserve_movem_sample_phase`.
@@ -49,7 +49,7 @@ through balanced MOVEM save/restore lists. Sixteen relative timer-start phases
 check interrupt counts and the complete 600-byte sample buffer's checksum.
 This reproduces the interrupt-sensitive pattern used by Voyage's startup
 without including its code, disk, or a Kickstart ROM. The expected values are
-emulator regression snapshots, not hardware captures. Phases 0 and 11–15 were
+emulator regression snapshots, not hardware captures. Phases 0 and 11-15 were
 re-snapshotted after the staged CIA request model was introduced; the remaining
 phases retain their earlier references. Run it with:
 
@@ -62,7 +62,7 @@ The assembled fixture is committed so the test needs no assembler.
 
 `a500-cia-request.asm` boots without external assets in `probe_golden`. It
 samples raw INTREQR, timer-A PB6 output, ICR and beam on both CIAs after
-0–15 NOP gaps, with CPU interrupts and display DMA disabled during sampling.
+0-15 NOP gaps, with CPU interrupts and display DMA disabled during sampling.
 The committed image is an emulator regression snapshot of the staged model,
 not a hardware capture of this fixture. Electrical timer/race measurements
 and unmeasured external-source phase assumptions are described in
@@ -171,7 +171,7 @@ cargo test --release --locked --no-default-features --lib indexed_cache_lookup_b
 ```
 
 They report timings and output hashes for dense/sparse attached sprites and
-constant/changing-scroll color-cache lookups. Carry the same benchmark code onto
+constant/changing-scroll colour-cache lookups. Carry the same benchmark code onto
 both revisions when comparing, and use the same compiler and feature set. Their
 results measure isolated renderer work, including row preparation or frame-local
 cache allocation, rather than complete frames. Fixture setup and output checks
@@ -264,7 +264,7 @@ where real hardware and FS-UAE disagree, real hardware wins:
 
 Most values are the elapsed CIA E-clock ticks for the test (8192 iterations
 for the fixed-count rows); rows 19, 20, 22 and 27 are raw VHPOSR beam positions
-and rows 23-26 are beam color-clock counts. A faithful emulator models a
+and rows 23-26 are beam colour-clock counts. A faithful emulator models a
 fixed CPU-cycle / E-clock ratio, so identical CPU work should give identical
 ticks everywhere.
 
@@ -335,7 +335,7 @@ reads `$6409` on an A1200 at 14 MHz, `$640C` at the 7 MHz reference clock.)
 None of rows 0-22 run an active blitter, yet whether a beam-raced blitter draw
 keeps **ahead of the display beam** is what decides if a triple-buffered vector
 effect shows or blanks: the buffer Agnus fetches for display must already be
-finished. These rows record, in **raster color clocks** (`vpos*227 + hpos`), how
+finished. These rows record, in **raster colour clocks** (`vpos*227 + hpos`), how
 far the beam advances while one fixed blit shape runs to completion (polling
 DMACONR BBUSY). Rows 23-25 have display DMA off (pure blitter cycle cost vs the
 beam); row 26 reruns the area fill with a 3-bitplane display active and BLTPRI
@@ -500,8 +500,8 @@ golden is an observation baseline; physical AGA evidence is still required
 before treating the hi-res/SHRES pipeline scaling as verified. Compare band
 interiors separately from the first line, which also exercises mode latency.
 After correcting the native scroll mask, the remaining vAmiga disagreement
-is 284 aligned pixels (0.140%): the first line plus bands 40/44 (SHRES BPL64,
-DDFSTRT `$42`, taps 0/16). See [video internals](../docs/internals/video.md) for the exact
+is 256 aligned pixels (0.126%): bands 40/44 (SHRES BPL64, DDFSTRT `$42`,
+taps 0/16). See [video internals](../docs/internals/video.md) for the exact
 comparison scope; do not bless this residual as a hardware expectation.
 
 ## Programmable SHRES/interlace reproducer
@@ -572,7 +572,7 @@ whole bar word). Hardware timing fixes can move the bootblock handoff phase
 too. Re-bless and review the diff after either kind of change.
 
 Two later probes depend on the handoff in the same way. `a500-cia-request`
-records the beam position after each E-clock-synchronised CIA sample, and
+records the beam position after each E-clock-synchronized CIA sample, and
 its ICR column includes CIA-A timer B, which the probe never programs and
 the ROM leaves running. `jit-bus-boundary` places its markers by native
 delay loops whose phase against the beam follows the handoff instant. With
@@ -582,6 +582,31 @@ into the boot. With the disk inserted at 32.8 s, it reproduced the new
 `a500-cia-request` beam samples and three of its four timer-B flips. INTREQR, PB6
 and the timer-A ICR bit, the behaviour that probe covers, stayed identical.
 
+The 2026-11-20 AROS ROM refresh moved the handoff on the OCS and ECS probe
+machines from line 131 at 11.263 s to line 235 at 11.393 s (4.999 s to
+5.016 s on the A1200 shape), and six more probes moved with it. Each
+measures something that depends on where it starts against the beam:
+
+- `bltprobe-post` counts the polls left in an all-channel blit that spans
+  about 45 lines, so where the blit starts against the one-plane display
+  fetch changes the count (BLTPRI clear: 1,345 -> 1,231; BLTPRI set stays
+  at 1).
+- `posprobe-v8` counts backward VPOSR:VHPOSR steps, which include one real
+  wrap for each frame the sampling spans (110 -> 112).
+- `a500-display-boundaries` records raw beam samples.
+- `irqprobe-window`, `memprobe-chipmirror` and `memprobe-chipmirror-ecs`
+  change by a few pixels at a stripe edge, where the CPU's COLOR00 write
+  lands against the beam.
+
+The old ROM reproduced each new render exactly. For `bltprobe-post`,
+`irqprobe-window` and both `memprobe-chipmirror` renders, inserting the
+probe disk later in the boot was enough (1.20 s and 0.25 s, among other
+times). For `posprobe-v8` and `a500-display-boundaries`, it took a boot
+block that waits for a fixed beam line, with interrupts off, before jumping
+to the probe: line 40 and line 76 respectively. With that boot block the
+two ROMs render those two probes identically at four of six sync lines; at
+the other two they differ by the sync loop's sub-line jitter.
+
 The OneROM A500 CIA/interrupt timing corrections refresh these two references:
 the timing table changes with the corrected CIA transfer, START/STOP,
 running FORCE LOAD hold, interrupt timing and fixed-DMA starvation counting;
@@ -590,6 +615,45 @@ their counts cross an eight-iteration display bucket. The other 43 golden
 renders remain byte-identical. These references record the deterministic
 probe output; the timing model's hardware evidence is described in
 [`docs/internals/timing.md`](../docs/internals/timing.md#cia-register-transfers-and-timer-startup).
+
+The 68020-path masked-request pulse refreshes `jit-bus-boundary`: on the
+68040 JIT machine the AROS boot now takes requests that a mask write would
+previously have hidden inside their recognition deadline, which moves the
+handoff instant and with it the phase of the probe's markers by a few
+pixels. The band structure is unchanged. The other 55 existing renders,
+including every 68EC020 one, are byte-identical.
+
+Running a long register access as two word cycles on the 16-bit boards
+refreshes `jit-bus-boundary` again. Its frame sync polls VPOSR with a
+MOVE.L on a 68040 in an ECS machine, and each word of that read now waits
+for its own data, so the sync loop leaves at another phase and the
+markers, which follow it, move by a few pixels inside the same range. With
+the two polls changed to word reads of VPOSR, the emulator before and after
+the change renders the probe identically. The band structure is unchanged
+and the other 85 existing renders are byte-identical. `regprobe-longwrite`
+is new with that change: before it, the absolute-address, memory-source
+and MOVEM.L bars started two colour clocks late (384 pixels of the
+capture); after it,
+`tools/vamiga-aga-compare.py` scores the render against vAmiga 4.4 and
+5.0b1 `A500_OCS_1MB` at 0 of 202,628 pixels (dy=2, dx=0).
+
+`regprobe-longwrite-68010` runs the same bootblock on a 68010 and is new
+with the 68010's own conditional branch times and Class 2 MOVE order in
+the CPU core. A 68010 leaves the `dbra` delay that ends each bar two
+clocks later than a 68000, its `move.l (a2),$dff180` writes before
+the second extension-word prefetch, and its `move.l grey(pc),-(a1)`
+prefetches before it writes and writes the low word first. With the
+68000's branch times, the absolute write after both prefetches and the
+predecrement write first and whole, the render differed from vAmiga 4.4
+`A500_OCS_1MB` with `cpu set REVISION 68010` in 624 pixels (every bar's
+right edge and both of those bands' left edges); with only the
+predecrement sequence missing, in 192. It now scores 0 of 202,628
+(dy=2, dx=0). No existing render moves.
+
+The predecrement band restores its pointer with LEA, not ADDQ.L: the
+core runs a 68010 ADDQ.L to an address register in 4 clocks where vAmiga
+takes 8, which is not addressed here and would have put that band's right
+edge two colour clocks early.
 
 The A500 timing branch also refreshes previously stale references verified
 byte-identical with binaries before and after its v1 rebase: timing-table
@@ -650,12 +714,16 @@ Every figure below is the tool's own output against the committed golden:
 | `ddfprobe-agafold` | exact (0 / 202628) |
 | `ddfprobe-agaorigin` | exact |
 | `ddfprobe-ddfmiss` | exact |
+| `ddfprobe-agaearlystop` | exact (0 / 202628) |
+| `ddfprobe-agaearlystop2` | exact (0 / 202628) |
+| `ddfprobe-spr7vblank` | exact (0 / 202628) |
 | `agashres-sprites` | exact |
 | `colorlag-aga` | exact |
 | `dpfprobe-aga` | exact (bijective, 0 differing pixels) |
 | `hamprobe-ham8` | exact (byte-for-byte under `VAMIGA_RGB=1`) |
-| `ddfprobe-agafold2` | 0.051% - one raster line (row 130) at a band edge |
-| `ddfprobe-agafold3` | 0.051% - one raster line (row 136) at a band edge |
+| `ddfprobe-agafold2` | exact (0 / 202628) |
+| `ddfprobe-agafold3` | exact (0 / 202628) |
+| `ddfprobe-agafold4` | exact (0 / 202628) |
 | `agaplanes` | 0.091% - one 8-px column (x 678-685) at a band's right fetch edge |
 | `rdram-aga` | 0.098% - the two band-transition lines (rows 38 and 166) |
 | `agafetch-mode` | **8.844% - the FMODE 10 band** |
@@ -668,11 +736,27 @@ while vAmiga 5.0b1 paints magenta and white inside the staircase blocks
 (3.9% / 0.5% of the lower band) where the photograph has none. The local
 vAmiga build reproduces the suite's committed `fmode10_aga.raw`
 byte-for-byte, so that is the reference's own behaviour, not a build
-artefact.
+artifact.
 
-Covered: `timing-test` (all 32 timing rows as rendered hex), `ddfprobe`
+Covered: `timing-test` (all 32 timing rows as rendered hex; companion probes
+`fwdprobe`, `bfprobe`, and `rdprobe` isolate 68020 branch alignment, bit-field
+costs, and read-timing behaviour), `ddfprobe`
 (DDF placement sweep), `ddfprobe-diw1` (DIW edge), `ddfprobe-toggle`
-(per-line BPLCON0 toggling), `ddfprobe-cc`/`-cc3`/`-cc4` (raced
+(per-line BPLCON0 toggling), `bplprobe-dat` (manual `BPL1DAT` serialization
+placement on Denise's 16-pixel word grid vs the DIW border with bitplane DMA
+off -- the Hamazing Hexagon copper-chunky regression class),
+`ddfprobe-agahwstop` (AGA hardwired `$D8` DDF stop under `BEAMCON0` vs
+`HARDDIS` -- the Pacmania AGA regression class),
+`ddfprobe-agaearlystop` (a wide-FMODE DDFSTOP that fires before DDFSTRT:
+lo-res BPL64 DDFSTRT `$38` with DDFSTOP `$D8`, `$0100` (masked to `$00`)
+and `$10` fetches the same six gulps to the hard stop in all three bands,
+with a -48 modulo pinning the word count -- the Aladdin AGA intro
+regression class, issue #1029), `ddfprobe-agaearlystop2` (a wide-FMODE run
+stays stopped after a DDFSTOP rewrite to `$00` behind its `$58` stop, and an
+Alice DDFSTRT `$10` run starts at SHW `$18` and fetches 28 words to the hard
+stop), `ddfprobe-spr7vblank` (an armed `$28`/`$00` DDF pair in vertical blank
+does not take sprite 7's control-word fetch slot, because bitplane DMA only
+runs inside the vertical display window), `ddfprobe-cc`/`-cc3`/`-cc4` (raced
 copper-chunky COLOR00 trains vs bitplane fetch), `ddfprobe-sprbar`/
 `-sprbar2` (manual/DMA sprite serializer positions -- the gen-x masking-bar
 regression), `ddfprobe-sotb`/`-sotb2` (post-WAIT COLOR00 landing against
@@ -704,11 +788,18 @@ scroll-jump regression class; boots the A1200/AGA machine shape,
 FS-UAE-verified band by band, and re-verified against vAmiga 5.0b1's
 `A1200_2MB` AGA setup),
 `ddfprobe-agafold2` (the fold boundary as a function of the DDFSTRT
-phase on the 64-bit fetch: the boundary saturates past the top of the
-tap range instead of wrapping, so the SANITY Roots II AGA
+phase on the 64-bit fetch: a data arrival exactly one gulp past the grid
+leaves every tap on the same reload cell, so the SANITY Roots II AGA
 swirl/kaleidoscope taps render linearly -- the issue #371 regression
 class -- while an on-grid start folds from the pipeline alone;
 FS-UAE-verified band by band),
+`ddfprobe-agafold4` (the wrapped fold boundary: an arrival more than one
+gulp past the grid leaves the taps below `arrival - gulp` one cell later,
+a full gulp right of the others, on 32- and 64-bit lo-res fetches; the
+Turrican 2 AGA constellation, DDFSTRT `$2C` with boundary 8, whose
+scroller steps its bitplane pointer on the tap 8 -> 6 frame -- the issue
+#1024 right-edge scroll glitch class; vAmiga-verified band by band on its
+5.0b1 `A1200_2MB` AGA setup),
 `ddfprobe-agafold3` (the fold below the hardwired DDF start: on Alice a
 DDFSTRT `$10`..`$16` only latches BPHSTART and the run starts at SHW `$18`,
 so the fold takes the `$18` run's phase and every lo-res BPL64 tap renders
@@ -725,7 +816,7 @@ FS-UAE-verified on the equivalent live display constellation),
 DDFSTRT behind the beam before the position it replaces has fired drops the
 whole line -- the blank middle band -- while rewriting it after the flop has
 set leaves the run alone; restarting from the moved comparator instead
-truncates the first fetch unit and desynchronises the planes whose lo-res
+truncates the first fetch unit and desynchronizes the planes whose lo-res
 slot survives it, the Microcosm CD32 status-panel regression class;
 vAmiga-verified on its 5.0b1 `A1200_2MB` AGA setup, which matches the
 render exactly),
@@ -740,10 +831,69 @@ the final encoding to true 35 ns output; cross-checked against vAmigaTS
 `bltprobe-pace` (CPU pacing bars under BLTPRI copy/fill/line blits and a
 nice-mode line blit -- the BLS-fence and blitter slot-cadence regression
 class; the whole-blit fence collapsed the fill/line bars),
+`bltprobe-fillasc` (Copper-started A->D blits of 10x2 words, each followed
+by a Copper blitter-finished WAIT, so every bar is blitter time: ascending
+and descending copies match, and ascending EFE, ascending IFE and
+descending EFE fills are equal and one colour clock per word longer -- the
+fill idle cycle follows IFE/EFE, not DESC; the DESC-gated model drew the
+ascending fills as short as the copies. Same construction as vAmigaTS
+`Agnus/Blitter/bbusy/copbbusy1f`, photographed on an A500+ and an A1200),
+`bltprobe-linezero` (four 88-pixel line blits with a zero texture over a
+cleared plane, each drawing a full bar when DMACONR BZERO stays set and a
+one-word bar when it clears: three X-major lines that never change row,
+with USEC, without USEC and with SING, keep it set as vAmigaTS
+`Agnus/Blitter/line/zero1` shows on an A500; a Y-major line clears it after
+the first texture-counter wrap, as in the One ROM A500 captures),
+`bltprobe-post` (A1200 shape: 256 chip writes from a 68020 under an
+all-channel blit, then the DMACONR polls left until the blit ends, as a
+bar and a binary word, with BLTPRI clear and set -- a posted write is a
+bus request and gets the blitter's three-miss yield, so the BLTPRI-clear
+bar is long; a drain that never takes a yielded cycle stalls the writes
+for the whole blit and collapses it to the BLTPRI-set bar; not
+cross-checked against vAmiga, which has no 68020 bus model),
+`posprobe-v8` (131072 long reads of VPOSR:VHPOSR at a walking phase; the
+count of samples whose line number runs backward, as a bar and a binary
+word -- V8 and V7-V0 are one counter, so the count is the number of frames
+spanned plus the tears of the long read's own two word cycles; a model
+that steps V8 three colour clocks after the low byte adds about ten more
+false steps),
+`posprobe-long` (320 pairs of a word read and a long read of VHPOSR with
+all DMA off; one bar per horizontal distance between the word read's
+sample and the long read's first word -- the first word of a 68000 long
+read is returned by its own word cycle, so the long bar is at distance 4;
+a model that samples both words at the end of the second cycle puts it at
+6; vAmiga-verified),
 `ddfprobe-sprmulti` (DMA sprite vertical reuse and an attached 15-colour
 pair -- the sprite register-FSM class), `regprobe-bytemirror` (CPU byte
 writes latch the mirrored word into COLOR00 -- both byte lanes must render
-the same magenta), `clxprobe` (the CLXDAT collision matrix rendered as
+the same magenta), `regprobe-longwrite` (a 68000 long write to a register
+pair lands each word on its own bus cycle: nine bands of COLOR00 bars,
+each line started from one beam position by a Copper interrupt and a read
+of the horizontal count -- a word write, the first word of a long by
+MOVE.L to `d16(An)` and to an absolute address, from a register and from
+memory, and by MOVEM.L, the second word of a MOVEM.L, the second of
+two word writes, and the high word of a MOVE.L to `-(An)`, which writes
+its low word first; the five first-word bars start under the word write's,
+the second word and the predecrement's high word two colour clocks to the
+right and the second word write six; a model that applies both words of a long after its second cycle
+starts every first-word bar but `move.l Dn,d16(An)`, which the 68000 core
+runs as two word cycles itself, under the second word's; vAmiga 4.4 and 5.0b1 `A500_OCS_1MB` render every
+edge in the same column. The read of the horizontal count is what makes
+vAmiga a reference here: a stopped 68000 polls its interrupt inputs on a
+four-clock grid from STOP entry, which Copperline models from A500
+measurements and vAmiga does not, so without it Copperline's bands start
+at two positions one colour clock apart and vAmiga's at one), `irqprobe-window` (a request left pending in INTREQ
+and unmasked in INTENA for two instructions at a time still reaches its
+level 1 handler: six passes, green where the handler ran from inside the
+window, red where 999 windows passed without it; run on the 68000 OCS
+machine and, as `irqprobe-window-aga`, on the 68EC020, where the window is
+shorter than the recognition delay and only arrives because the IPL pins
+trail the mask write as they trail the unmask), `memprobe-chipmirror` (the first chip DRAM bank answers
+again at $080000, $100000 and $180000 on a 512K-chip machine, checked by a
+write and a read through each image and painted as six green stripes; run
+on OCS and, as `memprobe-chipmirror-ecs`, on the 8372A whose A19 input is
+strapped to A23 -- the class of loaders that size chip RAM by its alias;
+vAmiga 4.4 renders the same six green stripes on both), `clxprobe` (the CLXDAT collision matrix rendered as
 bit cells for two CLXCON programs, including a plane enabled beyond the
 BPU count; its unsatisfied match clears both PF-PF bit 0 and odd
 sprite-playfield bit 1), `audprobe-en` (the AUD0 interrupt cadence as a
@@ -752,6 +902,16 @@ disable-re-enable punch / disable / cold-restart sequence -- the issue #74
 deferred AUDxEN-disable class, which the Paula HRM rework regressed once;
 the punch's gap-and-phase signature and the seamless handoff from DMA
 cycle interrupts to the free-running IRQ-mode tick are both pinned), and
+`agafine-scroll` (AGA: eight bands with BPLCON1 H1/H0 and H5-H2 values
+stepping a lo-res bar by 0, 1, 2, 3, 4, 5, 11 and 20 samples of 35 ns, and
+sprite 0 re-armed per band with SPRxCTL bits 4 and 3 for offsets of 0 to 3
+samples -- Lisa's sub-pixel scroll and sprite position; odd steps show as
+half-bright columns on the 70 ns canvas; no reference emulator models
+either, see the probe header),
+`sprprobe-armline` (sprite DMA never enabled; three sprites armed once by
+the CPU with control words for an empty, a sixteen-line and an inverted
+vertical window -- Denise has no vertical comparator, so all three are
+full-height bars; vAmiga-verified),
 `sprprobe-latch` (sprite DMA fetches land in the Denise display latches:
 bars armed manually with SPREN off, a DMA phase whose terminator CTL
 fetch disarms every channel and overwrites SPR0's data words, then SPREN
@@ -765,7 +925,31 @@ fetched line vanishes -- including when a later same-line SPRxPOS write
 repositions it -- while a CTL write past HSTART leaves the bar intact; the
 interventions write the channel's own control words, so the disarm is the
 only variable. The Hybris status-panel stray-dash class, issue #278;
-vAmiga-verified byte-for-byte), and
+vAmiga-verified byte-for-byte),
+`sprprobe-diwcarry` (sprites clip by the horizontal DIW flip-flop, not
+the DIWSTRT..DIWSTOP range: a manual sprite bar left of DIWSTRT H $C8
+shows over the white playfield while DIWSTOP H $1E8, past the counter's
+$1C7 wrap, holds the window open across lines, and turns to red border
+from the line where the Copper writes a reachable DIWSTOP H $1C1; a
+second bar inside the window stays throughout. Issue #1037;
+vAmiga-verified on OCS and ECS),
+`sprprobe-diwvblank` (the horizontal DIW flip-flop enters the display in
+the state the lines above it leave: each frame starts with a reachable
+DIWSTRT H $C8 / DIWSTOP H $1C1, so the flip-flop clears at the end of
+every line, and at v=$10 the Copper moves both edges out of the counter's
+reach (H $01 / $1E8). The window stays closed, playfield and both sprite
+bars red border, until a DIWSTRT H $C8 write at v=$90 reopens it and the
+unreachable stop carries it open from the next line. vAmiga-verified on
+OCS, ECS and A500+),
+`sprprobe-vblankline` (the vertical-blank reset line, PAL $19, fetches
+each channel's first control words but is still blank for the sprite
+vertical comparators: a SPR0 pair with VSTART $19 fetches no data and
+parks on its next pair until its VSTOP $60, which loads the pair that
+draws a red block at v=$80..$BF; a green SPR2 bar from VSTART $1A, the
+first displayable line, runs to v=$EF; and Copper writes of SPR4CTL and
+SPR4POS naming line $19, made on that line, start nothing, so no cyan
+appears. The A.S.S. circles-part bar, issue #1059; vAmiga-verified on
+OCS and ECS), and
 `sprprobe-dpfpri` (dual-playfield sprite priority: four sprite bars, one
 per pair, cross a playfield whose 4-px columns cycle background / PF1-only
 / PF2-only / both-opaque while the Copper steps BPLCON2 through seven
@@ -783,6 +967,16 @@ the frame's last raster line, which forces a reset, so the next frame's
 top starts closed. The Kang Fu CD32 screen-split class; the probe caught
 Copperline carrying the flop across the vertical blank and lighting the
 whole top of the frame. vAmiga-verified byte-for-byte), and
+`vdiwprobe-lace` (the same flop across interlaced fields: the frame's last
+line that forces the reset follows the field, so an interlaced short field
+resets on its own last line, 311, one before the long field's 312. A window
+stopping on line 312, which only the long field reaches, then opens at its
+DIWSTRT in both fields; COLOR01 is red above DIWSTRT, so only a window
+carried open from the short field into the long field's top shows red. The
+Video Toaster 4.2 switcher class, whose NTSC screen stops on line 262 and
+was woven with its fields swapped while the short field's window carried
+over. vAmiga resets on the fixed line only and is not a valid reference
+here; see the probe header), and
 `vdiwprobe-empty` (a whole-frame empty window, `DIWSTRT.V == DIWSTOP.V` on
 line 301 via `DIWHIGH`, never opens: bitplanes are blanked throughout the frame
 while `BRDRSPRT` sprites remain visible, verifying against *Nexus 7* transitions;
@@ -811,6 +1005,38 @@ the banked palette through the BPLCON3 PF2OF offset (code 6, entry 73),
 and sprite priority runs the sprprobe-dpfpri band table on AGA with
 in-range codes only, since Lisa's out-of-range colour behaviour
 deliberately diverges from vAmiga; vAmiga-5-verified exact), and
+`dpfprobe-bplam` gives PF2 colour 1 a green control band (entry 9).
+With BPLAM = $04 the lower band is red (entry 13). Resolving priority
+after XOR instead produces blue (PF1 entry 2).
+
+`hamprobe-aga6` compares an AGA HAM6 base colour of $123456 and a blue
+modify with two indexed reference bands. Copperline matches the
+$123456/$1234AA reference. vAmiga agrees on the base and held components
+and produces $A0 for the modified blue. The second reference band shows
+that difference directly. [Minimig](https://github.com/MiSTer-devel/Minimig-AGA_MiSTer/blob/575b8e72d96ed9ecad51006d34b3a4483e61d439/rtl/denise_hamgenerator.v)
+and [WinUAE](https://github.com/tonioni/WinUAE/blob/ee784914c8d61bb503d137e358b22fcc4758a294/drawing.cpp#L4415-L4424)
+both replicate the modified nibble. The final two HAM bands set BPLAM to
+$40 and $04. All three HAM bands should match the first indexed pair.
+The $40 band tests the 16-entry HAM6 base palette. The $04 band selects
+the same base colour from entry 5 and tests that blue still comes from
+the raw planes. The masked bands follow [WinUAE's explicit HAM XOR fix](https://github.com/tonioni/WinUAE/commit/13d09ad85c0d029c52122c6378baf82ce75e0b26).
+Minimig instead uses all eight masked address bits for a base colour and
+the masked data nibble for a modify.
+
+`bltprobe-final-d` polls the last destination word across 32 blit widths
+on a PAL A1200 with seven bitplanes active and BLTPRI clear. Each row
+group shows the number of reads before the word changed, in binary.
+The golden tracks Copperline's bus scheduling. The board wiring and the
+slot-level unit test establish the final write's priority. vAmiga's AGA
+profile lacks the 68020 bus timing needed to compare these counts.
+
+`serprobe-zero` displays Paula's TSRE at two times after each write.
+The upper band stays red for a framed NUL ($0100). The lower band stays
+green for an empty transmit buffer ($0000). A headless vAmiga 5 capture
+using its A500 profile and
+[vAmiga's transmit-buffer logic](https://github.com/dirkwhoffmann/vAmiga/blob/8ee181c8a4ac420f04402c82de20977b312027c5/Core/Components/Paula/UART/UART.cpp#L104-L140)
+agree on both bands.
+
 `hamprobe-ham8` (HAM8's control bits are the two LOWEST planes and a
 modify replaces a component's top six bits while holding the low two from
 the previous pixel: a set-op sweep through both palette banks, R/G/B
@@ -839,7 +1065,13 @@ vAmiga-verified band colours, border span per the DIW-edge photos), and
 address exactly as on a write: each frame the CPU rewrites COP1LC and
 strobes with `tst.w COPJMP1`, so the stripe must render from the flipped
 list (green), not the vblank-restart list (red) -- the Sleepwalker CD32
-double-buffer flip class; vAmiga-verified), and
+double-buffer flip class; vAmiga-verified),
+`copprobe-clrjmp` (`clr.w COPJMP1` strobes twice, on the read and on the
+write cycle; two lists that begin by pointing COP1LC at a second list are
+strobed that way at both strobe parities, and the Copper's bus-request
+cycle after a CPU strobe makes the second strobe restart the list (green)
+before its COP1LC MOVE lands -- a Copper that fetches at once jumps to
+the second list (red); vAmiga-verified), and
 `sprprobe-banks` (BPLCON4 sprite palette banks: seven sprite bars --
 six unattached, one attached pair -- under four BPLCON4 bands whose
 hue-coded banks show even sprites reading the ESPRM high nibble, odd
@@ -853,7 +1085,19 @@ length by one, and marker columns lock only while the $E2 cycle stays
 fetchable -- it stalls the CPU and blitter, never a Copper fetch. Losing
 $E2 flips the $A5 zone into a staircase and steepens the rest -- the
 Nexus 7 plasma-zoom streak class; vAmiga is NOT a valid reference here,
-see the probe header).
+see the probe header), and
+`copprobe-wait255` (the Copper compares eight vertical bits: `WAIT $FF07`
+then `WAIT $0801` is evaluated on line 255, where `$FF >= $08`, and turns
+the background red part way along line 255, while `WAIT $FFDF` then
+`WAIT $1001` is evaluated after the wrap and turns it green on line $110;
+a model that holds the first form until the low byte wraps starts red on
+line $108 and never reaches green; vAmiga-verified band lines), and
+`copprobe-wait255mask` (the WAIT comparator orders masked values:
+`WAIT $FFDF,$FFD6` on line 255 releases at h=$D6, because that position
+keeps every HE bit although the last position $E2 masks to only $C2, and
+turns the background red from there to the bottom; a model that judges
+the WAIT unreachable halts the Copper and leaves it dark -- the A600
+dealer demo black-parts class; vAmiga-verified red start column and line).
 Excluded by design: `ddfprobe-cc5`/`-cc6` sit on deliberate
 race boundaries and would flip on any unrelated timing change, and
 `ddfprobe-cc7` replays a chip-RAM dump of a running demo that is not
@@ -905,3 +1149,85 @@ The render also depends on the JIT's memory mapping: ROM runs through a
 direct region and is kept out of the cache models, which places the
 bootstrap's markers a few pixels differently than caching ROM would.
 Batching idle chipset spans must leave the render byte-identical.
+
+
+`buster-z3-dma` boots an A4000 with the A4091 as its first Zorro III board.
+It starts a 4 KiB SCRIPTS memory move between chip RAM buffers. The CPU
+checks the head while the tail is still clear, waits for the SCRIPTS interrupt
+and checks every longword. The settled green frame requires all three checks.
+The card then repeats the transfer while the CPU spins. The
+`a4000_replays_ongoing_z3_dma` regression saves this workload at seven
+emulated seconds and compares the full machine and display one second
+later after restoring the save. The run uses the bundled AROS ROM and an empty SCSI bus.
+
+
+## Gary, Ramsey and Lisa board probes
+
+From this directory run `./build.sh gary-overlay`, `./build.sh gary-decode`,
+`./build.sh gary-lanes`, `./build.sh fatgary-ramsey`, `./build.sh ramsey-cycles`,
+`./build.sh fatgary-romcycle`, `./build.sh busprobe-reglong` or
+`./build.sh lisa-scanblank` to produce a bootable ADF. Cold boot the matching machine from the disk. Each probe takes
+over and stays on its result until reset.
+
+| Probe | Board | Expected observation |
+|---|---|---|
+| `gary-overlay` | A500 with at least 128 KiB of RAM at `$C00000` | Green if all four ROM aliases compare equal and a write during OVL preserves underlying RAM. The test runs from trapdoor RAM. |
+| `gary-decode` | A500 or A2000 (Gary), A600 or A1200 (Gayle) | Eight bands, green where a device answered and blue where none did: CIA-A at `$A0E301`, CIA-B at `$A0D200`, both CIAs from one word at `$BFC300`, CIA-A at `$BFF301`, the register bank at `$DFF200`, and the ROM at `$E00000`, `$A80000` and `$B00000`. Gary with a 512 KiB Kickstart: bands 1, 2, 3, 5 and 6 green. Gayle: bands 5, 6, 7 and 8 green. A 1 MiB ROM set answers at `$E00000` with its own second part, so band 6 is blue there, as in the CI goldens (`gary-decode`, `gayle-decode`). vAmiga 4.4 with Kickstart 1.3 draws the Gary pattern. |
+| `gary-lanes` | A500, A1000, A2000 or CDTV (Gary) | Five bands, green where the behaviour was seen: a long read at `$A0C300` returns both chips' DDRB twice (two word cycles), a long write there leaves its second word in them, the even byte of `$A0E300` does not follow CIA-A's DDRB while the odd byte reads it, the odd byte of `$A0D300` does not follow CIA-B's while the even byte reads it, and 1024 byte reads of `$BFF301` (neither chip selected) take as many E clocks as reads of `$BFE301` and more than reads of the unmapped `$9FF301`. Gary: all green. Gayle and Fat Gary: all blue. vAmiga 4.4 with Kickstart 1.3 draws all five green. |
+| `fatgary-ramsey` | A3000 or A4000 | Green after checking custom mirrors, blocking then delivering a pending level-one interrupt through Fat Gary (at the documented `$DF809A`, then at other offsets of its four pages), and changing then restoring Ramsey's refresh rate. Red indicates an incomplete or failed check; yellow means the interrupt latch answered at `$09A` only. |
+| `ramsey-cycles` | A3000 or A4000 with motherboard fast RAM | Four bands whose heights are the lines 3000 double reads of motherboard RAM take in standard mode (white), page mode within one row (green), page mode alternating rows (yellow) and Ramsey-07 skip mode (pink). Green is the shortest and yellow the tallest; on a Ramsey-04 pink equals white. |
+| `fatgary-romcycle` | A3000 or A4000 with motherboard fast RAM | Four bands whose heights are the lines 1800 double reads take: motherboard RAM longwords (white), ROM longwords (green), ROM words (yellow) and ROM longwords at an odd word address (pink). Green and yellow are equal: one ROM cycle delivers a longword. Pink less green is two ROM cycles a pass: 16 clocks with the A3000's jumpers at 8 clocks, 12 with the A4000's at 6. Moving J151 or J152 changes the green, yellow and pink bands. CI goldens `fatgary-romcycle` (A4000) and `fatgary-romcycle-a3000`. |
+| `busprobe-reglong` | A1200, A4000 or CD32 | Four bands whose heights are the lines 1000 passes of a loop take: a long read of chip RAM (white), a word read of INTENAR (green), a long read of INTENAR (yellow) and a long write to FMODE (pink). The registers are a 16-bit port: the yellow band is taller than the green one by a whole register read cycle a pass, and the long write takes two cycles where chip RAM would take one. |
+| `lisa-scanblank` | A1200 or A4000 with Lisa and Alice | Blue field with a two-sample black slit at colour clock `$60`. Red sprite stripes are two beam lines tall, green stripes one. Both start on an odd line. |
+
+The register timing tests in `src/ramsey.rs` and `src/cpu.rs` count
+individual motherboard clocks. The boot disk checks guest-visible
+readback and interrupt delivery. The reference PNGs are Copperline captures. The A500 overlay probe is red
+on vAmiga 5 with Kickstart 1.3. Its `Memory::updateCpuMemSrcTable` overlays
+eight 64 KiB banks. Copperline follows the 2 MiB select decoded by the
+[Gary replacement](https://github.com/nonarkitten/amiga_replacement_project/blob/143ad5f1b5acae093ea66186e832a8ab4fb1bc0f/gary/Gary.v#L98-L105).
+
+## Denise and Lisa register probes
+
+`./build.sh ecsblank-pin`, `ehbprobe-kill`, `gateprobe-brdrblnk`,
+`diwhigh-fine`, `hamprobe-shres6` and `shresprobe-pair` build six display
+probes for behaviour that differs by Denise generation. All six are golden
+renders in `tests/probe_golden.rs`; `ecsblank-pin`, `ehbprobe-kill`,
+`gateprobe-brdrblnk` and `shresprobe-pair` boot twice, on two Denise
+revisions beside the same Agnus.
+
+| Probe | Machine | Expected observation |
+|---|---|---|
+| `ecsblank-pin` | ECS Agnus with an ECS Denise (A500+, A600, A3000) | Yellow ruler on dark blue with a black slit 16 lo-res pixels wide at colour clocks `$60`-`$67`, through the borders too. BPLCON3.EXTBLKEN is written before BPLCON0.ECSENA is set and must still take effect. |
+| `ecsblank-pin` | ECS Agnus with an OCS Denise (late A500, A2000) | The same ruler with no slit: BEAMCON0.BLANKEN alone does not reach the picture. |
+| `ehbprobe-kill` | Any OCS Denise | Grey and orange bars, the right half of the line at half intensity: the 8362 has no KILLEHB and stays extra-half-brite. |
+| `ehbprobe-kill` | ECS Agnus with an ECS Denise | Both halves alike: KILLEHB turns extra-half-brite off, without ECSENA. |
+| `gateprobe-brdrblnk` | ECS Agnus with an ECS Denise | BRDRBLNK black border; one-plane yellow bars. DDFSTRT `$50` lines are black up to the first data pixel at `$B1` (not grey from DIWSTRT `$81`) and grey after the data to DIWSTOP. Plane-less lines with BRDRBLNK are black edge to edge; a plane-less Copper ruler with BRDRBLNK written at stripe 20 and cleared at stripe 32 is black between exactly those stripes. On the late-DDF sprite band the magenta sprite (wholly between DIWSTRT and the data) is hidden and the green one shows only from `$B1`; both show in full on the standard-DDF band; neither shows on plane-less lines. |
+| `gateprobe-brdrblnk` | ECS Agnus with an OCS Denise | No BRDRBLNK: border and gated stretches are all COLOR00 grey and the rulers show in full, but the sprite gate is the same as on the ECS Denise. |
+| `shresprobe-pair` | ECS Agnus with an ECS Denise | Seventeen flat bands on black. Bands 0-15 are COLOR00 to COLOR15 in order: red steps 0, 5, A, F every band and green steps every four bands. Band 16 is flat mid grey. ECS Denise pairs super-hires pixels across each lo-res-wide group into one register and splits its nibbles over the pair (band 16's COLOR05 $C3C shows as $F0F and $0F0). |
+| `shresprobe-pair` | ECS Agnus with an OCS Denise | Red only, no green: each pixel looks its own register up (COLOR k&3 beside COLOR k>>2), and band 16 is dark red COLOR01. |
+| `diwhigh-fine` | A1200 or A4000 | Yellow field on dark blue in twelve 16-line bands from line `$40`. In the first four the left edge steps right one 35 ns column per band, in the next four the right edge does, in the last four both do. The harness checks every step. |
+| `hamprobe-shres6` | A1200 or A4000 | Four 64-line bands: red, green and blue ramps in twenty steps (0 to 15, then 0 to 3), and a band where the three components change in turn and hold between changes. A black picture means HAM was left off in super-hires. |
+
+The expected results come from the Commodore 8373 Denise and 391227 Lisa
+specifications in the
+[Amiga Replacement Project](https://github.com/nonarkitten/amiga_replacement_project/tree/143ad5f1b5acae093ea66186e832a8ab4fb1bc0f)
+and from WinUAE's Denise model (`check_vidsyncs`, `setbplmode`,
+`calchdiw`). The reference PNGs are Copperline captures, compared with
+vAmiga where it models the behaviour (`tools/vamiga-ref.sh`,
+`tools/vamiga-aga-compare.py`):
+
+| golden | vAmiga |
+|---|---|
+| `hamprobe-shres6` | exact against 5.0b1 `A1200_2MB` (0 / 202628) |
+| `ehbprobe-kill` | exact against 4.4 `A500_OCS_1MB` |
+| `ecsblank-pin-ocs-denise` | exact against 4.4 `A500_ECS_1MB` |
+| `ehbprobe-kill-ecs-denise` | not a reference: 4.4 keeps extra-half-brite on `A500_PLUS_1MB`, it has no KILLEHB |
+| `ecsblank-pin` | not a reference: 4.4 draws no slit on `A500_PLUS_1MB`, it has no EXTBLKEN |
+| `diwhigh-fine` | not comparable: vAmiga has no native 35 ns AGA frame |
+| `gateprobe-brdrblnk`, `gateprobe-brdrblnk-ocs-denise` | not a reference in 5.1: the BPL1DAT display gate and mid-line BRDRBLNK are in vAmiga's upstream master, after 5.1. The hardware evidence is the vAmigaTS `brdrblnk2`, `AGADDF` and `diwclip` photographs |
+| `shresprobe-pair` | not cross-checked: vAmiga implements the pairing after 5.1 (`PixelEngine::colorizeShres`); the rule is from the vAmigaTS `Denise/Modes/shres` A500+ photographs |
+| `shresprobe-pair-ocs-denise` | not a reference: what an 8362 does with BPLCON0 bit 6 is unmeasured; the render pins Copperline's unchanged per-pixel path |
+
+`diwhigh-fine` uses programmable PAL totals, as `lisa-scanblank` does, so
+the frame keeps its 35 ns columns.

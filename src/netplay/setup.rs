@@ -93,6 +93,10 @@ pub(super) fn prepare_sources(cfg: &mut Config) -> Result<()> {
     // session-only clock on both machines.
     prepared.battmem_path = None;
     prepared.cd32_nvram_path = None;
+    prepared.cdtv_bookmark_path = None;
+    // A tape cartridge is a writable host file or directory: not something
+    // two machines can share, so a netplay machine has no tape drives.
+    prepared.scsi.tapes = Default::default();
     super::validate_config(&prepared)?;
     *cfg = prepared;
     Ok(())
@@ -173,6 +177,12 @@ impl Hardware {
                     }
                     .into(),
                 ),
+                buster_revision: match cfg.buster {
+                    crate::buster::Revision::Rev7 => Some(7),
+                    crate::buster::Revision::Rev9 => Some(9),
+                    crate::buster::Revision::Rev11 => Some(11),
+                    _ => None,
+                },
                 rom_scsi_device_disable: Some(cfg.rom_scsi_device_disable),
             },
             chipset: RawChipset {
@@ -247,6 +257,13 @@ impl Hardware {
                 && self.audio.stem_granularity.is_none(),
             "remote audio output settings are forbidden"
         );
+        // A drive sample set is a set name or a host path, and each peer
+        // plays its own (`capture` never sends one), so a remote value
+        // could only make this peer open files of the host's choosing.
+        ensure!(
+            self.audio.floppy_sounds_set.is_none(),
+            "remote drive sample set is forbidden"
+        );
         ensure!(
             self.boards.len() <= 16
                 && self
@@ -316,6 +333,7 @@ impl Hardware {
         cfg.floppy_connected = self.connected;
         cfg.battmem_path = None;
         cfg.cd32_nvram_path = None;
+        cfg.cdtv_bookmark_path = None;
         cfg.zorro_boards = self.boards.clone();
         let ram = [
             cfg.chip_ram_bytes,
@@ -759,8 +777,8 @@ mod tests {
     #[test]
     fn hardware_profiles_round_trip_without_host_paths() -> Result<()> {
         for profile in [
-            "A500", "A500OCS", "A500Plus", "A600", "A1200", "A3000", "A4000", "CDTV", "CD32",
-            "A1000",
+            "A500", "A500OCS", "A500Plus", "A2000", "A600", "A1200", "A3000", "A4000", "CDTV",
+            "CD32", "A1000",
         ] {
             let mut raw = RawConfig::default();
             raw.machine.profile = Some(profile.into());
@@ -778,6 +796,7 @@ mod tests {
             assert_eq!(restored.agnus_revision, cfg.agnus_revision);
             assert_eq!(restored.port_devices, cfg.port_devices);
             assert!(restored.battmem_path.is_none() && restored.cd32_nvram_path.is_none());
+            assert!(restored.cdtv_bookmark_path.is_none());
         }
         Ok(())
     }
@@ -839,6 +858,12 @@ mod tests {
         hw.audio.output_device = Some("remote choice".into());
         assert!(hw.config().is_err());
         hw.audio.output_device = None;
+        for set in ["/etc/passwd", "A500Real", ""] {
+            hw.audio.floppy_sounds_set = Some(set.into());
+            assert!(hw.config().is_err(), "remote sample set {set:?}");
+        }
+        hw.audio.floppy_sounds_set = None;
+        assert!(hw.config().is_ok());
         hw.cpu.jit = Some(true);
         assert!(hw.config().is_err());
         hw.cpu.jit = Some(false);

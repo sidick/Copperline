@@ -13,6 +13,7 @@ pub(crate) fn test_rom_with_interrupt_vectors() -> Vec<u8> {
     rom
 }
 
+use crate::chipset::dma_ram::{DmaRam, DmaRamMut, DRAM_BANK_BYTES};
 use crate::zorro::ZorroChain;
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -212,28 +213,35 @@ pub fn normalize_a1000_boot_rom(rom: Vec<u8>) -> Result<Vec<u8>> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Memory {
+    #[serde(with = "crate::bytes_serde")]
     pub chip_ram: Vec<u8>,
+    #[serde(with = "crate::bytes_serde")]
     pub slow_ram: Vec<u8>,
     /// Ramsey-controlled motherboard fast RAM (A3000/A4000): 32-bit local
     /// RAM off the chip bus, ending at [`MB_RAM_TOP`] and growing downward.
     /// Empty on machines without a Ramsey; fitted via [`Memory::fit_mb_ram`].
+    #[serde(with = "crate::bytes_serde")]
     pub mb_ram: Vec<u8>,
     /// CPU-slot (accelerator) fast RAM: 32-bit local RAM in the big-box
     /// coprocessor-slot space, starting at [`ACCEL_RAM_BASE`] and growing
     /// upward. Empty when no accelerator RAM is fitted; fitted via
     /// [`Memory::fit_accel_ram`].
+    #[serde(with = "crate::bytes_serde")]
     pub accel_ram: Vec<u8>,
+    #[serde(with = "crate::bytes_serde")]
     pub rom: Vec<u8>,
     pub overlay: bool,
     /// Zorro expansion boards (autoconfig chain plus their RAM windows).
     pub zorro: ZorroChain,
     /// Extended ROM image (CD32 at $E00000, CDTV at $F00000); empty when
     /// no extended ROM is fitted.
+    #[serde(with = "crate::bytes_serde")]
     pub extended_rom: Vec<u8>,
     pub extended_rom_base: u64,
     /// Amiga 1000 WCS / WOM at $FC0000 (256 KiB writable control store the
     /// boot ROM loads Kickstart into). Empty on every other machine, which is
     /// how the address decode tells an A1000 apart.
+    #[serde(with = "crate::bytes_serde")]
     pub wcs: Vec<u8>,
     /// A1000 WCS write-protect latch. A 68000 RESET clears it (WCS writable,
     /// boot ROM mapped at $F80000); a CPU write anywhere in $F80000-$FBFFFF
@@ -299,6 +307,35 @@ impl Memory {
         rom[4..8].copy_from_slice(&0x00F8_0010u32.to_be_bytes()); // initial PC
         rom[0x10..0x12].copy_from_slice(&0x60FEu16.to_be_bytes()); // bra.s self
         Self::with_rom(rom, chip_ram_bytes, slow_ram_bytes, zorro, Vec::new())
+    }
+
+    /// The memory a chip-bus DMA address reaches. With `second_bank` set
+    /// (an 8372A board strapped for 512 KiB of chip RAM, see
+    /// [`crate::chipset::dma_ram`]) Agnus's second DRAM bank is the trapdoor
+    /// RAM the CPU sees at $C00000; `floating` is what a DMA read of an
+    /// unfitted part of that bank returns. Reads through it have no side
+    /// effects.
+    pub fn dma_ram(&self, second_bank: bool, floating: u16) -> DmaRam<'_> {
+        let bank_len = self.slow_ram.len().min(DRAM_BANK_BYTES);
+        let bank = second_bank.then(|| &self.slow_ram[..bank_len]);
+        DmaRam::new(&self.chip_ram, bank, floating)
+    }
+
+    /// Mutable form of [`Self::dma_ram`], for channels that move words over
+    /// the chip data bus: `bus` is that bus's latch, which takes every word
+    /// they drive and which an undriven read floats to.
+    pub fn dma_ram_mut<'a>(
+        &'a mut self,
+        second_bank: bool,
+        bus: &'a std::cell::Cell<u16>,
+    ) -> DmaRamMut<'a> {
+        let bank_len = self.slow_ram.len().min(DRAM_BANK_BYTES);
+        let bank = if second_bank {
+            Some(&mut self.slow_ram[..bank_len])
+        } else {
+            None
+        };
+        DmaRamMut::new(&mut self.chip_ram, bank, bus)
     }
 
     fn with_rom(

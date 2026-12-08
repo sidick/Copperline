@@ -11,6 +11,8 @@ use super::*;
 pub(super) struct SpriteLine {
     pub(super) hstart: i32,
     pub(super) hsub_70ns: bool,
+    /// AGA: SPRxCTL bit 3, a further 35 ns of horizontal position.
+    pub(super) hsub_35ns: bool,
     pub(super) beam_y: i32,
     pub(super) data: u16,
     pub(super) datb: u16,
@@ -63,7 +65,9 @@ impl<'a> SpriteLineSampler<'a> {
         let mut bit_stops_subpixels = [0i32; SPRITE_LINE_MAX_BITS + 1];
         let mut bit_values = [0u8; SPRITE_LINE_MAX_BITS];
         let mut bit_count = 0usize;
-        let mut subpixel_cursor = base_x * 2;
+        // SPRxCTL's 35 ns bit (Lisa) moves the whole serializer by one
+        // sample, below the framebuffer pitch.
+        let mut subpixel_cursor = base_x * 2 + i32::from(line.hsub_35ns);
         bit_stops_subpixels[0] = subpixel_cursor;
 
         for w in 0..line.width_words() {
@@ -92,21 +96,35 @@ impl<'a> SpriteLineSampler<'a> {
         }
     }
 
+    /// The span of 35 ns samples this line may paint. A line's clip span
+    /// is where its serializer runs between two of the sprite's reloads,
+    /// so it carries the sprite's own 35 ns offset: when a sprite is
+    /// repositioned along a line, each segment ends in the sample where
+    /// the next one starts, and no half pixel falls between them.
+    fn clip_subpixels(&self) -> (i32, i32) {
+        let offset = i32::from(self.line.hsub_35ns);
+        (
+            self.line.x_start as i32 * 2 + offset,
+            self.line.x_stop as i32 * 2 + offset,
+        )
+    }
+
     pub(super) fn framebuffer_range(&self) -> Option<(i32, i32)> {
+        let (clip_start, clip_stop) = self.clip_subpixels();
         let start = self.bit_stops_subpixels[0]
+            .max(clip_start)
             .div_euclid(2)
-            .max(self.line.x_start as i32)
             .max(0);
-        let stop = (self.bit_stops_subpixels[self.bit_count] + 1)
+        let stop = (self.bit_stops_subpixels[self.bit_count].min(clip_stop) + 1)
             .div_euclid(2)
-            .min(self.line.x_stop as i32)
             .min(FB_WIDTH as i32);
         (start < stop).then_some((start, stop))
     }
 
     pub(super) fn subpixel_bits_at(&self, subpixel: i32) -> u8 {
-        if subpixel < self.line.x_start as i32 * 2
-            || subpixel >= self.line.x_stop as i32 * 2
+        let (clip_start, clip_stop) = self.clip_subpixels();
+        if subpixel < clip_start
+            || subpixel >= clip_stop
             || subpixel < self.bit_stops_subpixels[0]
             || subpixel >= self.bit_stops_subpixels[self.bit_count]
         {
@@ -158,6 +176,66 @@ pub(super) struct SpriteClip {
     pub(super) y_stop: usize,
 }
 
+/// Denise's display gate for normal sprites, per framebuffer row: the
+/// horizontal DIW flip-flop AND the line's first BPL1DAT load (see
+/// [`sprite_pixel_inside_display_window`]).
+#[derive(Clone, Copy)]
+pub(super) struct SpriteDisplayGate<'a> {
+    /// Column of each row's first BPL1DAT load; `None` is a line with no
+    /// load, border across its width. A row past the table is enabled from
+    /// the line start (see [`sprite_display_enable_x_for_y`]).
+    pub(super) display_enable_x_by_y: &'a [Option<usize>],
+    /// The horizontal window flip-flop's open runs, one entry per rendered
+    /// row (see [`compute_h_window_rows`]).
+    pub(super) h_window_rows: &'a [HWindowRow],
+}
+
+impl SpriteDisplayGate<'_> {
+    pub(super) fn display_enable_x(&self, y: usize) -> Option<usize> {
+        sprite_display_enable_x_for_y(self.display_enable_x_by_y, y)
+    }
+
+    /// Whether Denise shows a normal sprite pixel at framebuffer (x, y).
+    pub(super) fn open_at(&self, control: ControlState, y: usize, x: usize) -> bool {
+        sprite_pixel_inside_display_window(
+            control,
+            &self.h_window_rows[y],
+            x,
+            self.display_enable_x(y),
+        )
+    }
+
+    /// [`Self::open_at`] for each 35 ns half of column x. A Lisa DIWHIGH
+    /// H0 edge falls inside a column; on a 35 ns canvas the half on the
+    /// closed side of it shows no sprite sample, on every row, whether
+    /// bitplane DMA or a manual BPL1DAT write opened the line.
+    pub(super) fn open_halves(&self, control: ControlState, y: usize, x: usize) -> [bool; 2] {
+        if !self.open_at(control, y, x) {
+            return [false; 2];
+        }
+        let closed_halves = &self.h_window_rows[y].closed_halves;
+        if control.border_sprite_enabled() || closed_halves.is_empty() {
+            return [true; 2];
+        }
+        [
+            !closed_halves.contains(&(x * 2)),
+            !closed_halves.contains(&(x * 2 + 1)),
+        ]
+    }
+
+    /// Whether the collision detector sees a normal sprite pixel at
+    /// framebuffer (x, y). This keeps the DIWSTRT..DIWSTOP register range
+    /// that the bus-side live detector clips to
+    /// (`live_sprite_pixel_inside_display_window` in bus.rs), so CLXDAT
+    /// reads the same whichever path presents the frame.
+    // TODO: Model the horizontal window flip-flop in the live collision
+    // detector and gate collisions with it here too: a sprite shown left of
+    // DIWSTRT under a carried-open window does not yet collide.
+    pub(super) fn collision_open_at(&self, control: ControlState, y: usize, x: usize) -> bool {
+        sprite_pixel_inside_register_window(control, x, self.display_enable_x(y))
+    }
+}
+
 // Scaffolding for the renderer's sprite unit-test helpers. Sprite DMA is now
 // sourced from captured DMA lines (see bus.rs), so the renderer no longer reads
 // pointer-refresh state; the helpers keep this shape only to drive tests.
@@ -183,6 +261,9 @@ pub(super) struct BeamSpriteState {
     /// of the wide holding register, so a manual wide sprite repeats its
     /// 16-pixel pattern across the 32/64-pixel window (WinUAE model).
     pub(super) aga: bool,
+    /// The sprite vertical comparators are ten bits wide (ECS Agnus,
+    /// Alice): SPRxCTL SV9/EV9 count in the control words' vertical window.
+    pub(super) sprite_v9: bool,
     pub(super) bplcon0: u16,
     pub(super) fmode: u16,
     /// Sprites reused with DMA off (SPREN cleared mid-frame): the bus
@@ -194,6 +275,10 @@ pub(super) struct BeamSpriteState {
     /// DMA has already made the channel active; once SPREN is off, the DMA
     /// descriptor's later VSTOP no longer clears that latched display data.
     pub(super) held: [Option<HeldSpriteLine>; 8],
+    /// The registers came from the hardware-true latch view: sprite DMA is
+    /// idle this frame, so they are exactly what Denise holds and an armed
+    /// sprite serializes on every line (Denise has no vertical comparator).
+    pub(super) hardware_latch: bool,
 }
 
 impl BeamSpriteState {
@@ -232,6 +317,7 @@ impl BeamSpriteState {
                     held.vstop,
                     held.line.hstart,
                     held.line.hsub_70ns,
+                    held.line.hsub_35ns,
                     held.line.attached,
                 );
                 sprpos[i] = pos;
@@ -247,9 +333,11 @@ impl BeamSpriteState {
             spr_armed,
             direct_data_armed: [false; 8],
             aga: matches!(state.agnus_revision, AgnusRevision::AgaAlice),
+            sprite_v9: state.agnus_revision.sprite_v9(),
             bplcon0: state.bplcon0,
             fmode: state.fmode,
             held: *held,
+            hardware_latch: use_hardware_latch,
         }
     }
 
@@ -309,7 +397,9 @@ impl BeamSpriteState {
         let held = self.held[sprite];
         let hstart = crate::bus::sprite_hstart_for_fmode(sprite_hstart(pos, ctl), self.fmode);
         let hsub_70ns = sprite_hsub_70ns(ctl);
-        let base_x = sprite_nominal_base_framebuffer_x(pos, ctl, self.bplcon0, self.fmode);
+        let hsub_35ns = self.aga && sprite_hsub_35ns(ctl);
+        let base_x =
+            sprite_nominal_base_framebuffer_x(pos, ctl, self.bplcon0, self.fmode, self.aga);
         // A held sprite was already active when SPREN was cleared. With no
         // sprite DMA slot running, the DMA descriptor's stop comparator cannot
         // retire the latched data; later SPRxPOS writes simply reposition it.
@@ -317,6 +407,7 @@ impl BeamSpriteState {
             return Some(SpriteLine {
                 hstart,
                 hsub_70ns,
+                hsub_35ns,
                 beam_y,
                 data: held.line.data,
                 datb: held.line.datb,
@@ -335,9 +426,12 @@ impl BeamSpriteState {
         if x_start as i32 > base_x {
             return None;
         }
-        if !self.direct_data_armed[sprite] {
-            let vstart = sprite_vstart(pos, ctl);
-            let vstop = sprite_vstop(ctl);
+        // The write-shadow view does not carry what sprite DMA did to the
+        // latch, so a latch seeded there is kept to the control words'
+        // vertical window. The hardware-true view needs no such limit.
+        if !self.direct_data_armed[sprite] && !self.hardware_latch {
+            let vstart = sprite_vstart(pos, ctl, self.sprite_v9);
+            let vstop = sprite_vstop(ctl, self.sprite_v9);
             // Normal pair: [vstart, vstop). Equal start/stop is an empty window;
             // only a strictly inverted pair wraps through the frame boundary.
             let in_window = if vstop == vstart {
@@ -366,6 +460,7 @@ impl BeamSpriteState {
         Some(SpriteLine {
             hstart,
             hsub_70ns,
+            hsub_35ns,
             beam_y,
             data,
             datb,
@@ -835,7 +930,8 @@ pub(super) fn flush_manual_sprite_lines(
         if mode == ManualSpriteFlushMode::PreserveStartedOutput && beam_y == end_line {
             let pos = regs.sprpos[sprite];
             let ctl = regs.sprctl[sprite];
-            let base_x = sprite_nominal_base_framebuffer_x(pos, ctl, regs.bplcon0, regs.fmode);
+            let base_x =
+                sprite_nominal_base_framebuffer_x(pos, ctl, regs.bplcon0, regs.fmode, regs.aga);
             if x_stop as i32 >= base_x {
                 x_stop = FB_WIDTH;
             }
@@ -945,6 +1041,7 @@ pub(super) fn render_sprites_with_manual_lines_and_writes(
     let mut sprite_lines = std::array::from_fn(|_| Vec::new());
     let mut attached_beams = std::array::from_fn(|_| Vec::new());
     let mut sprite_subpixels = SpriteSubpixelState::from_collapsed(fb, playfield_mask);
+    let h_window_rows = compute_h_window_rows(base_controls, control_segments, visible_line0);
     render_sprites_with_manual_lines_and_writes_reusing_mask(
         state,
         ram,
@@ -954,7 +1051,10 @@ pub(super) fn render_sprites_with_manual_lines_and_writes(
         palette_segments,
         base_controls,
         control_segments,
-        sprite_display_enable_x_by_y,
+        SpriteDisplayGate {
+            display_enable_x_by_y: sprite_display_enable_x_by_y,
+            h_window_rows: &h_window_rows,
+        },
         playfield_mask,
         &mut sprite_subpixels,
         collision_pixels,
@@ -979,7 +1079,7 @@ pub(super) fn render_sprites_with_manual_lines_and_writes_reusing_mask(
     palette_segments: &[Vec<PaletteSegment>],
     base_controls: &[ControlState],
     control_segments: &[Vec<ControlSegment>],
-    sprite_display_enable_x_by_y: &[Option<usize>],
+    display_gate: SpriteDisplayGate<'_>,
     playfield_mask: &[u8],
     sprite_subpixels: &mut SpriteSubpixelState,
     collision_pixels: &mut [CollisionPixel],
@@ -1039,7 +1139,7 @@ pub(super) fn render_sprites_with_manual_lines_and_writes_reusing_mask(
             palette_segments,
             base_controls,
             control_segments,
-            sprite_display_enable_x_by_y,
+            display_gate,
             playfield_mask,
             sprite_subpixels,
             collision_pixels,
@@ -1057,7 +1157,7 @@ pub(super) fn render_sprites_with_manual_lines_and_writes_reusing_mask(
             palette_segments,
             base_controls,
             control_segments,
-            sprite_display_enable_x_by_y,
+            display_gate,
             playfield_mask,
             sprite_subpixels,
             collision_pixels,
@@ -1100,7 +1200,7 @@ pub(super) fn render_unattached_sprite_pair_lines(
     palette_segments: &[Vec<PaletteSegment>],
     base_controls: &[ControlState],
     control_segments: &[Vec<ControlSegment>],
-    sprite_display_enable_x_by_y: &[Option<usize>],
+    display_gate: SpriteDisplayGate<'_>,
     playfield_mask: &[u8],
     sprite_subpixels: &mut SpriteSubpixelState,
     collision_pixels: &mut [CollisionPixel],
@@ -1119,7 +1219,7 @@ pub(super) fn render_unattached_sprite_pair_lines(
         palette_segments,
         base_controls,
         control_segments,
-        sprite_display_enable_x_by_y,
+        display_gate,
         playfield_mask,
         sprite_subpixels,
         collision_pixels,
@@ -1139,7 +1239,7 @@ pub(super) fn render_unattached_sprite_pair_lines(
             palette_segments,
             base_controls,
             control_segments,
-            sprite_display_enable_x_by_y,
+            display_gate,
             playfield_mask,
             sprite_subpixels,
             collision_pixels,
@@ -1160,7 +1260,7 @@ pub(super) fn render_collected_sprite_lines<F>(
     palette_segments: &[Vec<PaletteSegment>],
     base_controls: &[ControlState],
     control_segments: &[Vec<ControlSegment>],
-    sprite_display_enable_x_by_y: &[Option<usize>],
+    display_gate: SpriteDisplayGate<'_>,
     playfield_mask: &[u8],
     sprite_subpixels: &mut SpriteSubpixelState,
     collision_pixels: &mut [CollisionPixel],
@@ -1184,7 +1284,7 @@ where
             palette_segments,
             base_controls,
             control_segments,
-            sprite_display_enable_x_by_y,
+            display_gate,
             playfield_mask,
             sprite_subpixels,
             collision_pixels,
@@ -1206,7 +1306,7 @@ pub(super) fn render_attached_sprite_pair_lines(
     palette_segments: &[Vec<PaletteSegment>],
     base_controls: &[ControlState],
     control_segments: &[Vec<ControlSegment>],
-    sprite_display_enable_x_by_y: &[Option<usize>],
+    display_gate: SpriteDisplayGate<'_>,
     playfield_mask: &[u8],
     sprite_subpixels: &mut SpriteSubpixelState,
     collision_pixels: &mut [CollisionPixel],
@@ -1255,32 +1355,34 @@ pub(super) fn render_attached_sprite_pair_lines(
             let even_right = sprite_line_samplers_subpixel_bits_at(&even_beam_lines, x * 2 + 1);
             let odd_left = sprite_line_samplers_subpixel_bits_at(&odd_beam_lines, x * 2);
             let odd_right = sprite_line_samplers_subpixel_bits_at(&odd_beam_lines, x * 2 + 1);
-            let left_idx = even_left | (odd_left << 2);
-            let right_idx = even_right | (odd_right << 2);
-            if left_idx == 0 && right_idx == 0 {
+            if even_left | even_right | odd_left | odd_right == 0 {
                 continue;
             }
             let control = control_at_x(base_controls[y], &control_segments[y], x_usize);
-            if !sprite_pixel_inside_display_window(
-                control,
-                y,
-                x_usize,
-                visible_line0,
-                sprite_display_enable_x_for_y(sprite_display_enable_x_by_y, y),
-            ) {
-                continue;
-            }
             let fb_idx = y * FB_WIDTH + x_usize;
-            clxdat |= generated_sprite_pair_collision_bits(
-                even_sprite,
-                fb_idx,
-                control.clxcon,
-                even_left != 0 || even_right != 0,
-                odd_left != 0 || odd_right != 0,
-                sprite_group_mask,
-                collision_pixels,
-                playfield_mask,
-            );
+            if display_gate.collision_open_at(control, y, x_usize) {
+                clxdat |= generated_sprite_pair_collision_bits(
+                    even_sprite,
+                    fb_idx,
+                    control.clxcon,
+                    even_left != 0 || even_right != 0,
+                    odd_left != 0 || odd_right != 0,
+                    sprite_group_mask,
+                    collision_pixels,
+                    playfield_mask,
+                );
+            }
+            let [left_open, right_open] = display_gate.open_halves(control, y, x_usize);
+            let left_idx = if left_open {
+                even_left | (odd_left << 2)
+            } else {
+                0
+            };
+            let right_idx = if right_open {
+                even_right | (odd_right << 2)
+            } else {
+                0
+            };
             let subpixel_masks = sprite_subpixels.playfield_masks[fb_idx];
             let left_visible =
                 left_idx != 0 && sprite_has_priority(even_sprite, subpixel_masks[0], control);
@@ -1296,21 +1398,25 @@ pub(super) fn render_attached_sprite_pair_lines(
             if sprite_mask & (0b11 << even_sprite) != 0b11 << even_sprite {
                 continue;
             }
-            let resolve = |idx| {
-                let color_idx = sprite_color_entry(control, even_sprite, idx, true);
+            let bank_controls =
+                sprite_bank_controls(base_controls[y], &control_segments[y], x_usize, control);
+            let resolve = |idx, half: usize| {
+                let color_idx = sprite_color_entry(bank_controls[half], even_sprite, idx, true);
                 let entry =
                     palette_entry_at_x(&base_palettes[y], &palette_segments[y], x_usize, color_idx);
                 sprite_pixel_rgba(control, entry)
             };
-            let (left, right) = if left_visible && right_visible && left_idx == right_idx {
-                let pixel = resolve(left_idx);
-                (Some(pixel), Some(pixel))
-            } else {
-                (
-                    left_visible.then(|| resolve(left_idx)),
-                    right_visible.then(|| resolve(right_idx)),
-                )
-            };
+            let same_bank = bank_controls[0].bplcon4 == bank_controls[1].bplcon4;
+            let (left, right) =
+                if left_visible && right_visible && left_idx == right_idx && same_bank {
+                    let pixel = resolve(left_idx, 0);
+                    (Some(pixel), Some(pixel))
+                } else {
+                    (
+                        left_visible.then(|| resolve(left_idx, 0)),
+                        right_visible.then(|| resolve(right_idx, 1)),
+                    )
+                };
             let canvas_scale = super::active_canvas_scale();
             let out_base = y * FB_WIDTH * canvas_scale + x_usize * canvas_scale;
             paint_sprite_subpixel_pair(
@@ -1423,6 +1529,28 @@ pub(super) fn clip_sprite_lines_around_register_lines(
     *lines = clipped;
 }
 
+/// The control state whose BPLCON4 selects the sprite colour bank in each
+/// 35 ns half of framebuffer pixel `x`.
+///
+/// On Lisa a BPLCON4 write reaches the sprite colour lookup one 35 ns
+/// sample after the framebuffer column the write is placed at: the left
+/// half of that column still shows the old bank. Software that switches
+/// the bank mid-line under a sprite sets SPRxCTL's 35 ns position bit so
+/// the sprite's pixel edges fall on the switch (SANITY's Roots 2.0 does on
+/// all eight sprites of its Copper-coloured sprite screen); with the
+/// switch on a whole column, each one left a half-pixel of the wrong bank.
+fn sprite_bank_controls(
+    base_control: ControlState,
+    control_segments: &[ControlSegment],
+    x: usize,
+    control: ControlState,
+) -> [ControlState; 2] {
+    if !control.aga() || control_segments.is_empty() || x == 0 {
+        return [control; 2];
+    }
+    [control_at_x(base_control, control_segments, x - 1), control]
+}
+
 #[inline]
 fn paint_sprite_subpixel_pair(
     fb: &mut [u32],
@@ -1482,7 +1610,7 @@ pub(super) fn draw_sprite_line(
     palette_segments: &[Vec<PaletteSegment>],
     base_controls: &[ControlState],
     control_segments: &[Vec<ControlSegment>],
-    sprite_display_enable_x_by_y: &[Option<usize>],
+    display_gate: SpriteDisplayGate<'_>,
     playfield_mask: &[u8],
     sprite_subpixels: &mut SpriteSubpixelState,
     collision_pixels: &mut [CollisionPixel],
@@ -1514,23 +1642,19 @@ pub(super) fn draw_sprite_line(
         let x = x as usize;
         let fb_idx = y * FB_WIDTH + x;
         let control = control_at_x(base_controls[y], &control_segments[y], x);
-        if !sprite_pixel_inside_display_window(
-            control,
-            y,
-            x,
-            visible_line0,
-            sprite_display_enable_x_for_y(sprite_display_enable_x_by_y, y),
-        ) {
-            continue;
+        if display_gate.collision_open_at(control, y, x) {
+            clxdat |= generated_sprite_collision_bits(
+                sprite,
+                fb_idx,
+                control.clxcon,
+                sprite_group_mask,
+                collision_pixels,
+                playfield_mask,
+            );
         }
-        clxdat |= generated_sprite_collision_bits(
-            sprite,
-            fb_idx,
-            control.clxcon,
-            sprite_group_mask,
-            collision_pixels,
-            playfield_mask,
-        );
+        let [left_open, right_open] = display_gate.open_halves(control, y, x);
+        let left_idx = if left_open { left_idx } else { 0 };
+        let right_idx = if right_open { right_idx } else { 0 };
         let subpixel_masks = sprite_subpixels.playfield_masks[fb_idx];
         let left_visible = left_idx != 0 && sprite_has_priority(sprite, subpixel_masks[0], control);
         let right_visible =
@@ -1543,18 +1667,21 @@ pub(super) fn draw_sprite_line(
         if super::active_debug_sprite_mask() & (1 << sprite) == 0 {
             continue;
         }
-        let resolve = |idx| {
-            let color_idx = sprite_color_entry(control, sprite, idx, false);
+        let bank_controls =
+            sprite_bank_controls(base_controls[y], &control_segments[y], x, control);
+        let resolve = |idx, half: usize| {
+            let color_idx = sprite_color_entry(bank_controls[half], sprite, idx, false);
             let entry = palette_entry_at_x(&base_palettes[y], &palette_segments[y], x, color_idx);
             sprite_pixel_rgba(control, entry)
         };
-        let (left, right) = if left_visible && right_visible && left_idx == right_idx {
-            let pixel = resolve(left_idx);
+        let same_bank = bank_controls[0].bplcon4 == bank_controls[1].bplcon4;
+        let (left, right) = if left_visible && right_visible && left_idx == right_idx && same_bank {
+            let pixel = resolve(left_idx, 0);
             (Some(pixel), Some(pixel))
         } else {
             (
-                left_visible.then(|| resolve(left_idx)),
-                right_visible.then(|| resolve(right_idx)),
+                left_visible.then(|| resolve(left_idx, 0)),
+                right_visible.then(|| resolve(right_idx, 1)),
             )
         };
         let canvas_scale = super::active_canvas_scale();
@@ -1632,6 +1759,7 @@ pub(super) fn collect_sprite_lines_into(
                         .map(|hstart| SpriteLine {
                             hstart,
                             hsub_70ns: line.hsub_70ns,
+                            hsub_35ns: line.hsub_35ns,
                             beam_y: line.beam_y,
                             data: line.data,
                             datb: line.datb,
@@ -1659,8 +1787,9 @@ pub(super) fn collect_sprite_lines_into(
         let regs = BeamSpriteState::from_render_state(state, &[None; 8], true);
         let pos = regs.sprpos[sprite];
         let ctl = regs.sprctl[sprite];
+        let v9 = state.agnus_revision.sprite_v9();
         lines.extend(
-            (sprite_vstart(pos, ctl)..sprite_vstop(ctl))
+            (sprite_vstart(pos, ctl, v9)..sprite_vstop(ctl, v9))
                 .filter_map(|beam_y| regs.line_for_sprite(sprite, beam_y, 0, FB_WIDTH)),
         );
     }
@@ -1724,7 +1853,14 @@ fn sprite_base_framebuffer_x_resolved(
         * 2;
     let sample_x = base_x.clamp(0, FB_WIDTH.saturating_sub(1) as i32) as usize;
     let control = control_at_x(base_control, control_segments, sample_x);
-    base_x + i32::from(hsub_70ns && control.shres())
+    base_x + i32::from(hsub_70ns && sprite_hsub_70ns_applies(control.aga(), control.shres()))
+}
+
+/// Whether SPRxCTL's 70 ns position bit moves the sprite. Lisa applies it
+/// (and the 35 ns bit below it) in every display mode; on ECS Denise the
+/// model applies it in super-hi-res, where sprite pixels are that fine.
+pub(super) fn sprite_hsub_70ns_applies(aga: bool, shres: bool) -> bool {
+    aga || shres
 }
 
 pub(super) fn sprite_nominal_base_framebuffer_x(
@@ -1732,14 +1868,33 @@ pub(super) fn sprite_nominal_base_framebuffer_x(
     ctl: u16,
     bplcon0: u16,
     fmode: u16,
+    aga: bool,
 ) -> i32 {
     let hstart = crate::bus::sprite_hstart_for_fmode(sprite_hstart(pos, ctl), fmode);
     (hstart + crate::bus::SPRITE_OUTPUT_DELAY_LORES - diw_hstart_fb0() + active_canvas_shift_h())
         * 2
-        + i32::from(sprite_hsub_70ns(ctl) && bplcon0 & BPLCON0_SHRES != 0)
+        + i32::from(
+            sprite_hsub_70ns(ctl) && sprite_hsub_70ns_applies(aga, bplcon0 & BPLCON0_SHRES != 0),
+        )
 }
 
+/// The display-gate column of row `y` in the render's framebuffer
+/// coordinates (see [`super::display_gate_x_by_line`]). A row past the end
+/// of the table is treated as enabled from the line start.
 pub(super) fn sprite_display_enable_x_for_y(
+    display_gate_x_by_y: &[Option<usize>],
+    y: usize,
+) -> Option<usize> {
+    if y < display_gate_x_by_y.len() {
+        display_gate_x_by_y[y]
+    } else {
+        Some(0)
+    }
+}
+
+/// The bus-recorded first-BPL1DAT column of row `y`, moved into the render's
+/// framebuffer coordinates.
+pub(super) fn bus_display_enable_x_for_y(
     sprite_display_enable_x_by_y: &[Option<usize>],
     y: usize,
 ) -> Option<usize> {
@@ -1763,11 +1918,28 @@ pub(super) fn sprite_display_enable_x_for_y(
     })
 }
 
+/// The pre-flip-flop sprite clip: the line's BPL1DAT gate and the
+/// DIWSTRT..DIWSTOP register range. Only the collision detector uses it
+/// (see [`SpriteDisplayGate::collision_open_at`]).
+fn sprite_pixel_inside_register_window(
+    control: ControlState,
+    x: usize,
+    display_enable_x: Option<usize>,
+) -> bool {
+    if control.border_sprite_enabled() {
+        return true;
+    }
+    if display_enable_x.is_none_or(|enable_x| x < enable_x) {
+        return false;
+    }
+    let (x_start, x_stop) = control.display_window_x();
+    x >= x_start && x < x_stop
+}
+
 pub(super) fn sprite_pixel_inside_display_window(
     control: ControlState,
-    _y: usize,
+    h_window: &HWindowRow,
     x: usize,
-    _visible_line0: i32,
     display_enable_x: Option<usize>,
 ) -> bool {
     if control.border_sprite_enabled() {
@@ -1779,12 +1951,21 @@ pub(super) fn sprite_pixel_inside_display_window(
     if x < enable_x {
         return false;
     }
-    // OCS/ECS Denise clips normal sprites to the horizontal display window.
-    // Bitplane DMA opens that gate at DIW's left edge even when DDFSTRT delays
-    // the first playfield word; a manual BPL1DAT write can still open it on a
-    // scanline where the vertical bitplane window is closed.
-    let (x_start, x_stop) = control.display_window_x();
-    x >= x_start && x < x_stop
+    // Denise clips normal sprites with the same two-part gate that opens the
+    // playfield: the horizontal DIW flip-flop AND the line's first BPL1DAT
+    // load. `enable_x` is that load's column, so between DIWSTRT and the
+    // first fetched word of a late-DDF line a sprite stays hidden (vAmigaTS
+    // Denise/Sprites/clip/diwclip A500 OCS-Denise, A500+ and A1200 photos:
+    // the bar's left edge holds at the first data pixel until DIWSTRT passes
+    // it). A manual BPL1DAT write opens it too, also on a scanline where the
+    // vertical bitplane window is closed.
+    //
+    // The flip-flop, not the DIWSTRT..DIWSTOP span: a window whose stop
+    // never matches (an OCS/ECS DIWSTOP past the counter's $1C7 line end)
+    // stays open across the line wrap, so every following line is open
+    // from its first pixel, left of DIWSTRT, for sprites as for the
+    // playfield.
+    h_window.open_at(x)
 }
 
 pub(super) fn generated_sprite_collision_bits(
@@ -1871,12 +2052,15 @@ pub(super) fn sprite_sprite_clx_bit(a: usize, b: usize) -> u16 {
     }
 }
 
-pub(super) fn sprite_vstart(pos: u16, ctl: u16) -> i32 {
-    (((pos >> 8) & 0x00FF) | ((ctl & 0x0004) << 6)) as i32
+/// Vertical start of the control words' window; `v9` adds SPRxCTL's SV9
+/// on a chipset whose sprite comparators are ten bits wide.
+pub(super) fn sprite_vstart(pos: u16, ctl: u16, v9: bool) -> i32 {
+    crate::chipset::agnus::sprite_vstart_from_words(pos, ctl, v9)
 }
 
-pub(super) fn sprite_vstop(ctl: u16) -> i32 {
-    (((ctl >> 8) & 0x00FF) | ((ctl & 0x0002) << 7)) as i32
+/// Vertical stop of the control words' window; `v9` adds SPRxCTL's EV9.
+pub(super) fn sprite_vstop(ctl: u16, v9: bool) -> i32 {
+    crate::chipset::agnus::sprite_vstop_from_ctl(ctl, v9)
 }
 
 pub(super) fn sprite_hstart(pos: u16, ctl: u16) -> i32 {
@@ -1887,23 +2071,36 @@ pub(super) fn sprite_hsub_70ns(ctl: u16) -> bool {
     ctl & 0x0010 != 0
 }
 
+/// SPRxCTL bit 3: Lisa's 35 ns horizontal position bit.
+pub(super) fn sprite_hsub_35ns(ctl: u16) -> bool {
+    ctl & 0x0008 != 0
+}
+
 pub(super) fn sprite_control_words_from_parts(
     vstart: i32,
     vstop: i32,
     hstart: i32,
     hsub_70ns: bool,
+    hsub_35ns: bool,
     attached: bool,
 ) -> (u16, u16) {
     let vstart = vstart as u16;
     let vstop = vstop as u16;
     let hstart = hstart as u16;
     let pos = ((vstart & 0x00FF) << 8) | ((hstart >> 1) & 0x00FF);
+    // Lines past 511 exist only on a programmable ECS/AGA scan, where the
+    // tenth bits are SV9 (bit 6) and EV9 (bit 5).
     let mut ctl = ((vstop & 0x00FF) << 8)
         | ((vstart & 0x0100) >> 6)
         | ((vstop & 0x0100) >> 7)
+        | ((vstart & 0x0200) >> 3)
+        | ((vstop & 0x0200) >> 4)
         | (hstart & 0x0001);
     if hsub_70ns {
         ctl |= 0x0010;
+    }
+    if hsub_35ns {
+        ctl |= 0x0008;
     }
     if attached {
         ctl |= 0x0080;
@@ -1962,12 +2159,15 @@ mod performance_tests {
             let palettes = vec![palette; ROWS];
             let palette_segments = vec![Vec::new(); ROWS];
             let enable_x = vec![Some(0); ROWS];
+            let h_window_rows =
+                compute_h_window_rows(&controls, &control_segments, PAL_VISIBLE_LINE0);
             let mut even_lines = Vec::new();
             let mut odd_lines = Vec::new();
             for row in 0..ROWS {
                 let line = SpriteLine {
                     hstart: DIW_HSTART_FB0 - crate::bus::SPRITE_OUTPUT_DELAY_LORES,
                     hsub_70ns: false,
+                    hsub_35ns: false,
                     beam_y: PAL_VISIBLE_LINE0 + row as i32,
                     data: 0xA55A,
                     datb: 0x3333,
@@ -2028,7 +2228,10 @@ mod performance_tests {
                     &palette_segments,
                     &controls,
                     &control_segments,
-                    &enable_x,
+                    SpriteDisplayGate {
+                        display_enable_x_by_y: &enable_x,
+                        h_window_rows: &h_window_rows,
+                    },
                     &playfield_mask,
                     &mut subpixels,
                     &mut collisions,

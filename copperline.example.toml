@@ -7,10 +7,12 @@
 
 # Kickstart ROM image: 512 KiB, or a 256 KiB Kickstart 1.x part (the A1000
 # profile takes its 64 KiB bootstrap ROM here instead). Byte-swapped EPROM
-# images are recognised and accepted too. Omit this field (and pass no ROM
+# images are recognized and accepted too. Omit this field (and pass no ROM
 # argument) to boot the bundled AROS open-source Kickstart replacement,
 # which ships with Copperline as the default boot ROM.
-rom = "kickstart.rom"
+# Left commented out so this example boots as-is: with no ROM named, the
+# bundled AROS ROM is used.
+# rom = "kickstart.rom"
 
 # The Copperline identification board: a small, inert Zorro board that lets
 # guest software (identify.library) detect it is running under Copperline.
@@ -53,7 +55,7 @@ rom = "kickstart.rom"
 # traces = "traces"           # debugger traces and waveform captures
 # configs = "configs"         # configurations saved from the launcher
 # roms = "roms"               # media folders: only used if the folder exists
-# mt32_roms = "roms/mt32"
+# mt32_roms = "roms/mt32"    # default: the mt32 folder inside roms
 # floppies = "floppies"
 # harddrives = "harddrives"
 # cds = "cds"
@@ -104,9 +106,16 @@ pacing_budget = "cycles"
 # many emulated frames per presented frame, making warp roughly the limit
 # times the refresh rate (host CPU permitting). One of "2x", "4x", "8x",
 # "16x", or "max" (default; run flat out). With VSync off, presentation
-# frequency depends on host throughput. Adjust it live from Warp Settings >
+# frequency depends on host throughput. Adjust it live from Warp Settings ->
 # Warp Limit or Cmd+Shift+W / Alt+Shift+W.
 # warp_speed = "max"
+
+# While warp is on, drop to real-time speed while a host key or a button on
+# the guest's mouse is held, and for 0.75 s after it is let go, so held keys
+# do not repeat and double-clicks still register. Scheduled and
+# control-protocol input never slows warp. Set false to keep warp at full
+# speed through live input. Also Warp Settings -> Yield to Input.
+# warp_input_yield = true
 
 # Warp boot: runs in unthrottled warp mode (audio muted) from power-on until
 # storage activity (floppy and hard drive) has been idle for `warp_boot_idle`
@@ -154,7 +163,7 @@ pacing_budget = "cycles"
 # needs roughly (run_ahead_frames + 1)x realtime headroom; start with 1.
 # Host-coupled devices and diagnostics that cannot be rewound make the setting
 # temporarily inactive, with the reason shown in the Run Ahead menu's OSD.
-# 0..4; adjust live from Emulation Settings > Run Ahead.
+# 0..4; adjust live from Emulation Settings -> Run Ahead.
 # run_ahead_frames = 0
 
 
@@ -204,12 +213,20 @@ model = "68000"
 # core, so it is ignored there). Off by default.
 # jit = true
 
-# 68060/68EC060 only: the 68060 dropped MOVEP, CHK2/CMP2, CAS2, misaligned CAS,
-# 64-bit MUL/DIV, and most FPU operations beyond basic arithmetic from
-# silicon. "trap" (default) raises the chip's unimplemented-instruction
-# exceptions for the OS-side 68060.library to emulate, exactly like a
-# real accelerator board; "native" executes them directly for systems
-# without the library.
+# With jit = true only: "fixed" (default) runs the JIT at clock_mhz;
+# "fastest" adapts its effective clock to the host while the window paces to
+# real time, like WinUAE's "fastest possible". Not reproducible, and refused
+# without jit or on a 68000/68010. --cpu-speed overrides it for one run.
+# speed = "fastest"
+
+# 68040 and 68060 only. The 68060 dropped MOVEP, CHK2/CMP2, CAS2, misaligned
+# CAS, 64-bit MUL/DIV, and most FPU operations beyond basic arithmetic from
+# silicon. The 68040's FPU leaves the transcendental instructions, FMOVECR,
+# FINT/FINTRZ, packed decimal and denormalized or unnormalized operands to
+# software. "trap" (default) raises the chip's exceptions for the OS-side
+# 68060.library or 68040.library to emulate, exactly like the real
+# hardware; "native" executes them directly for systems without the
+# library.
 # unimplemented = "trap"
 
 
@@ -222,17 +239,18 @@ model = "68000"
 # Without any [machine] section the default machine is that same Rev 6A
 # A500 (ECS 8372A Agnus, OCS 8362 Denise, 512 KiB chip + 512 KiB trapdoor
 # slow RAM) -- the most common and most-targeted Amiga.
-# The big-box profiles (A3000, A4000) are new and incomplete, but both boot,
-# each off its own built-in disk controller: put drives on the A3000's SCSI
-# with [scsi], and on the A4000's IDE with [ide].
+# The big-box profiles (A3000, A4000) fit Ramsey, the RP5C01 clock and
+# battery RAM, Z3660 RTG, and their built-in disk controllers: put drives on
+# the A3000's SCSI with [scsi], and on the A4000's IDE with [ide].
 # rom_scsi_device_disable skips the ROM's scsi.device. It defaults to true
 # when the machine's built-in disk controller has no drives configured (an
 # A600/A1200/A4000 with no [ide] drives, an A3000 with no [scsi] units): the
 # driver would only cost boot time probing an empty bus. With drives it runs,
 # since scsi.device is their boot path. Set explicitly to win either way.
 # [machine]
-# profile = "A600"      # A1000 | A500 | A500OCS | A500Plus | A600 | A1200 | A3000 | A4000 | CDTV | CD32
-# rtc = true            # add a $DC0000 battery RTC (default: only A500+/CDTV/A3000/A4000 have one)
+# buster_revision = 11  # A3000 and A4000 accept 7, 9 or 11. Use 11 for an A4091.
+# profile = "A600"      # A1000 | A500 | A500OCS | A500Plus | A2000 | A600 | A1200 | A3000 | A4000 | CDTV | CD32
+# rtc = true            # add a $DC0000 battery RTC (default: only A500+/A2000/CDTV/A3000/A4000 have one)
 # rtc_chip = "RP5C01"   # clock part: MSM6242 (OKI, the default) or RP5C01 (Ricoh, the
 #                       # A3000/A4000 part and their profile default; Linux/m68k requires
 #                       # it on those machines). Setting the key implies rtc = true.
@@ -263,7 +281,11 @@ model = "68000"
 # MODE2/2336, MODE2/2352, and AUDIO tracks -- audio tracks may be BINARY,
 # WAVE, or MP3 files, with
 # PREGAP/POSTGAP lines honoured; a bare .iso; or a chdman v5 .chd), mounted on
-# the machine's CD controller (CD32 Akiko or CDTV DMAC). insert_delay inserts the disc that many
+# the machine's CD controller (CD32 Akiko or CDTV DMAC). A host CD/DVD drive
+# plays the real disc in it instead, named as the host names it: "D:" on
+# Windows, "/dev/sr0" on Linux, "/dev/disk4" on macOS (copperline
+# --list-cd-drives prints them; docs/guide/host-cd.md). Every CD slot below
+# ([scsi], [ide], [lide]) and --insert-cd-after take a drive the same way. insert_delay inserts the disc that many
 # emulated seconds after power-on instead of at boot: some CDTV discs
 # (e.g. Xenon II) only boot when inserted after the boot screen, on
 # real hardware too.
@@ -273,12 +295,16 @@ model = "68000"
 #
 # CD32 NVRAM (save game EEPROM) backing file; defaults to
 # "cd32-nvram.bin" in the [paths] nvram folder on CD32 machines.
+# On a CDTV the same key backs the 16 KiB bookmark RAM (title saves and
+# preferences) and defaults to "cdtv-bookmark.bin" in that folder;
+# nvram = "" keeps the bookmark RAM session-only.
 # nvram = "cd32-nvram.bin"
 
 
 [memory]
 
-# Chip RAM. Accepts a number with optional unit (K, KB, M, MB).
+# Chip RAM. Accepts a number with optional unit (K, KB, M, MB, G, GB; the
+# KiB/MiB/GiB spellings work too).
 # Must be a multiple of 4 KiB.
 #   OCS: max 512K
 #   ECS: max 2M
@@ -341,10 +367,14 @@ slow = "512K"
 #   size = "64M"
 #   manufacturer = 0x07DB
 #   product = 0x20
-# A "wasm" board's manifest can declare settings; override them per board
-# with config = { key = value, ... }.
 # [[zorro]]
 # metadata = "boards/megaram.toml"
+#
+# A "wasm" plugin board's manifest can declare settings; override them per
+# board with config = { key = value, ... } (ignored by plain RAM boards):
+# [[zorro]]
+# metadata = "boards/my-wasm-board.toml"
+# config = { mode = "fast" }
 
 
 # A2065 Ethernet board (Am7990 LANCE, driven by the SANA-II a2065.device).
@@ -415,7 +445,7 @@ slow = "512K"
 # source in hrtmon-rom/), and add rom = "..." to fit a custom HRTMon image
 # instead. Enter 'x' in the monitor to resume execution.
 # [cartridge]
-# model = "hrtmon"
+# model = "hrtmon"   # "demon2" selects the DeMoN II and requires a 256 KiB rom
 # rom = "/roms/hrtmon.rom"
 
 
@@ -478,7 +508,9 @@ slow = "512K"
 # (chdman createcd; a createhd one is a hard disk -- the CHD's metadata
 # decides, not its name) attaches a SCSI CD-ROM drive at that ID instead
 # (read-only; mount it in the guest with a CD filesystem pointed at the
-# controller's scsi.device and that unit number). CD audio tracks play
+# controller's scsi.device and that unit number). So does a host CD/DVD
+# drive ("D:", "/dev/sr0", "/dev/disk4"; see [cd] below), with the real
+# disc in it. CD audio tracks play
 # through the machine's audio output, and
 # discs swap at runtime (status-bar CD buttons, drag-and-drop,
 # --insert-cd-after).
@@ -496,6 +528,9 @@ slow = "512K"
 # [scsi]
 # controller = "a2091"
 # rom = "a2091-v7.0.rom"  # optional replacement for the bundled open ROM
+# rom_odd = "a2091-odd.rom"  # a2091 only: odd half of a split EPROM dump
+# timing = "period"       # drive mechanics, as for [ide] below
+# spin_up = true          # also model the power-on spin-up (opt-in)
 # unit0 = "workbench.hdf"
 # unit1 = "data.hdf"
 # unit2 = "game.cue"
@@ -529,13 +564,19 @@ slow = "512K"
 # and atbus2008 have one channel). Each is independent, so any slot can be
 # left empty -- the same shape as [ide]'s master/slave and [scsi]'s
 # unit0..unit6, taking the same bare-path/table image forms (RDB HDFs, bare
-# partition hardfiles, .hdz, .chd, .vhd, host directories, CD images). The older
+# partition hardfiles, .hdz, .chd, .vhd, host directories, CD images, host
+# CD/DVD drives such as "D:" for an ATAPI CD-ROM drive). The older
 # positional `drives = [...]` array is still read for existing configs.
 # [lide]
 # board = "ripple"
 # rom = "lide.rom"
+# rom_bank2 = "cdfs.rom"   # second flash bank (ripple/ride only)
+# timing = "period"        # drive mechanics, as for [ide] below
+# spin_up = true           # also model the power-on spin-up (opt-in)
 # drive0 = "workbench.hdf"
 # drive1 = { path = "data.hdf", bootpri = 6 }   # table form, as for [ide]
+# drive2 = "ch1-master.hdf"  # channel 1 master (ripple only)
+# drive3 = "ch1-slave.hdf"   # channel 1 slave (ripple only)
 
 # Copperline's own virtual hardfile controller, copperhf.device -- an
 # emulator-only board with no real-hardware counterpart (the Copperline
@@ -594,6 +635,26 @@ video = "PAL"
 # genlock = false
 
 
+# A card in the video slot. "toaster" fits an emulated NewTek Video Toaster
+# 4000 (A4000; the Toaster software is not included). It supplies sync like
+# a genlock while fitted. `media` is its host folder: Input 1-4 (video files
+# or stills to play into each input), Output (Program recordings) and Flyer.
+# The card's Preview and Program outputs open as monitor windows. `volume`
+# also mounts `media` inside the Amiga as a non-booting host volume (needed
+# for the Toaster's file requesters and the MCP control link).
+# `flyer = true` also fits a NewTek Video Flyer beside the Toaster; a
+# windowed machine with a Flyer also opens the clip converter window
+# (`flyer-convert`) unless `converter = false`.
+# [video_slot]
+# card = "none"
+# media = "Amiga Toaster Files"
+# monitors = true
+# preview_overlay = false
+# volume = "ToasterFiles"
+# flyer = false
+# converter = true
+
+
 # IDE hard-disk images, on the machines with a built-in IDE port: A600, A1200,
 # and A4000. Raw flat HDF images opened read/write; both full images with their
 # own RDB and bare partition hardfiles (boot block "DOS\x..", size a multiple
@@ -601,32 +662,34 @@ video = "PAL"
 # compressed hardfile (.hdz, or a gzipped .hdf: it is the content that decides,
 # not the name) is unpacked into memory at open time, so the guest may write to
 # it but nothing goes back to the compressed file. A CHD hard-disk image (as
-# `chdman createhd -i disk.hdf -o disk.chd` writes, recognised by content too)
+# `chdman createhd -i disk.hdf -o disk.chd` writes, recognized by content too)
 # is decompressed a sector at a time and never written: guest writes go to a
 # copy-on-write overlay beside it, disk.chd.wov, which persists across
 # sessions (delete it to return to the pristine image). If the overlay cannot
 # be created the disk attaches write-protected. A VHD (fixed or dynamic, the
-# container WinUAE creates hardfiles in; recognised by content) is read and
+# container WinUAE creates hardfiles in; recognized by content) is read and
 # written in place like an HDF. A path may also name a host
 # directory, mounted as an in-memory FFS or OFS volume (guest writes are
 # likewise not synced back to the host).
 #
 # A drive may be given as a table instead of a bare path, to set the volume
 # label of a directory mount (name), the boot priority of the synthesized RDB
-# partition (bootpri, -128..127, default 0), and/or the directory mount's
-# filesystem (filesystem = "ofs" or "ffs", default "ffs"). Kickstart enters
+# partition (bootpri, -128..127, default 0), the directory mount's
+# filesystem (filesystem = "ofs" or "ffs", default "ffs"), and/or that one
+# drive's own timing (timing, as the section-level key below). Kickstart enters
 # DF0: at 5, so bootpri = 6 boots the hard disk ahead of a floppy; -128 mounts
 # the volume without ever offering it for boot. filesystem = "ofs" is worth
 # setting for a drive meant to work under Kickstart 1.3, whose ROM has no FFS
 # handler built in (real hardware needs one loaded from disk or an RDB
 # FileSystemHeader chain, neither of which Copperline bundles); OFS needs no
-# guest-side setup at all. None of these three apply to an image carrying its
-# own RDB, which keeps its label, priorities, and filesystem recorded inside
-# it.
+# guest-side setup at all. Neither name, bootpri nor filesystem applies to an
+# image carrying its own RDB, which keeps its label, priorities, and
+# filesystem recorded inside it.
 #
 # A path ending in .cue, .iso, .nrg, or a .chd holding a CD attaches an ATAPI
 # CD-ROM drive at that slot instead of a hard disk (see [scsi], above, for the
-# read-only SCSI-2 command engine both share).
+# read-only SCSI-2 command engine both share), and so does a host CD/DVD
+# drive ("D:", "/dev/sr0", "/dev/disk4").
 # [ide]
 # timing = "period"      # time the drives like the machine's own period drive
 #                        # ("instant", the default; "period"; or a profile id)
@@ -637,6 +700,13 @@ video = "PAL"
 # slave = "data.hdf"
 # master = { path = "workbench.hdf", bootpri = 6 }
 # master = { path = "/host/Games", filesystem = "ofs" }
+#
+# Custom drive timing profile (overrides or extends built-in drive profiles;
+# see docs/guide/configuration.md, "Drive timing" for all fields):
+# [[drive_profile]]
+# id = "quick-conner"
+# base = "conner-cp2064"
+# seek_ms = [4, 15, 30]
 
 
 # The A600/A1200 PCMCIA (credit-card) slot, wired through Gayle. One card:
@@ -714,7 +784,7 @@ video = "PAL"
 # fits it, windowed or headless (headless it is reachable through the
 # control protocol's clipboard.get/set, not the host clipboard, so the run
 # stays deterministic). Also --clipboard / --no-clipboard, and Input
-# Settings > Share Clipboard at runtime.
+# Settings -> Share Clipboard at runtime.
 # [clipboard]
 # share = true
 
@@ -731,7 +801,7 @@ video = "PAL"
 # off the default view, like the CD32 boot logo's leading serif); glass
 # nudged past the captured raster shows black. TV mode only (full
 # overscan already shows everything); captures follow the knobs, and
-# Video Settings > Screen Centring steps them live.
+# Video Settings -> Screen Centring steps them live.
 # pixel_aspect: "tv" (default; the
 # non-square pixel aspect of a 4:3 CRT) or "square" (one host row per
 # scanline, so a 320x256 lo-res screen is an exact 640x512 -- handy for
@@ -760,7 +830,8 @@ video = "PAL"
 # field-rate flicker/dither like a real tube at the cost of a slight
 # motion trail.
 # shader: GPU shader pass over the window image. "none" (default),
-# the built-in CRT presets "scanlines", "mask" and "crt", or the path of a
+# the built-in CRT presets "scanlines", "mask", "crt" (the 1084 monitor)
+# and "tv" (a domestic set fed composite), or the path of a
 # .wgsl file to load a shader of your own (see
 # docs/guide/configuration.md). This is a window-display effect only:
 # interactive screenshots include it; scheduled screenshots, frame dumps,
@@ -780,7 +851,7 @@ video = "PAL"
 # while a bezel is; interactive screenshots include them.
 # perf_overlay: show the performance overlay at start (default false; also
 # --perf-overlay, and Cmd/Alt+P toggles it live): emulated fps, speed
-# factor, per-frame emulation cost, host utilisation, audio health, and
+# factor, per-frame emulation cost, host utilization, audio health, and
 # pacer slips in the top-right of the display. Interactive screenshots include
 # it; scheduled captures and recordings omit it.
 # tint: screen tint over the window image. "none" (default, full colour),
@@ -806,11 +877,11 @@ video = "PAL"
 # --show-status-bar / --hide-status-bar, and Cmd/Alt+Shift+F toggles it live).
 # track_display: what the status bar's floppy counter reads. "track"
 # (default) is the track number; "cylinder" is CYL.SIDE, e.g. 40.1 for
-# track 81. Video Settings > Track Display changes it live.
+# track 81. Video Settings -> Track Display changes it live.
 # menu_scale: how large the pop-up menu is drawn. "1x" (default) or "2x";
-# also --menu-scale, and Video Settings > Menu Size changes it live.
-# vsync: synchronise desktop presentation to vblank (default true).
-# Video Settings > VSync changes it live. Off may reduce latency but can
+# also --menu-scale, and Video Settings -> Menu Size changes it live.
+# vsync: synchronize desktop presentation to vblank (default true).
+# Video Settings -> VSync changes it live. Off may reduce latency but can
 # tear; normal emulation speed is unchanged. PAL on a fixed 60/120 Hz screen
 # can still have an uneven cadence with vsync on.
 # hidpi_texture: draw the presentation texture at the display's device-pixel
@@ -838,6 +909,7 @@ video = "PAL"
 # full_screen = false
 # maximized = false
 # monitor = "auto"
+# position = [100, 80]
 # window_scale = 1.0
 # title = "{app} {version} · {machine} · {rom}"
 # status_bar = true
@@ -845,15 +917,31 @@ video = "PAL"
 # vsync = true
 # hidpi_texture = true
 
-# [recording] -- GIF clip and interactive screenshot settings.
-# The clip ring is behind Save Clip as GIF (Cmd/Alt+Shift+G); clip_fps also
+# [recording] -- animated clip and video recording settings.
+# The clip ring is behind Save Clip (Cmd/Alt+Shift+G); clip_fps also
 # applies to headless --gif-after captures.
 # clip_seconds: emulated seconds of the presented picture the window keeps
 # (default 10, up to 120); 0 switches the ring and the menu item off.
-# clip_fps: GIF frame rate, 1 to 60 (default 0 = 25 on PAL, 30 on NTSC).
+# clip_fps: clip frame rate, 1 to 60 (default 0 = 25 on PAL, 30 on NTSC).
+# A GIF changes at most 50 times a second, so faster rates drop frames
+# from a GIF clip; an APNG keeps them.
+# clip_format: what Save Clip writes. "gif" (the default) plays anywhere
+# but holds 256 colours a frame; "apng" is a lossless animated PNG, usually
+# smaller, that every current browser animates. A headless --gif-after
+# clip follows its file's extension instead (.png or .apng for an APNG).
+# video_format: what Record Video (Cmd/Alt+R) writes. "avi" (the default)
+# is lossless ZMBV video and PCM sound; "mp4" is H.264 and AAC, made from
+# that AVI by the host's ffmpeg (with libx264) when the recording stops.
+# Without an ffmpeg the recording stays an AVI.
+# ffmpeg: the ffmpeg to make MP4s with; left out, Copperline looks beside
+# itself, on the PATH and in the usual package-manager folders.
+# COPPERLINE_FFMPEG outranks it for one run.
 # [recording]
 # clip_seconds = 10
 # clip_fps = 0
+# clip_format = "gif"
+# video_format = "avi"
+# ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
 
 
 [audio]
@@ -911,6 +999,13 @@ floppy_sounds_volume = 100
 # explicitly -- a comma-separated subset of "master", "source", "channel".
 # Has no effect without `--audio-stems DIR` on the command line.
 # stem_granularity = "master,source"
+
+# How much sound, in milliseconds, the live output keeps ahead of the
+# host's device (50-1000, default 150): how long the machine may run slower
+# than real time before the sound stops and restarts. A machine near the
+# host's limit (a Video Toaster with the Flyer playing a project) is
+# smoother with 400; the sound then trails the picture by that much.
+# live_lead_ms = 150
 
 
 # Host input preferences.
@@ -979,7 +1074,9 @@ floppy_sounds_volume = 100
 # When the host mouse is grabbed (pointer confined to the window, host cursor
 # hidden, so the Amiga pointer is the only one on screen):
 #   "click"  (default) clicking the display grabs it; that click is a window
-#            action and is not passed to the Amiga
+#            action and is not passed to the Amiga. Fullscreen with the
+#            status bar hidden there is nothing else to click, so it grabs
+#            as "auto" does
 #   "auto"   grab whenever the window has the focus, and on entering
 #            fullscreen -- no host cursor is ever loose over the display
 #   "manual" only Cmd+G / Alt+G grabs; clicks go straight to the Amiga
@@ -990,7 +1087,7 @@ floppy_sounds_volume = 100
 
 # Release capture with middle click. Off by default, so middle click reaches
 # the guest. The release click is consumed while captured; uncaptured clicks
-# keep their usual behavior. Also the launcher's Input tab.
+# keep their usual behaviour. Also the launcher's Input tab.
 # middle_click_release = false
 
 # Autofire: pulse a HELD fire button this many times per second (0 = off, the
@@ -1047,12 +1144,13 @@ floppy_sounds_volume = 100
 #             guest (RING) rather than being bridged straight through, and
 #             ATA (or S0 auto-answer) picks it up. telnet = true switches
 #             on AT*T1's telnet NVT translation (RFC 854 option negotiation
-#             and CR handling) at power-on; it is off otherwise. Turn it on
+#             and CR handling) at power-on; left unset, a profile stored
+#             with AT&W decides, and it is off without one. Turn it on
 #             for a real telnet server (a BBS), not a raw TCP byte service.
 #             [serial.phonebook] maps a dialable number to a host:port (or
 #             a bare host, which dials the modem's default port);
 #             config-file only, no launcher row. session replays a scripted dial-out session
-#             from a file instead of dialing out over TCP -- the
+#             from a file instead of dialling out over TCP -- the
 #             determinism story for a modem-using headless run or test
 #             case (docs/guide/modem.md#scripted-sessions has the file
 #             format); cannot be combined with listen.
@@ -1070,7 +1168,8 @@ floppy_sounds_volume = 100
 # listen = "127.0.0.1:1234"
 #
 # Modem mode's own keys (see "modem" above).
-# telnet = true                      # AT*T1 telnet translation at power-on (default off)
+# telnet = true                      # AT*T1 telnet translation at power-on (unset: the
+#                                    # stored AT&W profile decides; off without one)
 # session = "bbs-demo.session"       # replay a scripted session instead of TCP
 # (The [serial.phonebook] table goes after every other [serial] key; see the
 # end of this section.)
@@ -1160,7 +1259,9 @@ floppy_sounds_volume = 100
 #
 # [floppy.df0]
 # path = "Workbench.adf"
+# paths = ["disk1.adf", "disk2.adf"]  # swap playlist, instead of (or after) path
 # write_protected = true
+# enabled = true         # implied by path/paths; false leaves the bay's image out
 #
 # A bay can drive a real 3.5" floppy drive instead, over a Greaseweazle,
 # reading and writing genuine Amiga disks. The pure-Rust FluxBridge library
@@ -1227,3 +1328,23 @@ floppy_sounds_volume = 100
 #                                 # lide0-slave, lide1-master, lide1-slave, scsi0..scsi6,
 #                                 # or pcmcia (a CF card in the A600/A1200 slot)
 # read_only = true               # the default; false explicitly allows writes
+
+
+# SCSI tape drives -------------------------------------------------------
+#
+# A SCSI tape drive on the [scsi] controller (a [[tape]] entry alone fits
+# the default controller, as a unit does). The cartridge is a host
+# directory -- one host file per tape file, in name order, so tar archives
+# dropped in it are tape files 0, 1, 2... and what the guest writes appears
+# as 00000.tape, 00001.tape... -- or a single host file, which is a tape
+# holding exactly one tape file. The files hold only the data, no tape
+# container format.
+# A path with nothing at it yet becomes a directory unless kind = "file".
+# capacity gives the tape an end (with an early-warning zone before it);
+# without it the guest can write until the host disk is full.
+# [[tape]]
+# unit = 4                 # SCSI ID 0-6
+# path = "backups"         # a directory, or a single file
+# kind = "directory"       # or "file"; default: whatever path is
+# capacity = "150M"        # default: no end
+# write_protect = true     # the cartridge's write-protect tab

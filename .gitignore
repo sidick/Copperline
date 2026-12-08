@@ -44,6 +44,9 @@
 # Standalone zz9k crypto plugin build output (the committed artifact is
 # assets/zz9k/zz9k_plugin.wasm).
 /crates/zz9k-plugin/target
+# Flyer clip crate's standalone test builds.
+/crates/flyerclip/target
+/crates/flyerclip/Cargo.lock
 # Standalone bezel preview harness build output (tools/bezel-preview).
 /tools/bezel-preview/target
 # CD images (cue/bin) are local assets, never committed.
@@ -54,6 +57,8 @@
 !/tests/fixtures/copperhf-board-v79.bin
 # Assembled source for the repeatable blitter performance workload.
 !/timing-test/bltbench-disjoint.bin
+# Assembled guest for the wait-loop skip's differential tests.
+!/tests/data/wait_skip/guest.bin
 
 # WHDLoad support archives: freely redistributable but fetched, not
 # committed (tools/fetch-whdload.sh; assets/whdboot/README.md stays).

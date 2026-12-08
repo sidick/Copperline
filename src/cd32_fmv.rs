@@ -495,7 +495,9 @@ struct NewPacket {
 /// Complete CD32 FMV cartridge state.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Cd32Fmv {
+    #[serde(with = "crate::bytes_serde")]
     rom: Vec<u8>,
+    #[serde(with = "crate::bytes_serde")]
     ram: Vec<u8>,
     io_reg: u16,
 
@@ -1411,6 +1413,16 @@ impl ZorroDevice for Cd32Fmv {
 
     fn int2_line(&self) -> bool {
         self.cl450_irq() || self.l64111_irq()
+    }
+
+    fn streams_audio(&self) -> bool {
+        // No model of when the decoder's audio runs: assume it does.
+        true
+    }
+
+    fn next_deadline(&self) -> crate::zorro_device::DeviceDeadline {
+        // The decoders' video and audio cadences have no deadline model.
+        crate::zorro_device::DeviceDeadline::Unknown
     }
 
     fn reset(&mut self) {

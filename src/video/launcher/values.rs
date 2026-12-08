@@ -48,6 +48,7 @@ boolean_settings! {
     PowerOn => power_on,
     AutoLaunch => auto_launch,
     RealtimePriority => realtime_priority,
+    WarpInputYield => warp_input_yield,
     Toccata => toccata,
     #[cfg(feature = "mhi")]
     Mhi => mhi,
@@ -78,6 +79,47 @@ impl MachineSetup {
             options.push(self.host_monitor.clone());
         }
         options
+    }
+
+    /// The host drive `[cd] image` names, when it names one rather than an
+    /// image file. Written as a device (`D:`, `/dev/sr0`), so nothing is
+    /// looked up to tell: this runs every time the row is drawn.
+    fn cd_host_drive(&self) -> Option<&std::path::Path> {
+        self.cd_image
+            .as_deref()
+            .filter(|path| crate::cdrom::host::names_a_device(path))
+    }
+
+    /// Step the Host CD drive row through Off and the drives the host has
+    /// now (listed afresh each step, so a drive plugged in since the
+    /// launcher opened is there). Picking a drive replaces any image;
+    /// stepping back to Off clears only a drive, never an image.
+    fn cycle_cd_host_drive(&mut self, forward: bool) {
+        let drives: Vec<std::path::PathBuf> = crate::cdrom::host::list_drives()
+            .unwrap_or_else(|e| {
+                log::warn!("cd: could not list the host's CD/DVD drives: {e:#}");
+                Vec::new()
+            })
+            .into_iter()
+            .filter_map(|drive| drive.name.map(std::path::PathBuf::from))
+            .collect();
+        let mut options: Vec<Option<std::path::PathBuf>> = vec![None];
+        options.extend(drives.into_iter().map(Some));
+        let current = self.cd_host_drive().map(std::path::Path::to_path_buf);
+        if current.is_some() && !options.contains(&current) {
+            options.push(current.clone());
+        }
+        let index = options.iter().position(|o| *o == current).unwrap_or(0);
+        let next = if forward {
+            (index + 1) % options.len()
+        } else {
+            (index + options.len() - 1) % options.len()
+        };
+        match options[next].clone() {
+            Some(drive) => self.cd_image = Some(drive),
+            None if current.is_some() => self.cd_image = None,
+            None => {}
+        }
     }
 
     fn host_monitor_label(&self) -> String {
@@ -154,6 +196,9 @@ impl MachineSetup {
             F::Z3Ram => size_label(self.z3_ram),
             F::FloppyDrives => self.floppy_drives.to_string(),
             F::FloppySpeed => crate::floppy::speed_label(self.floppy_speed),
+            F::CdHostDrive => self
+                .cd_host_drive()
+                .map_or_else(|| "Off".to_string(), |drive| drive.display().to_string()),
             F::CdInsertDelay => {
                 if self.cd_insert_delay <= 0.0 {
                     "At boot".to_string()
@@ -394,6 +439,30 @@ impl MachineSetup {
                 AudioFilterMode::On => "Enabled".to_string(),
                 AudioFilterMode::Off => "Disabled".to_string(),
             },
+            // The Recording menu's names for these, cut down to what the
+            // value box holds: the format, and what choosing it means.
+            F::RecordingClipFormat => match self.clip_format {
+                crate::gifclip::ClipFormat::Gif => "GIF (256 cols)",
+                crate::gifclip::ClipFormat::Apng => "APNG (lossless)",
+            }
+            .to_string(),
+            F::RecordingVideoFormat => match self.video_format {
+                crate::config::VideoFormat::Avi => "AVI (lossless)",
+                crate::config::VideoFormat::Mp4 => "MP4 (H.264)",
+            }
+            .to_string(),
+            F::RecordingClipSeconds => match self.clip_seconds {
+                0 => "Disabled".to_string(),
+                secs => format!("{secs} s"),
+            },
+            // Automatic names the rate it comes to on this machine.
+            F::RecordingClipFps => match self.clip_fps {
+                0 => format!(
+                    "Auto ({} fps)",
+                    crate::gifclip::default_clip_fps(self.video)
+                ),
+                fps => format!("{fps} fps"),
+            },
             F::Filesys0Boot | F::Filesys1Boot | F::Filesys2Boot | F::Filesys3Boot => {
                 let (slot, _) = filesys_slot(field).expect("boot field");
                 match self.filesys_bootpri[slot] {
@@ -464,6 +533,14 @@ impl MachineSetup {
             }
             F::WhdloadWhdPackage | F::WhdloadSkickPackage => self.path_label(field, "(none)"),
             // Path/drive fields: the file name, or a placeholder.
+            F::CartridgeRom => self.path_label(
+                field,
+                match self.cartridge {
+                    Some(crate::cartridge::CartridgeModel::Hrtmon) => "(bundled HRTMon)",
+                    Some(crate::cartridge::CartridgeModel::Demon2) => "(choose a 256 KiB image)",
+                    None => "(none)",
+                },
+            ),
             F::Rom => self.path_label(field, "(bundled AROS)"),
             F::FmvRom if !self.fmv_fitted => "(no FMV module)".to_string(),
             F::FmvRom => self.path_label(field, "(bundled open FMV ROM)"),
@@ -483,6 +560,11 @@ impl MachineSetup {
             F::LideRom => self.path_label(field, "(bundled lide.rom)"),
             F::LideRomBank2 if self.lide_rom_bank2_disabled => "(none)".to_string(),
             F::LideRomBank2 => self.path_label(field, "(bundled cdfs.rom)"),
+            // A drive's name is all of it: `/dev/sr0` is not a file `sr0`.
+            F::CdImage if self.cd_host_drive().is_some() => self
+                .cd_host_drive()
+                .map(|drive| drive.display().to_string())
+                .unwrap_or_default(),
             _ if rows_contains_kind(field, RowKind::Path)
                 || rows_contains_kind(field, RowKind::Drive)
                 || rows_contains_kind(field, RowKind::FloppyMedia) =>
@@ -527,6 +609,7 @@ impl MachineSetup {
             ShaderMode::Scanlines,
             ShaderMode::Mask,
             ShaderMode::Crt,
+            ShaderMode::Tv,
         ];
         if let Some(path) = &self.shader_custom {
             options.push(ShaderMode::Custom(path.clone()));
@@ -659,6 +742,7 @@ impl MachineSetup {
             F::FloppySpeed => {
                 self.floppy_speed = cycle_slice(&FLOPPY_SPEEDS, self.floppy_speed, forward)
             }
+            F::CdHostDrive => self.cycle_cd_host_drive(forward),
             F::CdInsertDelay => {
                 let secs = self.cd_insert_delay + if forward { 1.0 } else { -1.0 };
                 self.cd_insert_delay = secs.clamp(0.0, 60.0);
@@ -697,12 +781,11 @@ impl MachineSetup {
             F::Mt32Lcd => {
                 self.mt32_lcd = cycle_slice(&Mt32Lcd::MENU_ORDER, self.mt32_lcd, forward);
             }
-            // Two states cycle the same either way round.
             F::Cartridge => {
-                self.cartridge = match self.cartridge {
-                    None => Some(crate::cartridge::CartridgeModel::Hrtmon),
-                    Some(_) => None,
-                }
+                use crate::cartridge::CartridgeModel::{Demon2, Hrtmon};
+                self.cartridge =
+                    cycle_slice(&[None, Some(Hrtmon), Some(Demon2)], self.cartridge, forward);
+                self.cartridge_rom = None;
             }
             F::PixelAspect => {
                 self.pixel_aspect = cycle_slice(&PIXEL_ASPECTS, self.pixel_aspect, forward)
@@ -1012,6 +1095,28 @@ impl MachineSetup {
                     usize::from(self.audio_stereo_separation),
                     forward,
                 ) as u8
+            }
+            F::RecordingClipFormat => {
+                self.clip_format = cycle_slice(
+                    &crate::gifclip::ClipFormat::MENU_ORDER,
+                    self.clip_format,
+                    forward,
+                )
+            }
+            F::RecordingVideoFormat => {
+                self.video_format = cycle_slice(
+                    &crate::config::VideoFormat::MENU_ORDER,
+                    self.video_format,
+                    forward,
+                )
+            }
+            F::RecordingClipSeconds => {
+                self.clip_seconds =
+                    cycle_nearest(&CLIP_SECONDS_STEPS, self.clip_seconds as usize, forward) as u32
+            }
+            F::RecordingClipFps => {
+                self.clip_fps =
+                    cycle_nearest(&CLIP_FPS_STEPS, self.clip_fps as usize, forward) as u32
             }
             field if Self::boot_field_drive(field).is_some() => {
                 // The arrows only move a live priority; a drive whose Bootable

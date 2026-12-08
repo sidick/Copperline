@@ -121,6 +121,8 @@ pub struct RawConfig {
     #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) parallel: RawParallel,
     #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) video_slot: RawVideoSlot,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) whdload: RawWhdload,
     /// `[[filesys]]` host-directory mount entries, in file order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -128,6 +130,9 @@ pub struct RawConfig {
     /// `[[host_disk]]` real host disks, in file order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) host_disk: Vec<RawHostDisk>,
+    /// `[[tape]]` SCSI tape drives, in file order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tape: Vec<RawTape>,
     /// `[[zorro]]` board entries, configured in file order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) zorro: Vec<RawZorroBoard>,
@@ -373,8 +378,8 @@ impl RawConfig {
 
     /// Layer menu settings changed in a full-build session over this
     /// configuration: the player's set ([`Self::merge_player_settings`])
-    /// plus the emulation, input and display settings only the full menu
-    /// offers. Fields the overlay leaves unset keep their value.
+    /// plus the emulation, input, display and recording settings only the
+    /// full menu offers. Fields the overlay leaves unset keep their value.
     #[cfg(feature = "frontend")]
     pub(crate) fn merge_menu_settings(&mut self, overlay: &RawConfig) {
         fn take<T: Clone>(base: &mut Option<T>, over: &Option<T>) {
@@ -392,6 +397,10 @@ impl RawConfig {
             &mut self.emulation.warp_speed,
             &overlay.emulation.warp_speed,
         );
+        take(
+            &mut self.emulation.warp_input_yield,
+            &overlay.emulation.warp_input_yield,
+        );
         take(&mut self.floppy.speed, &overlay.floppy.speed);
         take(&mut self.display.status_bar, &overlay.display.status_bar);
         take(
@@ -403,6 +412,14 @@ impl RawConfig {
             &overlay.input.mouse_sensitivity,
         );
         take(&mut self.clipboard.share, &overlay.clipboard.share);
+        take(
+            &mut self.recording.video_format,
+            &overlay.recording.video_format,
+        );
+        take(
+            &mut self.recording.clip_format,
+            &overlay.recording.clip_format,
+        );
     }
 
     /// The keys whose values differ between `self` and `before`, as a
@@ -491,7 +508,7 @@ pub(crate) struct RawDisplay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) phosphor: Option<f32>,
     /// Window shader pass: "none" (default), "scanlines", "mask", "crt",
-    /// or the path of a `.wgsl` file.
+    /// "tv", or the path of a `.wgsl` file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) shader: Option<String>,
     /// Shader mix, 0.0 (invisible) to 1.0 (full effect, the default).
@@ -675,6 +692,29 @@ pub(crate) struct RawHostDisk {
     pub(crate) read_only: Option<bool>,
 }
 
+/// `[[tape]]`: a SCSI tape drive on the `[scsi]` controller, with its
+/// cartridge.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawTape {
+    /// SCSI ID (0-6) the drive answers on.
+    pub(crate) unit: u8,
+    /// The cartridge: a host directory (one file per tape file) or a
+    /// single host file (a tape holding one tape file).
+    pub(crate) path: String,
+    /// The cartridge's write-protect tab. Absent means writable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) write_protect: Option<bool>,
+    /// "directory" or "file". Absent takes it from what `path` is, and a
+    /// path with nothing at it is a new directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<String>,
+    /// How much data the tape holds ("150M", "2G"). Absent means no end
+    /// short of the host's disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capacity: Option<String>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawFilesysMount {
@@ -800,6 +840,44 @@ pub(crate) struct RawSerial {
     /// transport has no inbound side).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) session: Option<String>,
+}
+
+/// `[video_slot]`: the card in the A2000/A3000/A4000 video slot.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawVideoSlot {
+    /// `none` (default) or `toaster` (NewTek Video Toaster 4000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) card: Option<String>,
+    /// The card's host folder (the Toaster's "Amiga Toaster Files": input,
+    /// output and Flyer folders). Default: `Amiga Toaster Files` in the
+    /// emulator's own folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) media: Option<String>,
+    /// Open a window per card video output (the Toaster's Preview and
+    /// Program monitors). Default true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) monitors: Option<bool>,
+    /// Let the Toaster put its interface over the Preview output when the
+    /// switcher asks (its preview-overlay preference). Default false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) preview_overlay: Option<bool>,
+    /// Also mount the card's host folder in the Amiga as a volume of this
+    /// name (e.g. "ToasterFiles"), so the Toaster software can load and
+    /// save there and the control link can reach the Amiga. Default: not
+    /// mounted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) volume: Option<String>,
+    /// Also fit a NewTek Video Flyer (the Zorro II card that records and
+    /// plays clips into the Toaster's inputs 3 and 4). Needs `card =
+    /// "toaster"`. Default false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) flyer: Option<bool>,
+    /// With a Flyer fitted, also start the clip converter window
+    /// (`flyer-convert`, beside the emulator) when a windowed machine
+    /// starts. Default true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) converter: Option<bool>,
 }
 
 /// `[parallel]` peripheral selection for the Amiga Centronics parallel port.
@@ -1280,7 +1358,7 @@ pub(crate) struct RawClipboard {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawCartridge {
-    /// Which cartridge: "none" (the default) or "hrtmon".
+    /// Which cartridge: "none" (the default), "hrtmon" or "demon2".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
     /// A cartridge image of the user's own instead of the bundled one.
@@ -1292,13 +1370,23 @@ pub(crate) struct RawCartridge {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawRecording {
-    /// Emulated seconds the window keeps for Save Clip as GIF (default
+    /// Emulated seconds the window keeps for Save Clip (default
     /// 10; 0 disables the ring).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) clip_seconds: Option<u32>,
     /// Clip frame rate (default 0 = 25 on PAL, 30 on NTSC).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) clip_fps: Option<u32>,
+    /// What Save Clip writes: "gif" (the default) or "apng".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) clip_format: Option<String>,
+    /// What Record Video writes: "avi" (the default) or "mp4".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) video_format: Option<String>,
+    /// The ffmpeg an MP4 recording is made with, when the one on the
+    /// `PATH` is not the one to use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ffmpeg: Option<String>,
     /// Retired preference, accepted so existing saved configs still load.
     #[serde(skip_serializing)]
     pub(crate) native_screenshot_button: Option<bool>,
@@ -1478,8 +1566,10 @@ pub(crate) struct RawCd {
     /// after the boot screen).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) insert_delay: Option<f64>,
-    /// CD32 NVRAM (save game EEPROM) backing file. Defaults to
-    /// "cd32-nvram.bin" on CD32 machines.
+    /// The CD machine's battery-backed save memory backing file: the
+    /// CD32's NVRAM (save game EEPROM), default "cd32-nvram.bin", or the
+    /// CDTV's bookmark RAM, default "cdtv-bookmark.bin". On a CDTV an
+    /// empty string keeps the bookmark RAM session-only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) nvram: Option<String>,
 }
@@ -1545,6 +1635,11 @@ pub(crate) struct RawEmulation {
     /// UI warp/turbo speed: "2x", "4x", "8x", "16x", or "max" (default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) warp_speed: Option<String>,
+    /// Whether warp drops to real-time pacing while the operator holds a
+    /// host key or a button on the guest's mouse, and briefly after
+    /// (default true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) warp_input_yield: Option<bool>,
     /// Warp boot: run unpaced from power-on until the boot storage has
     /// been idle for `warp_boot_idle` emulated seconds (default false).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1671,6 +1766,9 @@ pub(crate) struct RawMachine {
     /// exercise the diagnostic tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mem_controller: Option<String>,
+    /// Super Buster package revision on an A3000 or A4000.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) buster_revision: Option<u8>,
     /// Skip the ROM's scsi.device. Defaults to true only when the machine's
     /// built-in disk controller (Gayle or A4000 IDE, A3000 SDMAC SCSI) has no
     /// drives configured, where the driver would only cost boot time probing
@@ -1763,6 +1861,9 @@ pub(crate) struct RawAudio {
     /// `--audio-stems` runs that don't pass `--audio-stems-mode` explicitly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stem_granularity: Option<String>,
+    /// Milliseconds of sound kept ahead of the host's output device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) live_lead_ms: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]

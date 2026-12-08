@@ -46,13 +46,60 @@ control register at `$DE0003` (refresh rate, page/burst/skip modes, DRAM
 geometry) and the read-only version register at `$DE0043` -- `$0D` for
 the A3000's Ramsey-04, `$0F` for the A4000's Ramsey-07, a distinction
 that matters because the two parts disagree about control bit 4
-(Ramsey-04 DRAM width versus Ramsey-07 cycle-skip mode). Refresh and the
-speed modes have no observable effect in an emulator that never loses a
-DRAM cell, but the bits store and read back because Kickstart and the
-diagnostic tools write a mode and spin until they read it back, and the
-geometry bits are seeded to describe DRAM parts matching the fitted RAM
-size so sizing probes agree with the RAM that answers. Only the register
-file lives in `ramsey.rs`; the RAM bank itself is `memory::Memory::mb_ram`.
+(Ramsey-04 DRAM width versus Ramsey-07 cycle-skip mode). Every bit has a
+power-up default: page, burst and wrap off, the depth bit from the board's
+RSIZE jumper (taken to match the fitted RAM), the Ramsey-04 width bit set,
+and the refresh rate from the RSPEED input, which selects 238 clocks on a
+25 MHz board. Only a power cycle reloads them. The /RESET line does not
+reach the register, so a warm reboot starts in whatever mode the last
+session left. A control write takes effect at
+the next refresh: until then Ramsey keeps the previous refresh rate and
+page, burst and skip modes. The register reads back the written byte
+immediately. Commodore's specification says the value cannot be read back
+before that refresh, but detection code such as SysInfo's writes a mode
+and reads it back on the next instruction with no retry, and would report
+no Ramsey (and skip its Gary probe) on most boots under that rule.
+Kickstart spins until it reads its value back, so it works either way.
+The read-back delay has not been measured on a board. The rate field
+selects 154, 238 or 380 board clocks between refreshes, or disables
+refresh. When software restarts a stopped counter, Copperline schedules
+the first edge one newly selected interval later.
+
+In precise mode a stock 25 MHz motherboard access costs five board clocks,
+or four with Ramsey-07 cycle skip. Page mode models static-column DRAM. An
+open row costs three clocks to access and a switch to another row costs
+seven. Refresh closes the row. A cache burst adds two clocks per following
+longword. WRAP permits a burst to continue at the beginning of the same
+16-byte line. These timings apply to the physical Ramsey aperture, down to
+`$07000000`. JIT retains its ideal accelerator-memory timing. [Commodore Ramsey specification](https://github.com/nonarkitten/amiga_replacement_project/blob/143ad5f1b5acae093ea66186e832a8ab4fb1bc0f/ramsey/390541-0x_Ramsey_specification.pdf)
+
+Fat Gary also drives the motherboard interrupt-enable input on U701. A
+write to bit 15 at `$DF809A` gates the chipset IPL lines at the CPU. The
+specification places the latch at that offset of the four 4 KiB pages
+`$DF8000`-`$DFBFFF`, but the part has no A2-A11 pins, so it cannot tell one
+offset from another: every write cycle in the range loads the latch from
+D31, the one data line Gary sees. The range is a 16-bit port, so that is
+the top bit of the byte on the upper data strobe. A long write runs two
+cycles and the second decides. A lone byte at an odd address is on the
+lower strobe and leaves the latch alone. Reset enables interrupts at this
+gate. Paula keeps
+its INTENA and INTREQ latches throughout, so re-enabling the gate exposes
+any request still pending. [Commodore Fat Gary specification](https://github.com/nonarkitten/amiga_replacement_project/blob/143ad5f1b5acae093ea66186e832a8ab4fb1bc0f/FatGary/390540-02_FatGary_specification.pdf)
+
+Fat Gary times the ROM cycle itself and ends it with `*STERM`. Two board
+jumpers on its ROMJP1 and ROMJP0 inputs select 5, 6, 7 or 8 CPU clocks; the
+access time the ROMs are allowed is one clock less, 160 to 280 ns at 25 MHz.
+The 25 MHz A3000 boards ship with J151 and J152 both at 1-2, eight clocks:
+the system ROMs need 250 ns, and 280 ns is the only 25 MHz setting that
+covers it. The A4000 ships with J151 at 1-2, six clocks (200 ns). The ROM
+is a 32-bit port, so one cycle delivers an aligned longword whatever the
+operand size, an operand across two longwords takes two cycles, and the
+second opcode word of a longword the CPU has just fetched costs none. In
+precise mode a ROM read is billed that way on both profiles; other boards
+keep the generic external cycle of four CPU clocks a word, and JIT bills
+ROM nothing. The CIA cycle on these boards (Fat Gary shortens ECLK's high
+time during a CIA access) is not modelled: it still follows the 68000 E
+clock rule. Golden probe `fatgary-romcycle`. [Commodore Fat Gary specification](https://github.com/nonarkitten/amiga_replacement_project/blob/143ad5f1b5acae093ea66186e832a8ab4fb1bc0f/FatGary/390540-02_FatGary_specification.pdf)
 
 Beyond Ramsey's four banks the big-box memory map reserves
 `$04000000`-`$06FFFFFF` for motherboard RAM expansion; on the A4000
@@ -81,6 +128,12 @@ byte-swaps the IDE bus, so IDENTIFY data words are low-byte-first while
 sector data passes through untouched -- Kickstart 3.1 expects exactly
 this. The absent-slave behaviour follows the WinUAE-verified model so
 device scans terminate correctly.
+
+When an ATA disk attaches, `AtaDrive::default_geometry` inspects the image's
+RDB header (`HardDriveImage::rdb_physical_geometry`) for valid ATA-addressable
+CHS geometry (1-16 heads, 1-255 sectors per track, cylinders fitting within
+the image) and falls back to 16 heads x 32 sectors per track when none is
+present.
 
 ### Gayle PCMCIA slot (`gayle.rs`, `pcmcia.rs`)
 
@@ -253,7 +306,8 @@ cache, unless the CDB sets FUA) has the data. The A2091 and SDMAC report
 the chip's next timed event to the idle fast-forward. Completion interrupts
 are delivered after a short emulated delay, and INT2 is the level `CNTR_INTEN && ISTR &
 (INTS|E_INT)` fed to Paula's PORTS latch each tick. DMAC bus-master
-cycles are not yet arbitrated against the CPU (TODO in `a2091.rs`).
+cycles on the A2000, A3000 and A4000 take one word per expansion grant.
+See [Buster and Super Buster](timing.md#buster-and-super-buster).
 
 The bundled ROM's driver runs inquiry, sense, and mode commands with
 asynchronous PIO. Sector transfers use the DMAC when the buffer address and
@@ -311,6 +365,94 @@ the register map, the ISTR bits, and a 32-bit DMA address counter
 (physically in Ramsey) instead of the Zorro II DMAC's 24-bit one.
 Kickstart's built-in `scsi.device` drives the pair directly, so there is
 no boot ROM to configure.
+
+### Tape drive (`scsi/tape.rs`)
+
+A `[[tape]]` entry attaches `ScsiTarget::Tape`, a SCSI-2 sequential-access
+target (peripheral type 1) that all three controllers drive like any other
+target: the host adapters only see a CDB turn into a data phase and a
+status.
+
+The tape is a row of *tape files*, each closed by a filemark, followed by
+end-of-data. The cartridge is a host directory with one host file per tape
+file in name order (regular files and links to them; hidden files and
+subdirectories are not part of the tape), or a single host file, which is a
+tape holding exactly one tape file when the file exists and a blank tape
+when it does not. A path with nothing at it is created as a directory
+unless the configuration says `kind = "file"`. The host files hold only
+data, so a `tar` archive is a tape file as it stands. The position is a
+tape file number and a byte offset; the tape file after the last is
+end-of-data.
+
+The drive keeps its tape files as names inside the cartridge, never as
+paths, and makes the host path of each from the configured cartridge
+(`ScsiTape::file_path`). Files the guest writes are named `NNNNN.tape`, or
+`~NNNNN.tape` and its like when a file already there would outrank that
+(`new_file_name`): always after the last existing name, and no longer for
+the thousandth file than for the first. Three things bound what a guest can
+make the host do: a directory holds at most `MAX_TAPE_FILES` tape files, a
+configured `capacity` bounds the data, and a single-file cartridge has room
+for one tape file -- data for a second fails with VOLUME OVERFLOW and the
+EOM bit as the physical end of a tape does, while further filemarks, which
+only mark the end of the data again, are accepted.
+
+Two consequences of storing bare data are part of the model rather than
+accidents of it. Host files carry no record marks, so the drive's block
+length decides how a tape file is blocked: a fixed block length (512 at
+power-on, set by MODE SELECT) reads it as blocks of that length, and a
+shorter last block is an incorrect-length block; variable-block mode
+(length 0) gives each READ the bytes it asks for up to the end of the tape
+file, and SPACE over blocks there counts in units of the last block moved.
+And every tape file ends in a filemark whether or not the initiator wrote
+one, so WRITE FILEMARKS steps to the next tape file and each further
+filemark makes an empty one. Writing anywhere cuts the tape there, as
+sequential-access writing does.
+
+Exception conditions are reported as CHECK CONDITION with fixed-format
+sense, the valid bit set and the residue in the information field
+(requested minus done, in blocks for a fixed-block command and bytes for a
+variable one, negative when a block was longer than the buffer or the
+motion was backward): FILEMARK when a read or space ran into the end of a
+tape file (the head ends past the filemark going forward, on its
+beginning-of-tape side going backward); EOM at beginning-of-tape and on
+the overflowing write; ILI for a block that is not the length asked for
+(SILI suppresses the report for a short block in variable mode); and BLANK
+CHECK, end-of-data detected, at EOD. UNLOAD leaves the cartridge in the
+drive but not ready (LOGICAL UNIT NOT READY, INITIALIZING COMMAND
+REQUIRED) until LOAD, which rewinds and re-reads the directory.
+
+A tape with a `capacity` has an early-warning zone, its last 1/32nd (at
+most 1 MiB): a write or filemark that leaves the head inside it is carried
+out and reported with NO SENSE, EOM and a zero residue. A write that
+reaches the end places the whole blocks that fit (a variable block is
+placed whole or not at all) and reports VOLUME OVERFLOW with the residue; a
+write none of which fits gets no data phase. A data phase that ends short
+of the command's count is reported as ABORTED COMMAND with the residue,
+after the whole blocks that did arrive are written.
+
+The command set is TEST UNIT READY, REWIND, REQUEST SENSE, READ BLOCK
+LIMITS, READ(6), WRITE(6), WRITE FILEMARKS, SPACE (blocks, filemarks,
+end-of-data), INQUIRY, MODE SENSE(6)/MODE SELECT(6) with the block
+descriptor and the device configuration page, RESERVE/RELEASE, ERASE,
+LOAD/UNLOAD, SEND DIAGNOSTIC and PREVENT/ALLOW MEDIUM REMOVAL. Not
+modelled: setmarks, partitions, READ POSITION and LOCATE, and tape motion --
+every command completes at once, like a disk target without drive
+mechanics.
+
+Save states: the state holds the drive (cartridge path and kind, head
+position, mode parameters, sense) and the names its tape files had, never
+paths to them. `ScsiTape`'s `Deserialize` registers the cartridge with
+`hostbind` (as `opened` does when the configuration attaches it), reads the
+cartridge again, and reconciles: if the names differ from the saved ones or
+the saved head position is not on the tape any more, it warns and moves the
+head to the nearest position there is (the end of a shortened tape file,
+or end-of-data); a cartridge that cannot be read at all leaves the drive
+unloaded. So a changed cartridge shows at load time, not as a medium error
+later, and nothing in a state can make the drive touch a file outside its
+cartridge. The cartridge's contents are not part of the state, and host
+writes are not undone by loading one, as with a hard-disk image.
+`guest/tape-test` drives the target through
+`scsi.device` end to end (`tests/scsi_tape.rs`).
 
 ### Shared drive backend
 
@@ -395,7 +537,8 @@ when a READ is issued and offers each DRQ block when its last sector is in
 the buffer, holding BSY until then; a WRITE takes blocks (its first one
 included) while the buffer has room and completes when the media (or, with write cache, the buffer)
 has the data. A pending step's due time caps the emulator's STOP-state
-idle fast-forward (`Bus::next_storage_event_cck`), so a guest waiting on
+idle fast-forward (`Bus::storage_deadlines`, part of the CPU's event
+horizon), so a guest waiting on
 the disk interrupt is woken on time. A drive spinning up from power-on
 (`spin_up`) reads back BSY alone and ignores commands; SEEK, IDLE/STANDBY
 (immediate or with the timer, which `DriveMechanics::set_standby_timer`
@@ -520,7 +663,7 @@ part of the state (`docs/internals/savestate.md`).
 
 Microsoft's Virtual Hard Disk container, which WinUAE creates and attaches
 hardfiles in (as do Windows Disk Management, Virtual PC, VirtualBox and
-`qemu-img -f vpc`), is recognised by its 512-byte `conectix` footer --
+`qemu-img -f vpc`), is recognized by its 512-byte `conectix` footer --
 sniffed by content after the gzip and CHD checks, so a VHD named `.hdf`
 opens as one and a raw image named `.vhd` opens raw. The footer's disk
 type picks the layout:
@@ -894,7 +1037,9 @@ provides a compatible ABI at `$F0FF60` (see
 The same `UaeLib` instance serves WinUAE's write-only printf ports at `$BFFF00`
 (arguments) and `$BFFF04` (format pointer), implemented in
 `uaelib/debug_port.rs`. The CPU bus decodes these writes after real RAM/ROM
-and before the CIA windows, preserving the ordinary unmapped-write timing.
+and before the CIA windows, and bills them as the hardware decode of those
+addresses would: an E-clock cycle with neither CIA selected on a Gary board,
+an unmapped write elsewhere.
 Reads and neighbouring addresses keep their normal hardware decode. Word
 transfers within one instruction are assembled in either order; a provisional
 high-word argument is replaced by the completed longword. The instruction-fetch
@@ -915,6 +1060,21 @@ argument queue and partial-word latch. See
 The freezer cartridge models an Action Replay-style system monitor mapped in
 memory and entered through a level-7 NMI (see
 [Configuration](../guide/configuration.md#freezer-cartridge)).
+
+DeMoN II decodes a 256 KiB EPROM at $A80000 and 1 MiB of SRAM at
+$AC0000. The board snoops CPU writes to $DFFxxx into $AFFxxx even in
+stealth mode. A trigger exposes the bank and raises IPL7. The CPLD drives
+the EPROM during vector reads and hides the bank on the first external
+program fetch after entry. The 68000/68010 core uses ordinary bus reads for
+prefetch, so Copperline also checks the instruction address before its
+operands access the bus. The low two bits at $A80001 report the cause
+and arm the CIA triggers on writes.
+
+The default jumpers enable stealth mode. The supplied image is read-only,
+and the USB FIFO reports an unplugged host. An accelerated CPU uses the
+precise execution path while this cartridge is fitted.
+See the [board CPLD](https://github.com/gerbilbyte/DeMoN2/blob/b6bcdb21d9550fc0ef6109e72d9445ffbda231a2/Quartus/DeMoN.v).
+
 The bundled implementation is HRTMon 2.39 assembled for the UAE cartridge
 target (`hrtmon-rom/`, installed as `assets/hrtmon/hrtmon.rom`).
 
@@ -1066,6 +1226,46 @@ wasm call approaches the plugin fuel budget. The register/opcode contract,
 the pinned zz9000-sdk revision, and every firmware-latitude choice are
 specified in [](zz9k.md).
 
+## Z3660 RTG board (`z3660.rs`)
+
+Fitted with `[rtg] card = "z3660"` (and fitted by default on the `A3000` and
+`A4000` profiles, whose stock CPUs have a 32-bit address bus), the Z3660
+board presents the Z3660 accelerator's RTG core as a Zorro III autoconfig
+board (manufacturer `0x144B`, product `1`, 128 MiB window with the first
+64 MiB backed as board RAM -- Picasso96 VRAM from `+0x200000` and the
+`GFXData` blit-parameter mailbox at `+0x3200000`). The 32-bit register file
+sits at window offsets `$100..$800` (mode/pan/sprite/vblank status, blitter
+DMA and accelerator doorbells, firmware version `1.6`, palette upload mailbox,
+and monitor switch). The core blitter operations (fill, copy, invert,
+template, pattern, line, and planar) execute into VRAM on the doorbell, the
+four MNTVA pixel formats (8-bit paletted, 15-bit, 16-bit 565, 32-bit) scan
+out with hardware sprite compositing when the driver switches to RTG, and
+synthetic 60 Hz vblank status pulses drive `WaitVerticalSync`. The firmware
+byteswaps a blit's coordinates, pitches and offsets but not its `rgb` pen
+words or a planar-to-direct colour table, so a pen's pixel is the word's
+last byte at 8 bits, its first two bytes at 15 and 16 bits, and all four
+bytes at 32 bits. A planar-to-direct blit works in the pen domain, as the
+firmware's `p2d_rect` does: the destination pixel maps back to the first
+colour-table entry below `(1 << depth) - 1` that holds it (pen 0 if none),
+the minterm combines that pen with the source pen as a byte -- an inverted
+source covers only the enabled planes within the depth, while a complemented
+destination pen, like NOR, NAND and NEOR, is a whole byte -- and the result
+selects the entry stored. At 8 bits the firmware stores
+nothing. At 15 and 16 bits the firmware's lookup reads `dp[x]` through a
+32-bit pointer, comparing the pixel pair at byte `4x` with the whole entry
+word; the model compares pixel `x` with the pixel the entry stores, which is
+what the lookup is for. p96cts, whose BltBitMap scenes passed under the
+earlier bitwise-colour model, has not been run against this one. `ACC_OP`
+surface ops remain stubbed.
+
+## Video Toaster 4000 and Video Flyer (`toaster/`, `flyer/`)
+
+The Video Toaster 4000 video-slot card (`[video_slot] card = "toaster"`) and
+its companion NewTek Video Flyer Zorro II board (`[video_slot] flyer = true`)
+are documented in the [video pipeline chapter](video.md) (see also the
+recovered hardware specifications under `docs/toaster/README.md` and the
+VTASC clip container format in `crates/flyerclip/FORMAT.md`).
+
 ## CDTV (`cdtv.rs`, `cdrom.rs`)
 
 The CDTV model pairs the DMAC (which autoconfigs ahead of the Zorro chain,
@@ -1079,10 +1279,61 @@ CD buffers in fast RAM when a board is fitted -- paced at single speed and
 raising the DMAC interrupt on completion. The drive handshake lines (SBCP,
 SCOR, STCH, STEN) and the drive/DAC control strobes run through a 6525 TPI
 in the same 64 KiB window. CD audio streams into the shared mixer ring like
-the CD32's; subcode payload (CD+G) is not implemented, so SCOR pulses while
-the motor runs but SBCP never presents data. The 256 KiB extended ROM sits
-at `$F00000`, and the battery-backed bookmark RAM at `$DC8000` (16 KiB,
-mirrored to `$DCFFFF`) is session-only: it is not yet persisted to a file.
+the CD32's.
+
+The drive's subcode output is wired to the 6525, and the model follows the
+wire. With nothing playing, SCOR pulses once per CD frame (75 Hz) and SBCP
+stays quiet. While a sector plays, its 96-byte subcode frame (below) is
+clocked out behind it: SCOR marks the frame, then one byte per subcode
+symbol period follows -- 98 symbols span the 1/75 s frame, so the period is
+`CCK_PER_CD_FRAME / 98` colour clocks, 7350 bytes a second. Each byte lands
+on port A and raises SBCP (port C bit 0, active low, and the 6525's
+interrupt latch); reading port A takes SBCP away, and a byte nobody read is
+replaced by the next, as in the shift register. Port A presents the symbol
+bit-reversed (P in bit 0 ... W in bit 7), per WinUAE's `cdtv.cpp`. Starting,
+pausing or stopping a play abandons the frame in transit. Data reads do not
+produce subcode bytes. The drive reports its next symbol and its next
+sector to the idle fast-forward (`CdtvController::next_event_cck`), so a
+CPU asleep in STOP between subcode bytes is woken for each one rather than
+sleeping past them. Symbols are clocked in emulated time whatever the host
+tick size, so a device tick that spans several symbol periods delivers only
+the last of them, exactly as a guest that did not read for that long would
+find.
+
+Three things here are not verified against hardware or a real CD+G disc,
+none of which was available: the port A bit order (taken from the
+reference); the layout of stored subcode (below); and pause, where the
+model follows the reference -- a paused drive raises no SCOR at all,
+neither frames nor the idle pulses, although a real drive holding its
+position may well keep decoding subcode there. A known gap: a frame is
+produced only for a sector that actually plays, and a play is held back
+while the host mixer's ring is full, so subcode stalls with it. A CD+G disc therefore plays its graphics data out to
+the guest when the image stored it, and any disc delivers its Q position.
+
+The 256 KiB extended ROM sits
+at `$F00000`. The battery-backed bookmark RAM at `$DC8000` (16 KiB,
+mirrored to `$DCFFFF`) persists to a raw image file (`[cd] nvram`, default
+`cdtv-bookmark.bin` in the nvram folder). The default file is only given to
+a machine once a frontend has asked for it (`cdtv::set_default_bookmark_file`,
+which `main` sets from `--factory`), so tests, library users and `--factory`
+runs start blank and stay reproducible; a configured file is always used.
+A file that cannot be read, or that is longer than the RAM, is never bound.
+The RAM is plain SRAM with no
+transaction to mark the end of a save, so the controller tracks whether the
+RAM differs from the file -- only a write that changes a byte counts -- and
+writes the whole image a quarter of an emulated second after the first
+unwritten change, on a system reset, and when the controller is dropped.
+Each save goes to a temporary file beside the image and is renamed over it,
+never written in place, so the previous image survives a failed save; a
+failed save stays pending and is retried at the next interval. The file is
+the running session's, not the machine's: it is not part of a save state,
+and on a state load the restored controller takes the live one's file over
+and, if its RAM differs, writes the restored contents
+(`CdtvController::adopt_bookmark_file_from`, from
+`Bus::adopt_host_resources`). A machine with a backing file is excluded
+from run-ahead for the same reason as one with a persistent CD32 EEPROM: a
+host write cannot be rewound. The credit-card memory slot at `$E00000` is
+not modelled.
 `[cd] insert_delay` (which the CD32 drive also honours) holds the disc out
 of the tray for that many emulated seconds, for discs that only boot when
 inserted after the boot screen.
@@ -1102,9 +1353,24 @@ Every sector the pickup delivers, data read or CD-DA play alike, comes with
 its 96-byte subcode frame: with the subcode flag enabled Akiko DMAs it into
 the misc page's subcode area (alternating 128-byte halves, `$FFFF $0000` end
 marker, offset register advanced by 100) and raises the subcode interrupt.
-Image formats carry no subchannel data, so the Q channel is regenerated from
-the TOC as an ADR 1 position packet (control, track, index, track-relative
-and absolute MSF in BCD, CRC) with P and R-W blank. That stream is what the
+The frame comes from the image layer (`CdImage::subcode_frame`,
+`cdrom/subcode.rs`), which the CDTV drive shares: one symbol per byte, P in
+bit 7 through W in bit 0. Most images carry no subchannel data, so the Q
+channel is regenerated from the TOC as an ADR 1 position packet (control,
+track, index, track-relative and absolute MSF in BCD, CRC) with P and R-W
+blank. An image that stored its subcode supplies R-W, which is where CD+G
+graphics and CD-TEXT live (the three layouts are as their formats are
+documented, unverified against a real CD+G image): a CloneCD-style `.sub` file beside a
+single-file cue or ISO image (96 bytes per sector, channel after channel,
+checked against the image's sector count and reopened with the image on a
+state load), a CHD track marked `SUBTYPE:RW_RAW`, or a cue sheet `CDG`
+track (2448-byte sectors: the 2352 audio bytes, then the 96 subcode bytes
+one symbol per byte). Stored P and Q are
+passed through only when the stored Q packet's CRC verifies; rippers
+commonly leave them blank, and then the regenerated position takes their
+place. Not read: a CHD's "cooked" `SUBTYPE:RW` (packs already
+de-interleaved and corrected, which is not what a drive delivers). That
+stream is what the
 Kickstart `cd.device` turns into `CD_ADDFRAMEINT` server calls and
 `CD_QCODEMSF`/`CD_QCODELSN` positions, and the drive's SubQ command reports
 the same position while a play is running or paused (regression example:
@@ -1194,7 +1460,9 @@ behaviours gate that transport, both pinned against a real CD32 (a filmed
 cold boot plus the `tools/cd32-probe` rows): a freshly loaded disc pays the
 mechanism's spin-up before the first lead-in dump delivers entries (~8.8 s
 from a cold power-on, ~3.5 s for a change on a warm drive; a guest reset
-keeps the disc spinning, so warm reboots skip it), and an in-flight dump is
+keeps the disc spinning, so warm reboots skip it, and does not stop the
+tray either, so a disc loaded just before a reset still lands when the tray
+settles, as the CDTV drive's does), and an in-flight dump is
 finished before the drive acts on the next queued command. Together these
 hold the Kickstart driver's first TOC transaction -- and every I/O request
 queued behind it, the boot screen's one-shot `CD_CHANGESTATE` included --
@@ -1263,7 +1531,7 @@ The next parsed packet rebases the counter to its visible index, even if the
 producer queued several packets under one comparator value.
 
 `cdrom.rs` parses cue sheets (single- or multi-file; MODE1/2048,
-MODE1/2352, MODE2/2336, MODE2/2352, and AUDIO tracks;
+MODE1/2352, MODE2/2336, MODE2/2352, AUDIO, and CDG tracks;
 `PREGAP`/`POSTGAP` as unstored zero-fill
 extents, like a CHD's gaps) for both machines and the SCSI/ATAPI drives,
 and lays every `FILE` out as a run of extents over a byte-addressed
@@ -1297,6 +1565,66 @@ test holds it to that down to 8 kbps streams.
 A save state records each file's path, format, and sector byte length and
 reopens (re-indexes) it on load.
 
+## Host optical drives (`cdrom/host.rs`)
+
+A host CD/DVD drive is a third `CdImage` backend beside the plain-file and
+CHD ones, so every CD consumer (SCSI and ATAPI targets, Akiko, the CDTV
+drive) reads a real disc through the same `read_data_sector`/
+`read_audio_sector`/`read_raw_sector`/`subcode_frame` calls as an image.
+`CdImage::load` recognises a drive name before it looks at extensions: a
+drive letter with nothing after it, or `\\.\X:`, that `GetDriveTypeW`
+calls a CD-ROM on Windows; an `sr` block device (major 11) on Linux; the
+whole medium of an `IOCDMedia`/`IODVDMedia`/`IOBDMedia` on macOS. Only
+paths written as devices are ever looked up, so image paths cost nothing.
+
+The platform backends are small: the table of contents, and reads by area
+-- cooked 2048-byte user data, CD-DA frames, and for a CD-ROM XA track the
+2336 bytes after a Mode 2 sector's header (`TrackKind::Mode2_2336`). Only
+calls an unprivileged user may make are used, so a CD drive needs none of
+the host-disk broker (`blockdev`); macOS shares its `authopen` path. The
+image layer synthesizes raw frames and regenerates Q subcode exactly as for
+a cooked image without stored subcode. Per host:
+
+- Windows: the formatted TOC with LBA addresses for the tracks and the
+  full TOC (format 2) for each session's disc type; cooked data as a plain
+  read of `\\.\X:`, CD-DA and Mode 2 through `IOCTL_CDROM_RAW_READ`. Its
+  `XAForm2` fallback reads Form 2 only, so a Form 1 sector it refuses is
+  read cooked and rebuilt (`cdrom::mode2_form1_payload`: data subheader,
+  EDC, P/Q parity over a zeroed address).
+- Linux: the CD-ROM layer's TOC ioctls, with XA read from the mode byte of
+  each data track's first sector (`CDROMREADRAW`), since the sr driver's
+  own probe behind `CDROMMULTISESSION` is off by default (`xa_test`).
+- macOS: the full TOC with the MSF bit set, the form the SCSI layer
+  corrects from BCD. The whole node of CD media is 2352-byte frames
+  (`IOCDMedia::read` asks for area `$F8`), so every CD read is a
+  `DKIOCCDREAD`, data cut from whole sectors by the mode byte; only DVD and
+  Blu-ray media, read as one Mode 1 track, take plain 2048-byte reads.
+
+The controllers read a sector on the emulation thread when the guest's
+timing calls for it, which a drive that must seek or spin up cannot match.
+Reads therefore go through a cache of 16-sector runs (clipped to their
+track, so one read never mixes areas), and a worker thread fetches the
+eight runs after the last one read; a miss reads the run synchronously,
+and a run that fails is retried sector by sector so one bad sector costs
+only itself. The bytes never depend on the cache, so a host disc gives the
+same emulated timeline as an image of it.
+
+A disc is identified by its table of contents and, where it has a data
+track, a hash of that track's volume descriptor (sector 16), read as it
+goes in; audio is never hashed, since a second read of it need not match.
+Ejecting the emulated disc (`CdImage::release_host_drive`, from
+`ScsiCdRom::eject`; Akiko and the CDTV drop the image) closes the drive and
+empties the cache, so the host can eject the real disc. The drive is also
+let go when it reports a change of medium (Linux `CDROM_MEDIA_CHANGED` and
+drive status, the Windows media-change count; macOS revokes the descriptor
+instead), which every read that goes to the drive asks and a cached read
+asks at most every half second, and so does the worker before each run it
+fetches. A drive let go is reopened by the next read and must hold the same
+disc, or the read fails. A save state stores the drive name, table of
+contents, fingerprint, layout and whether the drive was let go
+(`CdImageState::Host`); a held drive is reopened and proved on load, one
+let go only when the guest reads it.
+
 ## RTC (`rtc.rs`)
 
 A four-bit battery clock at `$DC0000`, present on machines configured with
@@ -1311,12 +1639,47 @@ RP5C01's battery RAM persists to `[machine] battmem` (default
 `battmem.nvram`) in the `.nvram` layout WinUAE and Amiberry use, so AmigaOS
 `battmem.resource` settings survive a power cycle.
 
-Reads reflect the host's local time; guest writes only affect the emulated
-latch, bank, and control state (and the RP5C01's battery RAM), never the
-host clock. A seed (`[machine] rtc_time`, `--rtc-time`) replaces the host
-clock: the chip powers on reading the seed and ticks with emulated time, so
-reads are reproducible byte-for-byte, and `rtc_frozen` stops the tick
-altogether (see [](../guide/configuration)).
+Until the guest touches the counters, reads reflect the time source: the
+host's local time, or a seed (`[machine] rtc_time`, `--rtc-time`), which
+replaces the host clock: the chip powers on reading the seed and ticks with
+emulated time, so reads are reproducible byte-for-byte, and `rtc_frozen`
+stops the tick altogether (see [](../guide/configuration)).
+
+The counters themselves are read/write, as on both parts. Stopping the
+clock or writing a digit detaches the chip from the time source: it then
+holds its own BCD digit counters (a digit is loaded exactly as written, so
+the order of a multi-digit update does not matter) and carries once per
+second of the time source by the part's rules:
+
+- the day of the week is a free-running counter, not derived from the
+  date;
+- the MSM6242 takes the leap year from the year digits (divisible by
+  four); the RP5C01 from its leap-year counter (block 1, select B; 0 is a
+  leap year), which counts up with the year;
+- 12-hour mode reads 12, 1 .. 11 with the PM flag in the ten-hours digit
+  (bit 2 on the MSM6242, bit 1 on the RP5C01); changing the 24/12 select
+  does not convert the digits.
+
+The MSM6242's CF register holds STOP, REST and the 24/12 select: the clock
+counts while STOP and REST are both clear, and REST clears the divider
+below the seconds, so the first carry after a restart is one whole second
+later. HOLD freezes the registers for reading without stopping the divider;
+BUSY reads 1 for 190 microseconds after each carry; writing the 30-second
+adjust bit rounds the seconds to the nearest minute, restarts the divider
+and clears itself. TEST is not modelled. On the RP5C01, MODE's TIMER EN
+stops and starts the carries (the divider keeps its count across the
+stop) and RESET bit 1 clears the divider.
+
+The reset line does not reach the counters. It returns the RP5C01's MODE to
+its power-on value, so a clock it finds stopped starts again at the instant
+of the reset. A 68000 `RESET` instruction leaves emulated time running; a
+keyboard reset takes it back to zero, and with it a chip still mirroring a
+seed, while counters the guest has set count on from where they stand.
+
+A time the guest sets lasts for the session and its save states. The host
+clock is never changed, and a power cycle or a new `rtc.set` starts again
+from the time source. Tests: the `msm6242_*` and `rp5c01_*` tests in
+`rtc.rs`.
 
 The part is four bits wide and wired to the low byte lane alone, so it answers
 on odd addresses while the even lane floats with the bus -- with or without a
@@ -1351,14 +1714,21 @@ cross-checked against real-hardware-validated replacement keyboard
 firmware. Only transitions made while the window has the focus count:
 a key already down when it gains the focus (typically the shortcut that
 switched to it, whose release the window manager keeps) reaches the
-machine only once it is pressed again. Mouse deltas
+machine only once it is pressed again. Losing the focus releases every
+key and keyboard-joystick control the host keyboard still holds, since
+their releases will go to another window. X11 and Windows report those
+releases themselves; macOS does not, and without this a Cmd-Tab away
+left Left Amiga (Cmd) held, so Intuition treated later clicks as screen
+drags. Scheduled and control-protocol key holds are not the host
+keyboard's and are left alone: they are timed in emulated time and end
+at their own release. Mouse deltas
 feed the mouse port's JOYxDAT quadrature counters (JOY0DAT for the usual
 port 1). Gamepads are read through `gilrs`
-with its bundled SDL controller database enabled: a recognised pad
+with its bundled SDL controller database enabled: a recognized pad
 resolves through a fixed standard layout, overridden per-UUID by the
 calibration described in [](../guide/ui), which records raw event codes
 (one per control, plus an optional alternate per direction so a stick
-and a d-pad can both steer) and is the only path for unrecognised pads.
+and a d-pad can both steer) and is the only path for unrecognized pads.
 A direction pair recorded on the two ends of one raw axis is reported
 as that stick's deflection as well, which is what the gamepad-mouse
 device paces the pointer by. On CD32 machines the pad
@@ -1413,8 +1783,8 @@ bus maps it back through the renderer's comparator origin
 (`bitplane::framebuffer_beam_position`) to the beam line and colour clock
 that paints that pixel and hands Agnus the target, and Agnus fires the
 latch as its counters sweep past that exact clock (`light_pen_sweep`),
-once per field, honouring BPLCON0 LPEN and ECS BEAMCON0 LPENDIS as
-before. The Denise output-pipeline delay is not subtracted -- a real pen
+once per field while BPLCON0 LPEN is set. ECS BEAMCON0 LPENDIS does not
+stop the latch: it makes VPOSR/VHPOSR read the running counters. The Denise output-pipeline delay is not subtracted -- a real pen
 reads late by the same clocks, and pen software calibrates it away. The
 tip switch / trigger is the port's third-button line (POTxX, read through
 POTGOR), because /FIRx is the pulse line and cannot also hold a switch;

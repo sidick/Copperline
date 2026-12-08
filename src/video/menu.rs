@@ -67,6 +67,11 @@ pub enum MenuAction {
     InsertPcmciaCard,
     /// Pull the card out of the PCMCIA slot.
     EjectPcmciaCard,
+    /// Put the disc in this host CD/DVD drive (`D:`, `/dev/sr0`) into the
+    /// machine's CD drive, ejecting whatever is there.
+    InsertHostCd(String),
+    /// Take the disc out of the machine's CD drive.
+    EjectCd,
 
     // Input.
     SetPortDevice(usize, PortDevice),
@@ -106,10 +111,20 @@ pub enum MenuAction {
     // Warp.
     ToggleWarp,
     SetWarpLimit(WarpSpeed),
+    /// Whether warp drops to real speed for held keys and clicks.
+    ToggleWarpInputYield,
 
     // Recording.
     ToggleRecord,
+    /// What the next Record Video writes.
+    SetVideoFormat(crate::config::VideoFormat),
+    /// What the next Save Clip writes.
+    SetClipFormat(crate::gifclip::ClipFormat),
     ToggleRecordInput,
+    /// Start or stop recording the video-slot card's Program output.
+    ToggleCardRecord,
+    /// Bring the video-slot card's monitor windows back into view.
+    ShowCardMonitors,
     SaveClip,
     SaveNativeScreenshot,
 
@@ -146,6 +161,8 @@ impl MenuAction {
                 | MenuAction::LoadRom
                 | MenuAction::InsertPcmciaCard
                 | MenuAction::EjectPcmciaCard
+                | MenuAction::InsertHostCd(_)
+                | MenuAction::EjectCd
                 | MenuAction::SaveState
                 | MenuAction::LoadState
                 | MenuAction::ResetMachine
@@ -481,9 +498,20 @@ pub struct MenuState<'a> {
     pub vsync: bool,
     pub warp: bool,
     pub warp_speed: WarpSpeed,
+    /// Warp yields to real-time pacing for live input
+    /// (`[emulation] warp_input_yield`).
+    pub warp_input_yield: bool,
     pub rewind: bool,
     pub recording: bool,
+    /// What Record Video writes (`[recording] video_format`).
+    pub video_format: crate::config::VideoFormat,
+    /// What Save Clip writes (`[recording] clip_format`).
+    pub clip_format: crate::gifclip::ClipFormat,
     pub input_recording: bool,
+    /// The video-slot card has outputs of its own (the Toaster's monitors),
+    /// and whether its Program output is being recorded.
+    pub card_outputs: bool,
+    pub card_recording: bool,
     pub autofire_hz: u8,
     pub run_ahead_frames: u8,
     pub joystick_input_mode: JoystickInputMode,
@@ -501,6 +529,14 @@ pub struct MenuState<'a> {
     /// an SRAM card with no file behind it by what it is.
     pub pcmcia_slot: bool,
     pub pcmcia_card: Option<String>,
+    /// Whether the machine has a CD drive, whether a disc is in it, the
+    /// host drive that disc is in (when it is a real one), and the host's
+    /// CD/DVD drives: the CD Drive category is offered only on a machine
+    /// with a drive, on a host with one to take discs from.
+    pub cd_drive: bool,
+    pub cd_disc: bool,
+    pub cd_host_drive: Option<&'a str>,
+    pub host_cd_drives: &'a [crate::cdrom::host::HostDrive],
     pub pixel_aspect: PixelAspect,
     pub overscan: Overscan,
     pub scaling: DisplayScaling,
@@ -644,6 +680,11 @@ pub fn build(s: &MenuState) -> Vec<MenuRow> {
     // most of the time, and the list it opens says what is in it.
     if s.pcmcia_slot {
         rows.push(MenuRow::submenu("PCMCIA Card", pcmcia_rows(s)));
+    }
+    // Images go in from the status bar's CD button; a disc in one of the
+    // host's own drives has no file to pick there, so the drives are here.
+    if s.cd_drive && !s.host_cd_drives.is_empty() {
+        rows.push(MenuRow::submenu("CD Drive", cd_rows(s)));
     }
 
     rows.extend([
@@ -1177,6 +1218,25 @@ fn pcmcia_rows(s: &MenuState) -> Vec<MenuRow> {
     vec![card, insert, eject]
 }
 
+/// The host's CD/DVD drives, each marked when its disc is the one in the
+/// machine, then Eject. A drive with no disc in it (or, on macOS, no name
+/// until one goes in) is shown but cannot be picked.
+fn cd_rows(s: &MenuState) -> Vec<MenuRow> {
+    let mut rows: Vec<MenuRow> = s
+        .host_cd_drives
+        .iter()
+        .map(|drive| {
+            let name = drive.name.as_deref().unwrap_or("-");
+            let label = clip_label(&format!("{name}  {}", drive.label()), 40);
+            let selected = drive.name.is_some() && drive.name.as_deref() == s.cd_host_drive;
+            MenuRow::choice(&label, MenuAction::InsertHostCd(name.to_string()), selected)
+                .available(drive.name.is_some() && drive.disc != Some(false))
+        })
+        .collect();
+    rows.push(MenuRow::action("Eject Disc", MenuAction::EjectCd).available(s.cd_disc));
+    rows
+}
+
 /// `label` cut to `room` characters, the last of them a `~` when anything
 /// was lost -- the mark the launcher's path rows use for the same thing.
 fn clip_label(label: &str, room: usize) -> String {
@@ -1236,11 +1296,51 @@ fn warp_rows(s: &MenuState) -> Vec<MenuRow> {
     vec![
         MenuRow::toggle("Warp Speed", MenuAction::ToggleWarp, s.warp),
         MenuRow::submenu("Warp Limit", limits),
+        MenuRow::toggle(
+            "Yield to Input",
+            MenuAction::ToggleWarpInputYield,
+            s.warp_input_yield,
+        ),
     ]
 }
 
 fn recording_rows(s: &MenuState) -> Vec<MenuRow> {
-    vec![
+    let mut rows = Vec::new();
+    if s.card_outputs {
+        rows.push(MenuRow::action(
+            if s.card_recording {
+                "Stop Toaster Program Recording"
+            } else {
+                "Record Toaster Program"
+            },
+            MenuAction::ToggleCardRecord,
+        ));
+        rows.push(MenuRow::action(
+            "Show Toaster Monitors",
+            MenuAction::ShowCardMonitors,
+        ));
+    }
+    let formats = crate::config::VideoFormat::MENU_ORDER
+        .iter()
+        .map(|f| {
+            MenuRow::choice(
+                f.menu_label(),
+                MenuAction::SetVideoFormat(*f),
+                s.video_format == *f,
+            )
+        })
+        .collect();
+    let clip_formats = crate::gifclip::ClipFormat::MENU_ORDER
+        .iter()
+        .map(|f| {
+            MenuRow::choice(
+                f.menu_label(),
+                MenuAction::SetClipFormat(*f),
+                s.clip_format == *f,
+            )
+        })
+        .collect();
+    rows.extend(vec![
         MenuRow::action(
             if s.recording {
                 "Stop Video Recording"
@@ -1249,6 +1349,7 @@ fn recording_rows(s: &MenuState) -> Vec<MenuRow> {
             },
             MenuAction::ToggleRecord,
         ),
+        MenuRow::submenu("Video Format", formats).with_value(s.video_format.short_label()),
         MenuRow::action(
             if s.input_recording {
                 "Stop Input Recording"
@@ -1257,12 +1358,20 @@ fn recording_rows(s: &MenuState) -> Vec<MenuRow> {
             },
             MenuAction::ToggleRecordInput,
         ),
-        MenuRow::action("Save Clip as GIF", MenuAction::SaveClip),
+        MenuRow::action(
+            match s.clip_format {
+                crate::gifclip::ClipFormat::Gif => "Save Clip as GIF",
+                crate::gifclip::ClipFormat::Apng => "Save Clip as APNG",
+            },
+            MenuAction::SaveClip,
+        ),
+        MenuRow::submenu("Clip Format", clip_formats).with_value(s.clip_format.short_label()),
         MenuRow::action(
             "Save Native Screenshot (1:1)",
             MenuAction::SaveNativeScreenshot,
         ),
-    ]
+    ]);
+    rows
 }
 
 /// The numbered slots, for either direction. A slot names what is in it,
@@ -1465,9 +1574,14 @@ mod tests {
             vsync: true,
             warp: false,
             warp_speed: WarpSpeed::Max,
+            warp_input_yield: true,
             rewind: false,
             recording: false,
+            video_format: crate::config::VideoFormat::Avi,
+            clip_format: crate::gifclip::ClipFormat::Gif,
             input_recording: false,
+            card_outputs: false,
+            card_recording: false,
             autofire_hz: 0,
             clipboard_share: false,
             clipboard_available: false,
@@ -1477,6 +1591,10 @@ mod tests {
             port_devices: [PortDevice::Mouse, PortDevice::Joystick],
             pcmcia_slot: false,
             pcmcia_card: None,
+            cd_drive: false,
+            cd_disc: false,
+            cd_host_drive: None,
+            host_cd_drives: &[],
             pixel_aspect: PixelAspect::Tv,
             overscan: Overscan::Tv,
             scaling: DisplayScaling::Smooth,
@@ -1519,6 +1637,71 @@ mod tests {
 
     fn find<'a>(rows: &'a [MenuRow], label: &str) -> Option<&'a MenuRow> {
         rows.iter().find(|r| r.label == label)
+    }
+
+    /// Recording offers both video formats, the one in force marked and
+    /// named on the row, and picking one leaves the menu up.
+    #[test]
+    fn recording_offers_the_video_format() {
+        use crate::config::VideoFormat;
+        let slots = empty_slots();
+        let none: [String; 0] = [];
+        for format in VideoFormat::MENU_ORDER {
+            let mut s = state(&none, &none, &none, &none, &slots);
+            s.video_format = format;
+            let rows = build(&s);
+            let recording = find(&rows, "Recording")
+                .and_then(|r| r.children())
+                .expect("recording");
+            let row = find(recording, "Video Format").expect("video format");
+            assert_eq!(row.value.as_deref(), Some(format.short_label()));
+            let choices = row.children().expect("formats");
+            assert_eq!(choices.len(), VideoFormat::MENU_ORDER.len());
+            for (choice, f) in choices.iter().zip(VideoFormat::MENU_ORDER) {
+                assert_eq!(choice.label, f.menu_label());
+                assert_eq!(choice.menu_action(), Some(&MenuAction::SetVideoFormat(f)));
+                assert_eq!(choice.marked(), f == format, "{}", choice.label);
+                assert!(
+                    !choice.closes_menu(),
+                    "picking {} closed the menu",
+                    f.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recording_offers_the_clip_format_and_names_it_on_save_clip() {
+        use crate::gifclip::ClipFormat;
+        let slots = empty_slots();
+        let none: [String; 0] = [];
+        for (format, save) in [
+            (ClipFormat::Gif, "Save Clip as GIF"),
+            (ClipFormat::Apng, "Save Clip as APNG"),
+        ] {
+            let mut s = state(&none, &none, &none, &none, &slots);
+            s.clip_format = format;
+            let rows = build(&s);
+            let recording = find(&rows, "Recording")
+                .and_then(|r| r.children())
+                .expect("recording");
+            let save_row = find(recording, save).expect("save clip row");
+            assert_eq!(save_row.menu_action(), Some(&MenuAction::SaveClip));
+            let row = find(recording, "Clip Format").expect("clip format");
+            assert_eq!(row.value.as_deref(), Some(format.short_label()));
+            let choices = row.children().expect("formats");
+            assert_eq!(choices.len(), ClipFormat::MENU_ORDER.len());
+            for (choice, f) in choices.iter().zip(ClipFormat::MENU_ORDER) {
+                assert_eq!(choice.label, f.menu_label());
+                assert_eq!(choice.menu_action(), Some(&MenuAction::SetClipFormat(f)));
+                assert_eq!(choice.marked(), f == format, "{}", choice.label);
+                assert!(
+                    !choice.closes_menu(),
+                    "picking {} closed the menu",
+                    f.label()
+                );
+            }
+        }
     }
 
     /// A port with nothing on it contributes no category: an empty list is
@@ -2019,6 +2202,73 @@ mod tests {
     /// An empty slot is a dimmed None with nothing to eject; a fitted one
     /// names its card in a caption -- drawn in the colour a value carries,
     /// as a loaded MT-32 ROM's name is -- and can be ejected.
+    #[test]
+    fn host_cd_drives_are_offered_on_a_machine_with_a_cd_drive() {
+        let none: [String; 0] = [];
+        let slots = empty_slots();
+        let drives = [
+            crate::cdrom::host::HostDrive {
+                name: Some("D:".to_string()),
+                description: "HL-DT-ST DVDRAM".to_string(),
+                disc: Some(true),
+            },
+            crate::cdrom::host::HostDrive {
+                name: Some("E:".to_string()),
+                description: String::new(),
+                disc: Some(false),
+            },
+            // A macOS drive with its tray empty has no node to name.
+            crate::cdrom::host::HostDrive {
+                name: None,
+                description: "MATSHITA DVD-R".to_string(),
+                disc: Some(false),
+            },
+        ];
+        let mut st = state(&none, &none, &none, &none, &slots);
+        st.host_cd_drives = &drives;
+        assert!(
+            find(&build(&st), "CD Drive").is_none(),
+            "no CD drive in the machine"
+        );
+
+        st.cd_drive = true;
+        let rows = build(&st);
+        let list = find(&rows, "CD Drive")
+            .expect("category")
+            .children()
+            .expect("children");
+        let labels: Vec<&str> = list.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "D:  HL-DT-ST DVDRAM (disc in)",
+                "E:  optical drive (no disc)",
+                "-  MATSHITA DVD-R (no disc)",
+                "Eject Disc",
+            ]
+        );
+        assert_eq!(
+            list[0].menu_action(),
+            Some(&MenuAction::InsertHostCd("D:".to_string()))
+        );
+        assert!(list[0].enabled && !list[1].enabled && !list[2].enabled);
+        assert!(!list[0].marked());
+        assert!(!list[3].enabled, "nothing to eject");
+
+        st.cd_disc = true;
+        st.cd_host_drive = Some("D:");
+        let rows = build(&st);
+        let list = find(&rows, "CD Drive").unwrap().children().unwrap();
+        assert!(list[0].marked());
+        assert!(list[3].enabled);
+
+        st.host_cd_drives = &[];
+        assert!(
+            find(&build(&st), "CD Drive").is_none(),
+            "no host drive to take a disc from"
+        );
+    }
+
     #[test]
     fn the_pcmcia_list_names_the_card_and_the_main_menu_does_not() {
         let none: [String; 0] = [];

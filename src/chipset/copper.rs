@@ -8,6 +8,7 @@
 
 #[cfg(test)]
 use super::agnus::{COLORCLOCKS_PER_LINE, PAL_LINES};
+use super::dma_ram::AsDmaRam;
 
 pub const DMACON_COPEN: u16 = 1 << 7;
 
@@ -82,10 +83,15 @@ impl CopperWait {
             return false;
         }
 
+        // The comparator tests the masked beam against the masked target, so
+        // the WAIT can release on line 255 only if some reachable horizontal
+        // position, once masked, reaches the target. Masking is not monotonic
+        // in hpos: with HE = $D6 the last position $E2 masks to $C2, but the
+        // earlier $D6 masks to $D6, so `WAIT $FFDF,$FFD6` releases at h=$D6.
         let horizontal_mask = mask & 0x00FE;
         let target_h = target & horizontal_mask;
-        let last_reachable_h = 0x00E2 & horizontal_mask;
-        target_h > last_reachable_h
+        let max_reachable_h = max_masked_value_up_to(0x00E2, horizontal_mask);
+        target_h > max_reachable_h
     }
 
     pub fn blitter_wait_enabled(self) -> bool {
@@ -140,13 +146,6 @@ impl CopperWait {
             let target_v = ((target >> 8) & 0x00FF) as u32;
             let target_h = (target & 0x00FE) as u32;
             let vlow = vpos & 0x00FF;
-            // Near the end of line 255, low-half full-mask waits can
-            // target the short post-rollover tail of the field by
-            // waiting for V[7:0] to wrap back through zero. High-half
-            // targets have already been reached and remain satisfied.
-            if vpos == 0x00FF && target_v < 0x80 {
-                return false;
-            }
             return vlow > target_v || (vlow == target_v && hpos >= target_h);
         }
 
@@ -200,6 +199,30 @@ impl CopperWait {
         }
         None
     }
+}
+
+/// The largest value `value & mask` takes for any `value` in `0..=limit`.
+///
+/// Masking does not preserve order, so `limit & mask` is not always the
+/// largest: a smaller value can keep a mask bit that `limit` lacks. Every
+/// value below `limit` matches it down to some bit that is set in `limit`
+/// and clear in the value; the largest such value then has every lower bit
+/// set. So the result is the largest of `limit & mask` and, for each bit set
+/// in `limit`, that candidate masked.
+const fn max_masked_value_up_to(limit: u16, mask: u16) -> u16 {
+    let mut best = limit & mask;
+    let mut bit: u16 = 1 << 15;
+    while bit != 0 {
+        if limit & bit != 0 {
+            let below = bit - 1;
+            let candidate = ((limit & !(bit | below)) | below) & mask;
+            if candidate > best {
+                best = candidate;
+            }
+        }
+        bit >>= 1;
+    }
+    best
 }
 
 /// The Copper's WAIT comparator cannot release a wait during the last color
@@ -345,6 +368,11 @@ pub struct Copper {
     /// past the line wrap by the copper bus lockout therefore sees the next
     /// line's vertical phase.
     skip_eval: Option<CopperWait>,
+    /// A CPU access to COPJMP1/COPJMP2 has reloaded the program counter and
+    /// the Copper still owes the bus-request cycle that precedes its first
+    /// fetch from the new list (see [`Copper::cpu_strobe`]).
+    #[serde(default)]
+    strobe_request_pending: bool,
     /// Monotonic count of completed instructions (a MOVE applied or
     /// skipped, a WAIT/SKIP/COPJMP started). Debugger-only bookkeeping
     /// for copper single-stepping; transient, never serialized.
@@ -366,6 +394,7 @@ impl Copper {
             pending_first: None,
             skip_next_move: false,
             skip_eval: None,
+            strobe_request_pending: false,
             instructions_retired: 0,
         }
     }
@@ -385,13 +414,33 @@ impl Copper {
         self.pending_first = None;
         self.skip_next_move = false;
         self.skip_eval = None;
+        self.strobe_request_pending = false;
         self.state = CopperState::Running;
+    }
+
+    /// A CPU bus access to COPJMP1/COPJMP2 (read or write). The program
+    /// counter reloads at once, but the Copper was not fetching: it first
+    /// spends one access-parity cycle requesting the bus, with no memory
+    /// cycle, and fetches the first word of the new list on the Copper
+    /// cycle after that (vAmiga's COP_REQ_DMA before COP_FETCH).
+    ///
+    /// The cycle matters when the strobe comes twice. A read-modify-write
+    /// instruction on the strobe address (CLR, or any instruction whose
+    /// write is preceded by a read) accesses it in two bus cycles four
+    /// colour clocks apart. The second strobe has to arrive before the
+    /// first MOVE of the new list takes effect, or a list that begins by
+    /// rewriting its own location register is restarted from a half
+    /// written address.
+    pub fn cpu_strobe(&mut self, address: u32) {
+        self.jump(address);
+        self.strobe_request_pending = true;
     }
 
     pub fn stop(&mut self) {
         self.pending_first = None;
         self.skip_next_move = false;
         self.skip_eval = None;
+        self.strobe_request_pending = false;
         self.state = CopperState::Stopped;
     }
 
@@ -643,18 +692,28 @@ impl Copper {
         self.skip_next_move = true;
     }
 
-    pub fn fetch_decode(&mut self, chip_ram: &[u8]) -> CopperFetch {
+    pub fn fetch_decode<M: AsDmaRam + ?Sized>(&mut self, ram: &M) -> CopperFetch {
         if !self.is_running() {
             return CopperFetch::Idle;
         }
-        let pc = (self.pc as usize) & !1;
-        if pc + 2 > chip_ram.len() {
-            self.stop();
-            return CopperFetch::Idle;
-        }
-
+        let ram = ram.dma_ram();
         let word_pc = self.pc & !1;
-        let word = u16::from_be_bytes([chip_ram[pc], chip_ram[pc + 1]]);
+        // On a board that routes Agnus's second DRAM bank separately, the
+        // PC decodes as Agnus does there: A19 picks the bank, the first
+        // bank repeats smaller chip RAM, and the 20-bit address wraps
+        // (crate::chipset::dma_ram).
+        let word = match ram.routed_word(word_pc) {
+            Some(word) => word,
+            None => {
+                let chip_ram = ram.chip;
+                let pc = word_pc as usize;
+                if pc + 2 > chip_ram.len() {
+                    self.stop();
+                    return CopperFetch::Idle;
+                }
+                u16::from_be_bytes([chip_ram[pc], chip_ram[pc + 1]])
+            }
+        };
         self.pc = self.pc.wrapping_add(2) & !1;
 
         if let Some(first) = self.pending_first.take() {
@@ -701,9 +760,9 @@ impl Copper {
     /// `copper_cycle_free` is false when fixed DMA (bitplane/sprite/disk/
     /// audio/refresh) owns this color clock: the comparator still runs, but
     /// the post-WAIT wake-up cycle cannot be spent there.
-    pub fn step_eligible_slot(
+    pub fn step_eligible_slot<M: AsDmaRam + ?Sized>(
         &mut self,
-        chip_ram: &[u8],
+        ram: &M,
         vpos: u32,
         hpos: u32,
         blitter_busy: bool,
@@ -747,6 +806,12 @@ impl Copper {
                 if !allow_fetch || !Self::hpos_is_access_cycle(hpos) {
                     return CopperSlotAction::Idle;
                 }
+                if self.strobe_request_pending {
+                    // The bus-request cycle after a CPU strobe: the slot is
+                    // the Copper's to use, but no word is fetched in it.
+                    self.strobe_request_pending = false;
+                    return CopperSlotAction::Idle;
+                }
                 // A pending SKIP decision samples the comparator on the
                 // color clock of the next instruction's first-word fetch.
                 if self.pending_first.is_none() {
@@ -756,7 +821,7 @@ impl Copper {
                         }
                     }
                 }
-                match self.fetch_decode(chip_ram) {
+                match self.fetch_decode(ram) {
                     CopperFetch::Idle => CopperSlotAction::Idle,
                     CopperFetch::FirstWord { word, .. } => {
                         CopperSlotAction::BusUsed { subtype: 0, word }
@@ -833,7 +898,7 @@ fn wait_comparator_released(wait: CopperWait, vpos: u32, hpos: u32, blitter_busy
 
 #[cfg(test)]
 mod tests {
-    use super::{Copper, CopperFetch, CopperInstruction, CopperWait};
+    use super::{max_masked_value_up_to, Copper, CopperFetch, CopperInstruction, CopperWait};
     use crate::chipset::agnus::COLORCLOCKS_PER_LINE;
 
     #[test]
@@ -867,6 +932,36 @@ mod tests {
         let reachable_last_visible_slot = CopperWait::new(0xFFE1, 0xFFFE);
         assert!(!reachable_last_visible_slot.is_end_of_list());
         assert!(reachable_last_visible_slot.is_satisfied(0xFF, 0xE0));
+    }
+
+    #[test]
+    fn sparse_horizontal_mask_wait_on_line_255_releases_before_line_end() {
+        // HE = $D6 masks the last position $E2 down to $C2, below the masked
+        // target $D6, but the earlier position $D6 keeps every mask bit and
+        // meets it. The comparator releases there on line 255; the WAIT is
+        // not an unreachable end-of-list.
+        let wait = CopperWait::new(0xFFDF, 0xFFD6);
+        assert!(!wait.is_end_of_list());
+        assert!(!wait.is_satisfied(0xFF, 0xD4));
+        assert!(wait.is_satisfied(0xFF, 0xD6));
+        assert!(wait.is_satisfied(0xFF, 0xDE));
+        // The comparator orders masked values, not raw beam positions: $E2
+        // masks to $C2, below the target again.
+        assert!(!wait.is_satisfied(0xFF, 0xE2));
+        assert!(!wait.is_satisfied(0xFE, 0xDE));
+        assert_eq!(wait.cck_until_satisfied(0xFF, 0x00), Some(0xD4));
+    }
+
+    #[test]
+    fn max_masked_value_scans_values_below_the_limit() {
+        for mask in (0u16..=0xFE).step_by(2) {
+            let brute = (0u16..=0xE2).map(|h| h & mask).max().unwrap();
+            assert_eq!(
+                max_masked_value_up_to(0xE2, mask),
+                brute,
+                "mask {mask:#04x}"
+            );
+        }
     }
 
     #[test]
@@ -924,18 +1019,20 @@ mod tests {
     }
 
     #[test]
-    fn full_mask_wait_after_line_255_waits_for_vertical_low_byte_rollover() {
+    fn full_mask_wait_compares_eight_vertical_bits_across_line_255() {
         let wait = CopperWait::new(0x1B01, 0xFFFE);
 
-        assert!(!wait.is_satisfied(0xFF, 0xDF));
+        // On line 255 the vertical low byte is $FF, past every other line:
+        // the wait is satisfied wherever on that line it is evaluated.
+        assert!(wait.is_satisfied(0xFE, 0x08));
+        assert!(wait.is_satisfied(0xFF, 0x08));
+        assert!(wait.is_satisfied(0xFF, 0xDF));
+        // Once the low byte has wrapped it waits for line 256 + $1B.
         assert!(!wait.is_satisfied(0x100, 0));
         assert!(!wait.is_satisfied(0x11A, COLORCLOCKS_PER_LINE - 1));
         assert!(wait.is_satisfied(0x11B, 0));
         assert!(wait.is_satisfied(0x11C, 0));
-        assert_eq!(
-            wait.cck_until_satisfied(0xFF, 0xDF),
-            Some((COLORCLOCKS_PER_LINE - 0xDF) + 0x1B * COLORCLOCKS_PER_LINE)
-        );
+        assert_eq!(wait.cck_until_satisfied(0xFF, 0x08), Some(0));
         assert_eq!(
             wait.cck_until_satisfied(0x100, 0),
             Some(0x1B * COLORCLOCKS_PER_LINE)
@@ -1070,6 +1167,90 @@ mod tests {
         let skip = CopperWait::new(0x7F01, 0xFF01);
         assert!(!skip.is_satisfied(0x7E, 0));
         assert!(skip.is_satisfied(0x7F, 0));
+    }
+
+    #[test]
+    fn a19_pc_fetches_from_separately_routed_second_bank() {
+        // An 8372A strapped for 512 KiB of chip RAM: a Copper list at
+        // $080000 lives in the trapdoor RAM that is Agnus's second bank.
+        let chip = vec![0u8; super::super::dma_ram::DRAM_BANK_BYTES];
+        let bank = [0x01, 0x80, 0x0A, 0xBC];
+        let ram = super::super::dma_ram::DmaRam::new(&chip, Some(&bank), 0);
+        let mut copper = Copper::new();
+        copper.jump(0x0008_0000);
+        assert_eq!(
+            copper.fetch_decode(&ram),
+            CopperFetch::FirstWord {
+                pc: 0x0008_0000,
+                word: 0x0180
+            }
+        );
+        assert!(matches!(
+            copper.fetch_decode(&ram),
+            CopperFetch::Instruction {
+                instruction: CopperInstruction::Move {
+                    register: 0x0180,
+                    value: 0x0ABC
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn routed_pc_repeats_smaller_chip_ram_and_wraps_at_20_bits() {
+        use super::super::dma_ram::{DmaRam, DRAM_BANK_BYTES};
+        // 256 KiB of chip RAM on a board that routes the second bank
+        // separately repeats through the first bank: a list at $040000
+        // runs from $000000 instead of stopping the Copper.
+        let mut chip = vec![0u8; 256 * 1024];
+        chip[..4].copy_from_slice(&[0x01, 0x80, 0x0A, 0xBC]);
+        let bank = vec![0u8; DRAM_BANK_BYTES];
+        let ram = DmaRam::new(&chip, Some(&bank), 0);
+        let mut copper = Copper::new();
+        copper.jump(0x0004_0000);
+        assert_eq!(
+            copper.fetch_decode(&ram),
+            CopperFetch::FirstWord {
+                pc: 0x0004_0000,
+                word: 0x0180
+            }
+        );
+
+        // A MOVE whose first word is the last word of the second bank takes
+        // its second word from $000000: an 8372A has no A20.
+        let chip = [0x0A, 0xBC, 0x00, 0x00];
+        let mut bank = vec![0u8; DRAM_BANK_BYTES];
+        bank[DRAM_BANK_BYTES - 2..].copy_from_slice(&[0x01, 0x80]);
+        let ram = DmaRam::new(&chip, Some(&bank), 0);
+        let mut copper = Copper::new();
+        copper.jump(0x000F_FFFE);
+        assert!(matches!(
+            copper.fetch_decode(&ram),
+            CopperFetch::FirstWord { word: 0x0180, .. }
+        ));
+        assert!(matches!(
+            copper.fetch_decode(&ram),
+            CopperFetch::Instruction {
+                instruction: CopperInstruction::Move {
+                    register: 0x0180,
+                    value: 0x0ABC
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn step_eligible_slot_still_takes_a_bare_chip_ram_slice() {
+        let chip_ram: &[u8] = &[0x01, 0x80, 0x0A, 0xBC];
+        let mut copper = Copper::new();
+        copper.jump(0);
+        let action = copper.step_eligible_slot(chip_ram, 0, 2, false, 0, 0, true, 0, true);
+        assert!(matches!(
+            action,
+            super::CopperSlotAction::BusUsed { word: 0x0180, .. }
+        ));
     }
 
     #[test]

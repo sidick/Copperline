@@ -1,6 +1,6 @@
 [package]
 name = "copperline"
-version = "1.1.0"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
@@ -54,6 +54,7 @@ default = [
     "wasm-boards",
     "control",
     "ctl-bin",
+    "converter-bin",
     "import-uae-bin",
     "net-nat",
     "net-bridge",
@@ -176,6 +177,10 @@ frontend = [
     "dep:egui",
     "dep:egui-winit",
     "dep:egui-wgpu",
+    "dep:base64",
+    "dep:smithay-client-toolkit",
+    "dep:wayland-backend",
+    "dep:x11-dl",
 ]
 # The wasmtime host for functional Zorro boards (src/wasmboard.rs). Separate
 # from `frontend` because it is a core-machine feature, but Cranelift cannot
@@ -186,7 +191,7 @@ wasm-boards = ["dep:wasmtime", "dep:socket2"]
 # compiled FOR wasm32, so browser builds (--no-default-features) leave it off;
 # `[cpu] jit` still works there through the crate's interpreted trace loop,
 # just without native code generation.
-cpu-jit = ["m68k/jit"]
+cpu-jit = ["m68k/jit-poll-loops"]
 # The headless `copperline-bench` benchmark binary (core-only; also builds
 # for wasm32-wasip1). Off by default so native release artifacts are
 # unchanged.
@@ -209,6 +214,9 @@ net-bridge = ["dep:pcap", "dep:libloading"]
 # its `--mcp` mode (src/control/mcp.rs), an MCP server over stdio that
 # exposes the protocol as tools for coding agents.
 ctl-bin = ["control", "dap"]
+# `flyer-convert`: the window that converts video, stills and picture
+# sequences into Video Flyer clips on the Flyer's drives.
+converter-bin = ["frontend", "dep:eframe"]
 # The `copperline-import-uae` converter for WinUAE/Amiberry/FS-UAE
 # configuration files.
 import-uae-bin = ["dep:toml_edit"]
@@ -238,14 +246,16 @@ fluxbridge = ["dep:fluxbridge"]
 host-serial = ["dep:serialport"]
 
 [dependencies]
-# 0.15.0 is the floor: earlier releases have no AddressBus::batch_boundary
-# callback and no physical RAM/ROM regions beyond the primary fastmem window.
-# Keep the conformance runner on this same version (tools/check-m68k-locks.py).
-m68k = { version = "0.15.0", features = ["serde"] }
+# NewTek Video Flyer clips (container, VTASC codec): the flyerclip program.
+flyerclip = { path = "crates/flyerclip" }
+# The fork carries m68k-rs PRs #280 (merged upstream) and #282 on top of
+# 0.18.3. Return to crates.io once a release includes both. Keep the
+# conformance runner on the same revision (tools/check-m68k-locks.py).
+m68k = { git = "https://github.com/CopperlineHQ/m68k-rs", rev = "e6da866591329948439bef2d0c4e018342b2c84e", features = ["serde"] }
 # The MT-32 synthesiser engine: our own port of Munt, pinned by revision.
 mt32-rs = { git = "https://github.com/CopperlineHQ/mt32-rs", rev = "aa54c40c232a826f3d6f117ac8a0b165e7571f32", optional = true }
 # The General MIDI synthesiser (Coppersynth), pinned by revision.
-coppersynth = { git = "https://github.com/CopperlineHQ/Coppersynth", rev = "f86c54e399a68395e5ec3e1d5ef7771a882794f8", optional = true }
+coppersynth = { git = "https://github.com/CopperlineHQ/Coppersynth", rev = "55140eda41b3be1473eddb0bfffd3d993d595813", optional = true }
 pixels = { version = "0.17", optional = true }
 # The C3D board's renderer (feature `c3d`). Held at the version `pixels`
 # already resolves, so the two share one wgpu in the graph rather than
@@ -279,15 +289,25 @@ glsl-lang = { version = "0.8", optional = true, features = ["lexer-full"] }
 glsl-lang-pp = { version = "=0.8.1", optional = true, features = ["full"] }
 pollster = { version = "0.4", optional = true }
 winit = { version = "0.30", optional = true }
-# egui 0.35 shares pixels 0.17's wgpu 29 device and command encoder.
-# Upgrade pixels and all egui adapters together: egui 0.36 uses wgpu 30.
-# Dependabot keeps this stack on compatible patch updates until that migration.
-egui = { version = "0.35", optional = true }
-egui-winit = { version = "0.35", optional = true, default-features = false, features = ["clipboard", "wayland", "x11"] }
-egui-wgpu = { version = "0.35", optional = true, default-features = false }
+# egui 0.37 shares pixels' wgpu 30 device and command encoder (pixels comes
+# from the CopperlineHQ fork in [patch.crates-io] below). Move pixels and all
+# egui adapters together: each egui minor release tracks one wgpu major, and
+# the debugger hands egui-wgpu the device pixels created. Dependabot keeps
+# this stack on compatible patch updates until the next coordinated move.
+# egui 0.37 no longer enables its bundled fonts by default; every UI here
+# draws with them, so `default_fonts` is named explicitly.
+egui = { version = "0.37", optional = true, features = ["default_fonts"] }
+egui-winit = { version = "0.37", optional = true, default-features = false, features = ["clipboard", "wayland", "x11"] }
+egui-wgpu = { version = "0.37", optional = true, default-features = false }
+# The Flyer clip converter window (`flyer-convert`).
+eframe = { version = "0.37", optional = true, default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 anyhow = "1"
 log = "0.4"
-env_logger = { version = "0.11", optional = true }
+# Coloured, timestamped log lines. The default `regex` feature is left off:
+# it only lets a RUST_LOG filter end in a `/regex` (without it the text after
+# the slash matches as a plain substring), and it alone brought in regex,
+# regex-automata, regex-syntax and aho-corasick.
+env_logger = { version = "0.11", optional = true, default-features = false, features = ["auto-color", "humantime"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 base64 = { version = "0.23", optional = true }
@@ -298,7 +318,7 @@ sha2 = { version = "0.11", default-features = false }
 # (src/debuginfo/): line tables, functions, variable locations, and CFI
 # unwinding. Both pure Rust (MIT OR Apache-2.0).
 gimli = { version = "0.34", default-features = false, features = ["read", "std"], optional = true }
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"], optional = true }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"], optional = true }
 # Formatting-preserving TOML writer, so the generated config can carry
 # per-setting comments (copperline-import-uae only).
 toml_edit = { version = "0.25", optional = true }
@@ -351,13 +371,17 @@ rmp-serde = "1.3"
 rmpv = { version = "1.3", features = ["with-serde"] }
 toml = "1.1"
 png = "0.18"
+# Still pictures dropped into the Video Toaster's input folders
+# (src/toaster/media.rs). Already in the tree through arboard; this adds
+# the JPEG and BMP decoders.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 flate2 = "1"
 cpal = { version = "0.18", optional = true }
 # Kept unconditional (not `frontend`-gated) because the Windows MIDI backend
 # (src/midi/winmm.rs) also uses it; it is pure Rust and wasm-safe.
 ringbuf = "0.6"
 hound = "3.5"
-rfd = { version = "0.17.2", optional = true }
+rfd = { version = "0.18.0", optional = true }
 gilrs = { version = "0.11", optional = true }
 # Host clipboard for the debugger console's paste (text only; the default
 # image-data feature is left off). wayland-data-control covers Wayland
@@ -372,7 +396,7 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 # (with a migration or a documented refusal), not a routine update.
 # Track an LTS line (24.x, 36.x, 48.x, ...): those keep receiving security
 # backports, which the line this was previously pinned to (27.x) did not.
-wasmtime = { version = "=36.0.20", default-features = false, features = ["cranelift", "runtime"], optional = true }
+wasmtime = { version = "=36.0.24", default-features = false, features = ["cranelift", "runtime"], optional = true }
 # Non-blocking connect + cross-platform socket options for the `host_sockets`
 # wasm-plugin capability (src/wasmboard.rs): the host-socket backend for the
 # bundled HostSocket board (`[hostsocket] net = "host"`). Pure Rust wrapper
@@ -457,7 +481,7 @@ tempfile = { version = "3", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSMenu", "NSMenuItem"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSObject", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSURL", "NSString", "objc2-core-services"] }
 pcap = { version = "2.4", optional = true }
 
@@ -479,7 +503,7 @@ libloading = { version = "0.9", optional = true }
 # System_Console put away the console window a desktop launch is given
 # (src/winconsole.rs). Win32_UI_Shell is ShellExecuteW, which hands the update
 # check's release page to the default browser (src/update.rs).
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
@@ -490,6 +514,23 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Copperline's own Wayland data device (src/video/window/wayland_data.rs):
+# winit 0.30 binds no wl_data_device, so file drops need one, and it also
+# serves the egui states' clipboard so the process holds a single data
+# device (Hyprland routes everything to a client's first). It opens its own
+# event queue on winit's wl_display, as smithay-clipboard does. These are the
+# releases and features smithay-clipboard already builds on the same
+# platforms, so they add no crate to the graph. Remove them with that module
+# once winit 0.31's drag-and-drop events arrive through egui-winit.
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"], optional = true }
+wayland-backend = { version = "0.3.5", default-features = false, features = ["client_system"], optional = true }
+# XQueryPointer for the drop overlay (src/video/window/drag_pointer.rs): winit
+# 0.30 reports X11 file drops with no position. The release winit itself
+# loads libX11 with, so it adds no crate to the graph. Remove it with that
+# module once winit 0.31's positional drag events arrive through egui-winit.
+x11-dl = { version = "2.21", optional = true }
 
 # Optional realtime-priority feature: cross-platform thread scheduling control.
 # Only used off macOS -- the macOS path uses the libc pthread QoS API directly
@@ -533,6 +574,16 @@ path = "src/bin/c3d-trace.rs"
 required-features = ["c3d"]
 
 [[bin]]
+name = "flyerclip"
+path = "src/bin/flyerclip.rs"
+required-features = ["ctl-bin"]
+
+[[bin]]
+name = "flyer-convert"
+path = "src/bin/flyer-convert.rs"
+required-features = ["converter-bin"]
+
+[[bin]]
 name = "copperline-import-uae"
 path = "src/bin/copperline-import-uae.rs"
 required-features = ["import-uae-bin"]
@@ -553,17 +604,21 @@ wat = "1"
 socket2 = "0.6"
 
 [patch.crates-io]
-# pixels 0.17.2's render_with retries a failed surface acquire in a loop with
-# no bound, reconfiguring from its cached surface size each time. When that
-# size is stale the loop never ends: on Windows with Vulkan, a resize landing
-# while the present worker holds a frame spins it forever rebuilding the
-# swapchain, and the main thread hangs waiting to reclaim the GPU side. This
-# revision is 0.17.2 plus upstream's bounded retry (parasyte/pixels#462) and
-# an examples-only clippy pass. A [patch] applies only at a workspace root:
-# the player crate is a member of this workspace and gets it from here, and
-# the fuzz workspace builds without the desktop frontend, so this is the
-# only copy. Remove it once a pixels release includes #462.
-pixels = { git = "https://github.com/parasyte/pixels", rev = "c681486feaaaf413b2db5c7b57d342677f0dfd87" }
+# pixels from CopperlineHQ's fork, branch wgpu-30: upstream c681486 plus a
+# port to wgpu 30. Two things are not in any pixels release yet:
+# - The bounded surface-acquire retry (parasyte/pixels#462). pixels 0.17.2's
+#   render_with retries a failed acquire with no bound, reconfiguring from
+#   its cached surface size each time; when that size is stale the loop
+#   never ends. On Windows with Vulkan, a resize landing while the present
+#   worker holds a frame spins it forever rebuilding the swapchain, and the
+#   main thread hangs waiting to reclaim the GPU side.
+# - wgpu 30. pixels 0.17 is built on wgpu 29, while egui-wgpu 0.36 and later
+#   need wgpu 30, and the two must share one device.
+# A [patch] applies only at a workspace root: the player crate is a member
+# of this workspace and gets it from here, and the fuzz workspace builds
+# without the desktop frontend, so this is the only copy. Return to the
+# crates.io release once one carries both changes.
+pixels = { git = "https://github.com/CopperlineHQ/pixels", rev = "1124bce6d01cbcf2f78f8b3f7fdfc2bada02afec" }
 
 # glsl-lang-pp 0.8.1 does not macro-expand a function-like macro's arguments
 # before substituting them, so a macro called inside its own arguments (or via

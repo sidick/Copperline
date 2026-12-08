@@ -25,6 +25,8 @@ pub mod blitviz;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod blockdev;
 pub mod bus;
+pub mod buster;
+pub mod bytes_serde;
 pub mod c3d;
 pub mod cache;
 pub mod cartridge;
@@ -55,8 +57,15 @@ pub mod drive_sounds;
 pub mod emulator;
 pub mod envcfg;
 pub mod expect;
+pub mod ffmpeg;
 pub mod filesys;
 pub mod floppy;
+/// NewTek Video Toaster Flyer: the Zorro II card, emulated at its command
+/// mailbox.
+pub mod flyer;
+/// Video files to NewTek Video Flyer clips and back (the `flyerclip` program).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod flyer_convert;
 // Physical floppy drives over a Greaseweazle, through the pure-Rust
 // FluxBridge library. Gated because it talks to a serial port, which a
 // wasm32 browser build cannot do.
@@ -85,6 +94,7 @@ pub(crate) mod gzip;
 pub mod harddrive;
 pub mod hash;
 pub mod heatmap;
+pub(crate) mod hostbind;
 pub mod hostsocket;
 // The HTTP client construction the two self-initiated network users share.
 #[cfg(any(feature = "game-library", feature = "update-check"))]
@@ -153,6 +163,7 @@ pub mod typing;
 pub mod uaelib;
 // The About panel's Check for updates: asks GitHub for the latest release,
 // only when the button is pressed. Gated with the HTTP client it needs.
+pub mod toaster;
 #[cfg(feature = "update-check")]
 pub mod update;
 pub mod uss;

@@ -531,6 +531,36 @@ const SERIAL_MODES: [SerialMode; 8] = [
 /// The config/CLI accept any 0-100; an off-grid value snaps to the nearest here.
 const STEREO_SEPARATION_STEPS: [usize; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 
+/// Clip ring lengths the Recording page steps through, in emulated seconds,
+/// 0 (the ring off) up to the longest the configuration accepts. A loaded
+/// value between two snaps to the nearer before stepping, as above.
+const CLIP_SECONDS_STEPS: [usize; 10] = [
+    0,
+    5,
+    10,
+    15,
+    20,
+    30,
+    45,
+    60,
+    90,
+    crate::gifclip::MAX_CLIP_SECONDS as usize,
+];
+
+/// Clip frame rates the Recording page steps through: 0 is automatic (half
+/// the field rate), then the usual rates up to the highest accepted.
+const CLIP_FPS_STEPS: [usize; 9] = [
+    0,
+    10,
+    12,
+    15,
+    20,
+    25,
+    30,
+    50,
+    crate::gifclip::MAX_CLIP_FPS as usize,
+];
+
 /// Sampler input-gain presets the picker steps through (preamp decibels, in
 /// 3 dB steps), ascending. 0 dB is unity; the ends are the sampler's
 /// [`crate::sampler::MIN_SAMPLER_GAIN_DB`]..[`crate::sampler::MAX_SAMPLER_GAIN_DB`].
@@ -643,6 +673,12 @@ pub struct MachineSetup {
     host_disk_scroll: usize,
     /// How fast a held scroll over that table is running.
     host_disk_scroll_rate: ScrollRate,
+    /// First drive shown on the Boot Priority page. A machine fitted with
+    /// every board lists more drives than the page holds, and the list
+    /// scrolls under its column titles rather than running onto pages.
+    boot_scroll: usize,
+    /// How fast a held scroll over that list is running.
+    boot_scroll_rate: ScrollRate,
     /// Why the last tick was refused. Read once by the caller, which puts it
     /// on the status line with every other warning; cleared by the next tick,
     /// because the situation it describes is the one being changed.
@@ -859,8 +895,7 @@ pub struct MachineSetup {
     /// Audio page (`[toccata] enabled`). No other options exist yet.
     toccata: bool,
     /// The freezer cartridge (`[cartridge] model`), edited in the System
-    /// tab, and an image of the user's own (`[cartridge] rom`), carried
-    /// across the round trip without a row.
+    /// tab together with the cartridge image (`[cartridge] rom`).
     cartridge: Option<crate::cartridge::CartridgeModel>,
     cartridge_rom: Option<PathBuf>,
     /// The MHI virtual MPEG audio decoder board, edited on the same Audio
@@ -974,6 +1009,7 @@ pub struct MachineSetup {
     pacing_budget: PacingBudget,
     realtime_priority: bool,
     warp: WarpSpeed,
+    warp_input_yield: bool,
     /// The config screen has no control for run-ahead yet, but must preserve
     /// a value loaded from TOML or the CLI when it rebuilds RawConfig.
     run_ahead_frames: u8,
@@ -1001,6 +1037,19 @@ pub struct MachineSetup {
     /// never seen them, because what cannot be reached is dropped when the
     /// configuration is adopted.
     paths: crate::pathconf::Paths,
+    /// The Recording page: the configuration's `[recording]` section.
+    /// Host output, not machine, so a model switch leaves it alone.
+    clip_format: crate::gifclip::ClipFormat,
+    clip_seconds: u32,
+    /// 0 is automatic: half the field rate of the machine's standard.
+    clip_fps: u32,
+    video_format: crate::config::VideoFormat,
+    /// `[recording] ffmpeg`; `None` lets [`crate::ffmpeg::find`] look.
+    ffmpeg: Option<PathBuf>,
+    /// The ffmpeg that look finds, shown greyed while the row is unset so
+    /// an MP4 that cannot be made says so before Run. Read by
+    /// [`Self::refresh_host_devices`], not on every draw.
+    ffmpeg_found: Option<PathBuf>,
     /// The keys the launcher has no rows for, as the configuration it was
     /// opened on had them (see [`carry_unowned_keys`]).
     carried: RawConfig,
@@ -1135,9 +1184,10 @@ impl MachineSetup {
     }
 
     /// Re-read every host device list (MIDI endpoints + audio outputs + sampler
-    /// inputs) for the pickers. Call after (re)building the setup -- e.g. loading
-    /// a config or resetting to defaults -- so the pickers show what is connected
-    /// now instead of an empty list that can only land on "Default"/"None".
+    /// inputs) for the pickers, and look for the host's ffmpeg again. Call
+    /// after (re)building the setup -- e.g. loading a config or resetting to
+    /// defaults -- so the pickers show what is connected now instead of an
+    /// empty list that can only land on "Default"/"None".
     pub fn refresh_host_devices(&mut self) {
         #[cfg(feature = "midi")]
         self.refresh_midi_endpoints();
@@ -1146,6 +1196,7 @@ impl MachineSetup {
         self.refresh_audio_devices();
         self.refresh_sampler_inputs();
         self.refresh_bridge_interfaces();
+        self.ffmpeg_found = crate::ffmpeg::find(None, &[]);
     }
 
     fn refresh_bridge_interfaces(&mut self) {
@@ -1238,6 +1289,7 @@ impl MachineSetup {
         self.pacing_budget = base.emulation.pacing_budget;
         self.realtime_priority = base.emulation.realtime_priority;
         self.warp = base.emulation.warp_speed;
+        self.warp_input_yield = base.emulation.warp_input_yield;
         self.run_ahead_frames = base.emulation.run_ahead_frames;
         self.uaelib = base.emulation.uaelib;
         self.uaelib_files = base.emulation.uaelib_files;
@@ -1331,6 +1383,10 @@ impl MachineSetup {
             F::HostSocketInterface => {
                 !matches!(self.hostsocket_net.as_ref(), Some(NetConfig::Bridge { .. }))
             }
+            F::CartridgeRom => self.cartridge.is_none(),
+            // Only an MP4 recording runs ffmpeg; an AVI is written by
+            // Copperline itself.
+            F::RecordingFfmpeg => self.video_format != crate::config::VideoFormat::Mp4,
             // No controller, no SCSI: the ROM and unit rows go rather than
             // stand greyed under a setting most machines leave at None. They
             // return the moment a controller is chosen.
@@ -1494,7 +1550,7 @@ impl MachineSetup {
             // rows never reach: listing those buses in the condition read as
             // an enable condition they are not, so the clause after the
             // semicolon points at where that is done instead.
-            F::CdImage | F::CdInsertDelay => {
+            F::CdImage | F::CdHostDrive | F::CdInsertDelay => {
                 reason(self.has_cd(), "needs CDTV/CD32; on a bus, use a drive slot")
             }
             F::Cd32Nvram => reason(self.model == Some(MachineModel::Cd32), "CD32 only"),
@@ -1656,6 +1712,7 @@ impl MachineSetup {
     /// The current path of a path field, if any.
     pub fn path(&self, field: LauncherField) -> Option<&Path> {
         match field {
+            F::CartridgeRom => self.cartridge_rom.as_deref(),
             F::Rom => self.rom.as_deref(),
             F::Mt32ControlRom => self.mt32_control_rom.as_deref(),
             #[cfg(feature = "coppersynth")]
@@ -1669,6 +1726,7 @@ impl MachineSetup {
             F::Df3Image => self.df_playlists[3].first().map(PathBuf::as_path),
             F::IdeMaster => self.ide_master.as_deref(),
             F::IdeSlave => self.ide_slave.as_deref(),
+            F::RecordingFfmpeg => self.ffmpeg.as_deref(),
             F::ScsiRom => self.scsi_rom.as_deref(),
             F::ScsiRomOdd => self.scsi_rom_odd.as_deref(),
             F::ScsiUnit0 => self.scsi_units[0].as_deref(),
@@ -1787,14 +1845,30 @@ impl MachineSetup {
         self.paths_entry_ref(field).is_some_and(Option::is_some)
     }
 
+    /// The ffmpeg the Recording page's row names: the one chosen, else the
+    /// one [`crate::ffmpeg::find`] found when the page was last refreshed.
+    pub fn ffmpeg_shown(&self) -> Option<&Path> {
+        self.ffmpeg.as_deref().or(self.ffmpeg_found.as_deref())
+    }
+
     /// What a path row shows when the whole path is the point rather than
-    /// the file at the end of it: the printer's capture file, and every row
-    /// on the Paths page. `None` leaves the row to its usual file name.
+    /// the file at the end of it: the printer's capture file, the ffmpeg,
+    /// and every row on the Paths page. `None` leaves the row to its usual
+    /// file name.
     pub fn full_path_label(&self, field: LauncherField) -> Option<String> {
         if field == F::ParallelOutput {
             return Some(match self.path(field) {
                 Some(path) => path.display().to_string(),
                 None => "(none)".to_string(),
+            });
+        }
+        // Every ffmpeg is called `ffmpeg`: which one is the directory.
+        // Unset, the row names the one the search would run, or says
+        // there is none, which is what makes an MP4 fall back to AVI.
+        if field == F::RecordingFfmpeg {
+            return Some(match self.ffmpeg_shown() {
+                Some(path) => path.display().to_string(),
+                None => "(not found)".to_string(),
             });
         }
         if !field.is_paths_field() {
@@ -2180,12 +2254,14 @@ impl MachineSetup {
             && self.path(field).is_none()
             && !crate::config::is_cd_image_path(&path);
         match field {
+            F::CartridgeRom => self.cartridge_rom = Some(path),
             F::Rom => self.rom = Some(path),
             F::Mt32ControlRom => self.mt32_control_rom = Some(path),
             #[cfg(feature = "coppersynth")]
             F::CsynthSoundfont => self.csynth_soundfont = Some(path),
             F::Mt32PcmRom => self.mt32_pcm_rom = Some(path),
             F::ExtendedRom => self.extended_rom = Some(path),
+            F::RecordingFfmpeg => self.ffmpeg = Some(path),
             F::FmvRom => {
                 self.fmv_rom = Some(path);
                 self.fmv_fitted = true;
@@ -2268,6 +2344,7 @@ impl MachineSetup {
             return;
         }
         match field {
+            F::CartridgeRom => self.cartridge_rom = None,
             F::Rom => self.rom = None,
             F::ExtendedRom => self.extended_rom = None,
             // Clearing the ROM keeps the module fitted, on the bundled ROM;
@@ -2277,6 +2354,7 @@ impl MachineSetup {
             #[cfg(feature = "coppersynth")]
             F::CsynthSoundfont => self.csynth_soundfont = None,
             F::Mt32PcmRom => self.mt32_pcm_rom = None,
+            F::RecordingFfmpeg => self.ffmpeg = None,
             F::Df0Image => self.df_playlists[0].clear(),
             F::Df1Image => self.df_playlists[1].clear(),
             F::Df2Image => self.df_playlists[2].clear(),
@@ -2488,91 +2566,89 @@ impl MachineSetup {
     /// Drives listed on the Boot Priority page: the two IDE bays, which stand
     /// their ground empty, plus every SCSI unit and Lide slot carrying a disk.
     pub fn boot_priority_row_count(&self) -> usize {
-        BOOTPRI_ROWS
-            .iter()
-            .filter(|r| !self.row_hidden(r.field))
-            .count()
+        self.boot_drives().count()
     }
 
-    /// Whether the boot order runs onto a second page -- which is also
-    /// whether the first one shows its "Next Page >" button.
-    pub fn boot_priority_has_second_page(&self) -> bool {
+    /// The drives the boot order lists, top to bottom.
+    pub fn boot_drives(&self) -> impl Iterator<Item = LauncherField> + '_ {
+        BOOTPRI_ROWS
+            .iter()
+            .map(|r| r.field)
+            .filter(|&field| !self.row_hidden(field))
+    }
+
+    /// Whether the boot order is longer than the page shows at once, and
+    /// scrolls.
+    pub fn boot_order_scrolls(&self) -> bool {
         self.boot_priority_row_count() > BOOTPRI_PAGE_ROWS
     }
 
-    /// How many Boot Priority pages the listed drives need, at least one.
-    /// However many board families are fitted, the table pages rather than
-    /// piling up on (or falling off the end of) a fixed two.
-    pub fn boot_priority_page_count(&self) -> usize {
-        self.boot_priority_row_count()
-            .div_ceil(BOOTPRI_PAGE_ROWS)
-            .max(1)
+    /// The first drive the Boot Priority page shows: where it was scrolled
+    /// to, held inside the list as drives come and go.
+    pub fn boot_scroll(&self) -> usize {
+        self.boot_scroll.min(
+            self.boot_priority_row_count()
+                .saturating_sub(BOOTPRI_PAGE_ROWS),
+        )
     }
 
-    /// The 1-based page number a Boot Priority tab stands for, or `None` for
-    /// any other tab.
-    fn boot_priority_page_number(tab: LauncherTab) -> Option<usize> {
-        Some(match tab {
-            LauncherTab::BootPriority => 1,
-            LauncherTab::BootPriorityMore(n) => usize::from(n),
-            _ => return None,
-        })
+    /// Scroll the boot order by `delta` drives, stopping at either end.
+    pub fn scroll_boot_order(&mut self, delta: isize) {
+        let last_start = self
+            .boot_priority_row_count()
+            .saturating_sub(BOOTPRI_PAGE_ROWS);
+        let at = (self.boot_scroll() as isize).saturating_add(delta);
+        self.boot_scroll = at.clamp(0, last_start as isize) as usize;
     }
 
-    /// The tab for a 1-based Boot Priority page number.
-    fn boot_priority_tab(page: usize) -> LauncherTab {
-        if page <= 1 {
-            LauncherTab::BootPriority
-        } else {
-            LauncherTab::BootPriorityMore(page as u8)
-        }
+    /// How fast a held scroll over the boot order is running.
+    pub fn boot_scroll_rate(&mut self) -> &mut ScrollRate {
+        &mut self.boot_scroll_rate
     }
 
-    /// The tab a Boot Priority page's "Next Page >" button goes to, or
-    /// `None` when `tab` is not a Boot Priority page or is already the last
-    /// one. Every page's own Back button already returns to the first, so
-    /// paging only ever needs to go forward.
-    pub fn boot_priority_next_page(&self, tab: LauncherTab) -> Option<LauncherTab> {
-        let page = Self::boot_priority_page_number(tab)?;
-        (page < self.boot_priority_page_count()).then(|| Self::boot_priority_tab(page + 1))
-    }
-
-    /// The page a session should stand on after this setup replaced the one
-    /// it was looking at (Load..., Defaults): the same page, unless that
-    /// page no longer exists -- a boot page with nothing left on it falls
-    /// back to the first rather than standing empty.
-    pub fn settle_tab(&self, tab: LauncherTab) -> LauncherTab {
-        match Self::boot_priority_page_number(tab) {
-            Some(page) if page > self.boot_priority_page_count() => LauncherTab::BootPriority,
-            _ => tab,
-        }
-    }
-
-    /// Which Boot Priority page a drive's row falls on, or `None` for a row
-    /// that is not one of them (the column titles, and every other page's
-    /// rows). Paged by position among the drives actually listed, not by
-    /// position in the table, so a machine with a Lide board but no SCSI
-    /// keeps its four Lide drives on the first page.
+    /// Where a drive's row stands among the drives the page lists, or
+    /// `None` for a row that is not one of them (the column titles, and
+    /// every other page's rows). Counted among the drives actually listed,
+    /// not by position in the table.
     ///
     /// Only meaningful for a row that is listed: asked about a hidden one
-    /// it answers with the page of the rank the row *would* take. Callers
-    /// go through [`Self::row_on_page`], which checks `row_hidden` first.
-    pub fn boot_page_of(&self, field: LauncherField) -> Option<LauncherTab> {
+    /// it answers with the rank the row *would* take.
+    pub fn boot_rank(&self, field: LauncherField) -> Option<usize> {
         if !BOOTPRI_ROWS.iter().any(|r| r.field == field) {
             return None;
         }
-        let rank = BOOTPRI_ROWS
-            .iter()
-            .take_while(|r| r.field != field)
-            .filter(|r| !self.row_hidden(r.field))
-            .count();
-        Some(Self::boot_priority_tab(rank / BOOTPRI_PAGE_ROWS + 1))
+        Some(
+            BOOTPRI_ROWS
+                .iter()
+                .take_while(|r| r.field != field)
+                .filter(|r| !self.row_hidden(r.field))
+                .count(),
+        )
+    }
+
+    /// Scroll the boot order just far enough to show `field`'s drive.
+    pub fn reveal_boot_drive(&mut self, field: LauncherField) {
+        let Some(rank) = self.boot_rank(field) else {
+            return;
+        };
+        let scroll = self.boot_scroll();
+        if rank < scroll {
+            self.boot_scroll = rank;
+        } else if rank >= scroll + BOOTPRI_PAGE_ROWS {
+            self.boot_scroll = rank + 1 - BOOTPRI_PAGE_ROWS;
+        }
     }
 
     /// Whether a row is drawn on `tab`: present on this machine, and -- for
-    /// the paged boot order -- belonging to this page rather than another.
+    /// the boot order -- among the drives scrolled into view.
     pub fn row_on_page(&self, tab: LauncherTab, field: LauncherField) -> bool {
-        !self.row_hidden(field) && self.boot_page_of(field).is_none_or(|page| page == tab)
+        if self.row_hidden(field) {
+            return false;
+        }
+        let scroll = self.boot_scroll();
+        self.boot_rank(field).is_none_or(|rank| {
+            tab == LauncherTab::BootPriority && (scroll..scroll + BOOTPRI_PAGE_ROWS).contains(&rank)
+        })
     }
 
     /// Whether a drive's Bootable box is cleared -- the config's -128 sentinel,
@@ -5518,6 +5594,14 @@ impl LauncherState {
 
     pub fn edit_push(&mut self, c: char) {
         let Some(target) = self.editing else { return };
+        if self.edit_accepts(target, &self.edit_buffer, self.edit_caret.at(), c) {
+            self.edit_caret.insert(&mut self.edit_buffer, c);
+        }
+    }
+
+    /// Whether `c` may go into `buffer` at `at` while `target` is typed in:
+    /// each box's own idea of what belongs in it.
+    fn edit_accepts(&self, target: EditTarget, buffer: &str, at: usize, c: char) -> bool {
         if let EditTarget::Netplay(field) = target {
             let limit = if field == F::NetplayCode && self.netplay.internet {
                 4096
@@ -5528,78 +5612,83 @@ impl LauncherState {
             } else {
                 64
             };
-            if c.is_ascii() && !c.is_control() && self.edit_buffer.len() < limit {
-                self.edit_caret.insert(&mut self.edit_buffer, c);
-            }
-            return;
+            return c.is_ascii() && !c.is_control() && buffer.len() < limit;
         }
         // The size is a whole number of MB or GB: digits only, and no more
         // than the box accepts.
         if let EditTarget::NewImageText(field) = target {
             if let Some(limit) = workshop_digit_limit(field) {
                 // A boot priority is the one signed figure here.
-                let minus_ok = field == F::NewHardBootPri
-                    && c == '-'
-                    && self.edit_caret.at() == 0
-                    && !self.edit_buffer.starts_with('-');
-                if (!c.is_ascii_digit() && !minus_ok) || self.edit_buffer.len() >= limit {
-                    return;
-                }
-                self.edit_caret.insert(&mut self.edit_buffer, c);
-                return;
+                let minus_ok =
+                    field == F::NewHardBootPri && c == '-' && at == 0 && !buffer.starts_with('-');
+                return (c.is_ascii_digit() || minus_ok) && buffer.len() < limit;
             }
             if let Some(limit) = workshop_text_limit(field) {
                 // A drive identity is read back by tools that expect the
                 // plain printable ASCII a SCSI INQUIRY carries, so nothing
                 // else gets in -- and never more than the field holds.
-                if !c.is_ascii_graphic() && c != ' ' {
-                    return;
-                }
-                if self.edit_buffer.chars().count() >= limit {
-                    return;
-                }
-                self.edit_caret.insert(&mut self.edit_buffer, c);
-                return;
+                return (c.is_ascii_graphic() || c == ' ') && buffer.chars().count() < limit;
             }
         }
         // A host is a run of printable characters with no spaces in it: a
         // name or a numeric literal. Colons are in there for a bare IPv6
         // literal, so nothing narrower than "graphic" would do.
         if let EditTarget::SerialHost(_) = target {
-            if !c.is_ascii_graphic() || self.edit_buffer.chars().count() >= SERIAL_HOST_MAX {
-                return;
+            if !c.is_ascii_graphic() || buffer.chars().count() >= SERIAL_HOST_MAX {
+                return false;
             }
         }
         // A port is digits, and no more of them than 65535 is wide.
         if let EditTarget::SerialPort(_) = target {
-            if !c.is_ascii_digit() || self.edit_buffer.chars().count() >= SERIAL_PORT_MAX {
-                return;
+            if !c.is_ascii_digit() || buffer.chars().count() >= SERIAL_PORT_MAX {
+                return false;
             }
         }
         // A fixed fill is a 16-bit word. The parser accepts decimal too, so
         // admit decimal digits and the hexadecimal prefix/digits while keeping
         // the buffer no wider than `0xFFFF`.
         if target == EditTarget::RamPattern
-            && (self.edit_buffer.chars().count() >= 6
-                || !(c.is_ascii_hexdigit() || matches!(c, 'x' | 'X')))
+            && (buffer.chars().count() >= 6 || !(c.is_ascii_hexdigit() || matches!(c, 'x' | 'X')))
         {
-            return;
+            return false;
         }
         if target == EditTarget::WindowPosition
-            && (self.edit_buffer.len() >= 26
-                || !(c.is_ascii_digit() || matches!(c, '-' | ',' | ' ')))
+            && (buffer.len() >= 26 || !(c.is_ascii_digit() || matches!(c, '-' | ',' | ' ')))
         {
-            return;
+            return false;
         }
         // A boot priority is a signed integer: digits, and a leading minus.
         if let EditTarget::DriveBootpri(_) = target {
-            let minus_ok =
-                c == '-' && self.edit_caret.at() == 0 && !self.edit_buffer.starts_with('-');
+            let minus_ok = c == '-' && at == 0 && !buffer.starts_with('-');
             if !(c.is_ascii_digit() || minus_ok) {
-                return;
+                return false;
             }
         }
-        self.edit_caret.insert(&mut self.edit_buffer, c);
+        true
+    }
+
+    /// `text` as the box being typed in would have taken it a key at a
+    /// time: what it does not accept is left out. For a front end with a
+    /// text field of its own, whose paste and IME bypass `edit_push`.
+    pub fn edit_filtered(&self, text: &str) -> String {
+        let Some(target) = self.editing else {
+            return String::new();
+        };
+        let mut kept = String::new();
+        for c in text.chars() {
+            if self.edit_accepts(target, &kept, kept.chars().count(), c) {
+                kept.push(c);
+            }
+        }
+        kept
+    }
+
+    /// Replace what is being typed, the caret after it.
+    pub fn set_edit_buffer(&mut self, text: String) {
+        if self.editing.is_some() {
+            self.edit_buffer = text;
+            self.edit_caret = Caret::end_of(&self.edit_buffer);
+        }
     }
 
     pub fn edit_backspace(&mut self) {
@@ -6469,6 +6558,7 @@ fn model_name(model: MachineModel) -> &'static str {
         MachineModel::A500 => "A500",
         MachineModel::A500Ocs => "A500OCS",
         MachineModel::A500Plus => "A500Plus",
+        MachineModel::A2000 => "A2000",
         MachineModel::A600 => "A600",
         MachineModel::A1200 => "A1200",
         MachineModel::A3000 => "A3000",
@@ -6485,6 +6575,7 @@ pub fn model_label(model: MachineModel) -> &'static str {
         MachineModel::A500 => "A500",
         MachineModel::A500Ocs => "A500 OCS",
         MachineModel::A500Plus => "A500+",
+        MachineModel::A2000 => "A2000",
         MachineModel::A600 => "A600",
         MachineModel::A1200 => "A1200",
         MachineModel::A3000 => "A3000",
@@ -6591,6 +6682,7 @@ fn shader_name(shader: &ShaderMode) -> String {
         ShaderMode::Scanlines => "scanlines".to_string(),
         ShaderMode::Mask => "mask".to_string(),
         ShaderMode::Crt => "crt".to_string(),
+        ShaderMode::Tv => "tv".to_string(),
         ShaderMode::Custom(path) => path_string(path),
     }
 }

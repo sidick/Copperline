@@ -37,8 +37,10 @@ Use `[floppy.df0] path` or `--insert-disk-after` for an explicit drive/timestamp
   --insert-disk-after 0 df0 game.adf
 ```
 
-Running with no arguments at all opens an interactive launcher window; any
-flag suppresses it, so headless invocations never block on it. A
+Running with no arguments at all opens an interactive launcher window.
+`--noaudio`, a ROM path, `--model` and nearly every other flag suppress it,
+so a headless invocation, which passes `--noaudio`, does not block on it;
+`--factory` on its own does not. A
 configuration saved with the launcher's Save default button, or a
 `copperline.toml` beside the executable, auto-loads into any run that names
 no `--config` and finds no `./copperline.toml` -- so for reproducible
@@ -96,12 +98,17 @@ Full reference: `docs/guide/headless.md`.
 ```
 
 `--gif-after` repeats like `--screenshot-after`; `--gif-seconds` defaults
-to `[recording] clip_seconds` (10). The window's Cmd+Shift+G /
-Alt+Shift+G saves the same kind of clip from a rolling ring of the last
-`clip_seconds` of the display.
+to `[recording] clip_seconds` (10). A PATH ending in `.png` (or `.apng`)
+writes a lossless animated PNG instead of a GIF. The window's
+Cmd+Shift+G / Alt+Shift+G saves the same kind of clip from a rolling ring
+of the last `clip_seconds` of the display, in `[recording] clip_format`
+(`gif` or `apng`).
 
 Audio: `--noaudio` runs silent; `--audio-wav PATH` captures the mixed output
-as a WAV in emulated time instead of playing it.
+as a WAV in emulated time instead of playing it, and `--audio-stems DIR`
+splits deterministic per-source/per-channel WAV stems. Interactive window
+recording (`Cmd+R` / `Alt+R`) writes lossless AVI by default or H.264/AAC MP4
+when `[recording] video_format = "mp4"` and host `ffmpeg` is available.
 
 Guest clock: `--rtc-time "2005-03-18 01:58:29"` (Unix seconds also accepted)
 fits a battery clock seeded to that instant, ticking in emulated time -- the
@@ -127,8 +134,10 @@ repeat.
 | `--pot-after SECS X Y [PORT]` | Analogue stick/paddle position, 0-255 per axis (default port 2) |
 | `--pen-after SECS X Y [PORT]` | Hold the light pen over pixel (X, Y) of a `--screenshot-after` capture (negative lifts it off); `--joy-after ... red` is its switch |
 | `--insert-disk-after SECS DFN PATH` | Insert a disk image into `df0`..`df3` |
+| `--defer-disk-insert SECS DFN` | Start with DFN empty and insert its configured disk at SECS |
 | `--eject-disk-after SECS DFN` | Eject the disk in `df0`..`df3`, leaving the drive empty (as the status-bar eject button) |
 | `--insert-cd-after SECS PATH` | Swap the CD image in the machine's CD drive (CDTV/CD32/SCSI CD-ROM) |
+| `--freeze-after SECS` | Press the fitted freezer cartridge's button |
 | `--expect-screenshot SECS PATH [TOL]` | Compare the frame at SECS with the PNG at PATH (TOL = fraction or pixel count); mismatch writes `<stem>.actual.png` + `<stem>.diff.png`, exit status 3 at run end |
 | `--script FILE` | Same directives from a file, one per line, no leading dashes (`type SECS TEXT`, `expect-screenshot ...` included) |
 | `--record-input PATH` | Record all machine-bound input as a replayable script |
@@ -144,9 +153,9 @@ boards). `[parallel] device = "joystick-adapter"` (`--parallel
 joystick-adapter`) adds the four-player adapter's ports 3 and 4
 (`--port3`/`--port4`, `joystick`/`none`;
 default mouse + joystick, CD32 pad on the CD32 profile). The scripted-input
-flags' optional trailing `PORT` token (`1` or `2`) aims an event at either
-port; omitted, each flag keeps its traditional port, so existing scripts
-are unchanged.
+flags' optional trailing `PORT` token (`1` or `2`, or `1`-`4` for
+`--joy-after`) aims an event at that port; omitted, each flag keeps its
+traditional port, so existing scripts are unchanged.
 
 ## Save states
 
@@ -242,15 +251,23 @@ the loaded hunks.
 
 ```sh
 cargo test                        # unit suite, no external assets needed
-cargo test --release -- --ignored # integration tests (need local ROMs/disks)
-cargo clippy && cargo fmt --check # both expected clean
+cargo test --profile ci --locked  # optimized native suite (golden renders, save-state checks)
+cargo fmt --all --check           # expected clean across root workspace, as in CI
+cargo clippy --all-targets --all-features --locked -- -D warnings
 ```
 
-`main` is the development line and `v1` the 1.x maintenance branch. Base bug
-fixes, documentation corrections and packaging fixes on `v1`, which is merged
-forward into `main`; base new features and compatibility-breaking changes
-(removed or renamed options, changed defaults, save-state or protocol format
-changes) on `main` (`RELEASE.md`, "Branches").
+The asset-gated integration tests in `tests/` are `#[ignore]`d. Select the
+ones whose local ROMs and disks are installed, for example
+`cargo test --release --test image_regression kickstart_boot_screen -- --ignored`:
+an `image_regression` test fails when its assets are absent, while some older
+suites pass without running (`tests/README.md`). The frontend crates
+(`copperline-libretro`, `copperline-player`, `copperline-web`) are root
+workspace members covered by `cargo fmt --all --check`; the excluded standalone
+crates under `crates/` (`cputest-runner`, `hostsocket-plugin`, `zz9k-plugin`)
+are checked from their own directories in CI.
+
+`main` is the only long-lived branch: base every change on it, fixes and
+features alike, and releases are tagged from it (`RELEASE.md`, "Branches").
 
 User and developer documentation lives in `docs/` (MyST Markdown): usage in
 `docs/guide/`, debugger interfaces in `docs/debugger/`, architecture and
@@ -259,5 +276,5 @@ makes them: anything user-visible (config/CLI surface, UI, debugger knobs)
 updates the matching chapter in `docs/guide/` or `docs/debugger/`, and
 architecture or timing-model changes update `docs/internals/`. Copperline
 models Amiga hardware, not individual titles: fixes must describe
-68000/Agnus/Denise/Paula/CIA behavior, never branch on program identity.
+68000/Agnus/Denise/Paula/CIA behaviour, never branch on program identity.
 ROMs and disk images are local assets and are never committed.

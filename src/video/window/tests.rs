@@ -9,34 +9,36 @@ use super::{
     bar_layout, cap_texture_scale, center_present_frame_for_visible_start,
     center_present_frame_horizontally, control_at, copperline_icon_image, copperline_logo_image,
     copy_present_frame, copy_tv_aperture_to_window, copy_window_present_frame,
-    cursor_position_in_texture, draw_seven_segment_digit, draw_status_bar, fdd_counter_readout,
-    fdd_track_counter_rect, fdd_track_digit_rect, host_shortcut_modifier_pressed,
-    host_to_amiga_rawkey, joystick_toggle_rect, kbdpanel, key_event_is_focus_gain_replay,
+    cursor_position_in_texture, draw_seven_segment_digit, draw_status_bar_into,
+    fdd_counter_readout, fdd_track_counter_rect, fdd_track_digit_rect,
+    host_shortcut_modifier_pressed, joystick_toggle_rect, kbdpanel, key_event_is_focus_gain_replay,
     keyboard_toggle_rect, led_row_rect, mask_present_frame_to_tv, paint_test_screen,
     parse_amiga_key, pause_button_rect, plan_present_scaling_for, power_button_rect,
-    present_height, presentation_pixels_equal, presentation_source_y_offset,
-    raw_device_qualifier_family_held, raw_device_qualifier_rawkey, rawkey_is_held,
-    rawkey_transition_is_duplicate, reboot_button_rect, repeated_main_key_should_drop, rgba,
-    short_status_error, shorten_status_paths, shot_button_rect, should_render_emulated_frame,
-    standard_window_top_row, status_with_latched_fdd_track, take_integral_mouse_delta,
-    texture_height, texture_width, tint_display_rows, tint_lut, tint_rows_in_place,
-    track_counter_digit_rect, track_counter_layout, tv_aperture_source_row,
-    tv_centre_source_offset, tv_source_h_bounds, volume_mute_hit_rect, volume_percent_from_pos,
-    volume_slider_knob_rect, volume_slider_track_rect, BarControl, DriveBar, JoystickInputMode,
-    MediaBar, PresentationLatch, StatusBarView, ToolPanelKind, AMIGA_RAWKEY_LEFT_ALT,
+    present_height, presentation_pixels_equal, presentation_source_y_offset, raw_device_qualifier,
+    raw_device_qualifier_family_held, rawkey_is_held, rawkey_transition_is_duplicate,
+    reboot_button_rect, repeated_main_key_should_drop, rgba, short_status_error,
+    shorten_status_paths, shot_button_rect, should_render_emulated_frame, standard_window_top_row,
+    status_with_latched_fdd_track, take_integral_mouse_delta, texture_height, texture_width,
+    tint_display_rows, tint_lut, tint_rows_in_place, track_counter_digit_rect,
+    track_counter_layout, tv_aperture_source_row, tv_centre_source_offset, tv_source_h_bounds,
+    volume_mute_hit_rect, volume_percent_from_pos, volume_slider_knob_rect,
+    volume_slider_track_rect, BarControl, DriveBar, DropTarget, JoystickInputMode, MediaBar,
+    PresentationLatch, StatusBarView, ToolPanelKind, AMIGA_RAWKEY_LEFT_ALT,
     AMIGA_RAWKEY_LEFT_SHIFT, AMIGA_RAWKEY_RIGHT_ALT, AMIGA_RAWKEY_RIGHT_SHIFT, BUTTON_GLYPH,
     BUTTON_GLYPH_DISABLED, CD_BODY, CD_LED_OFF, CD_LED_ON, CD_TRACK_SEGMENT_OFF,
-    CD_TRACK_SEGMENT_ON, DISK_BODY, DISK_BODY_SHADOW, DISK_LABEL, FDD_LED_OFF, FDD_LED_ON,
-    HDD_LED_OFF, HDD_LED_ON, POWER_GLYPH_OFF, POWER_GLYPH_ON, POWER_LED_BRIGHT, POWER_LED_DIM,
-    POWER_LED_OFF, STANDARD_PAL_VISIBLE_LINES, STANDARD_PAL_VISIBLE_START_VPOS, STATUS_BG,
-    TRACK_SEGMENT_OFF, TRACK_SEGMENT_ON, TUBE_NTSC_PRESENT_HEIGHT, TUBE_PAL_PRESENT_HEIGHT,
-    TV_CAPTURED_SOURCE_X, TV_CAPTURED_WIDTH, TV_LIVE_PAD_X, TV_NTSC_PRESENT_HEIGHT,
-    TV_PAL_PRESENT_HEIGHT, TV_PRESENT_SOURCE_Y, VOLUME_FILL, VOLUME_GLYPH_X,
+    CD_TRACK_SEGMENT_ON, DISK_BODY, DISK_BODY_SHADOW, DISK_LABEL, DISK_LABEL_LIT, FDD_LED_OFF,
+    FDD_LED_ON, HDD_LED_OFF, HDD_LED_ON, POWER_GLYPH_OFF, POWER_GLYPH_ON, POWER_LED_BRIGHT,
+    POWER_LED_DIM, POWER_LED_OFF, STANDARD_PAL_VISIBLE_LINES, STANDARD_PAL_VISIBLE_START_VPOS,
+    STATUS_BG, TRACK_SEGMENT_OFF, TRACK_SEGMENT_ON, TUBE_NTSC_PRESENT_HEIGHT,
+    TUBE_PAL_PRESENT_HEIGHT, TV_CAPTURED_SOURCE_X, TV_CAPTURED_WIDTH, TV_LIVE_PAD_X,
+    TV_NTSC_PRESENT_HEIGHT, TV_PAL_PRESENT_HEIGHT, TV_PRESENT_SOURCE_Y, VOLUME_FILL,
+    VOLUME_GLYPH_X,
 };
 use crate::audio::{AudioSink, NullSink};
 use crate::bus::{FrontPanelStatus, RenderRegisterSnapshot};
 use crate::config::{Overscan, Tint, TrackDisplay, WarpSpeed};
 use crate::heatmap;
+use crate::keymap::positional_rawkey;
 use crate::video::{FB_PIXELS, FB_WIDTH};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -84,14 +86,14 @@ fn view(status: FrontPanelStatus, powered_on: bool, paused: bool) -> StatusBarVi
 
 #[test]
 fn host_mapping_includes_amiga_modifiers() {
-    assert_eq!(host_to_amiga_rawkey(KeyCode::ControlLeft), Some(0x63));
-    assert_eq!(host_to_amiga_rawkey(KeyCode::AltLeft), Some(0x64));
-    assert_eq!(host_to_amiga_rawkey(KeyCode::AltRight), Some(0x65));
-    assert_eq!(host_to_amiga_rawkey(KeyCode::SuperLeft), Some(0x66));
-    assert_eq!(host_to_amiga_rawkey(KeyCode::SuperRight), Some(0x67));
+    assert_eq!(positional_rawkey(KeyCode::ControlLeft), Some(0x63));
+    assert_eq!(positional_rawkey(KeyCode::AltLeft), Some(0x64));
+    assert_eq!(positional_rawkey(KeyCode::AltRight), Some(0x65));
+    assert_eq!(positional_rawkey(KeyCode::SuperLeft), Some(0x66));
+    assert_eq!(positional_rawkey(KeyCode::SuperRight), Some(0x67));
     // The Amiga has no right Ctrl, so host ControlRight doubles as a
     // Right Amiga ($67) alias for keyboards without a right Super key.
-    assert_eq!(host_to_amiga_rawkey(KeyCode::ControlRight), Some(0x67));
+    assert_eq!(positional_rawkey(KeyCode::ControlRight), Some(0x67));
 }
 
 #[test]
@@ -107,7 +109,7 @@ fn host_repeat_filter_accepts_unheld_amiga_qualifier_press() {
 
     assert!(!repeated_main_key_should_drop(
         &held,
-        KeyCode::ShiftRight,
+        positional_rawkey(KeyCode::ShiftRight),
         ElementState::Pressed,
         true,
         false
@@ -116,7 +118,7 @@ fn host_repeat_filter_accepts_unheld_amiga_qualifier_press() {
     held[AMIGA_RAWKEY_RIGHT_SHIFT as usize] = true;
     assert!(repeated_main_key_should_drop(
         &held,
-        KeyCode::ShiftRight,
+        positional_rawkey(KeyCode::ShiftRight),
         ElementState::Pressed,
         true,
         false
@@ -124,21 +126,21 @@ fn host_repeat_filter_accepts_unheld_amiga_qualifier_press() {
 
     assert!(repeated_main_key_should_drop(
         &held,
-        KeyCode::F12,
+        positional_rawkey(KeyCode::F12),
         ElementState::Pressed,
         true,
         false
     ));
     assert!(!repeated_main_key_should_drop(
         &held,
-        KeyCode::ShiftRight,
+        positional_rawkey(KeyCode::ShiftRight),
         ElementState::Pressed,
         false,
         false
     ));
     assert!(!repeated_main_key_should_drop(
         &held,
-        KeyCode::ArrowRight,
+        positional_rawkey(KeyCode::ArrowRight),
         ElementState::Pressed,
         true,
         true
@@ -170,7 +172,7 @@ fn focus_gain_replayed_presses_are_dropped_and_focus_loss_releases_kept() {
     let mut app = test_app();
     app.main_window_focused = true;
     app.input_recorder = Some(crate::inputrec::InputRecorder::new(0.0));
-    let rawkey = host_to_amiga_rawkey(KeyCode::Digit2).expect("Digit2 has an Amiga key");
+    let rawkey = positional_rawkey(KeyCode::Digit2).expect("Digit2 has an Amiga key");
     app.handle_live_amiga_key_event(rawkey, false);
     assert!(!app.amiga_rawkey_held(rawkey));
     assert_eq!(
@@ -181,24 +183,18 @@ fn focus_gain_replayed_presses_are_dropped_and_focus_loss_releases_kept() {
 
 #[test]
 fn raw_device_qualifier_filter_is_limited_to_amiga_modifier_lines() {
-    assert_eq!(
-        raw_device_qualifier_rawkey(KeyCode::ShiftLeft),
-        Some(AMIGA_RAWKEY_LEFT_SHIFT)
-    );
-    assert_eq!(
-        raw_device_qualifier_rawkey(KeyCode::ShiftRight),
-        Some(AMIGA_RAWKEY_RIGHT_SHIFT)
-    );
-    assert_eq!(
-        raw_device_qualifier_rawkey(KeyCode::AltLeft),
-        Some(AMIGA_RAWKEY_LEFT_ALT)
-    );
-    assert_eq!(
-        raw_device_qualifier_rawkey(KeyCode::AltRight),
-        Some(AMIGA_RAWKEY_RIGHT_ALT)
-    );
-    assert_eq!(raw_device_qualifier_rawkey(KeyCode::KeyS), None);
-    assert_eq!(raw_device_qualifier_rawkey(KeyCode::ArrowRight), None);
+    for rawkey in [
+        AMIGA_RAWKEY_LEFT_SHIFT,
+        AMIGA_RAWKEY_RIGHT_SHIFT,
+        AMIGA_RAWKEY_LEFT_ALT,
+        AMIGA_RAWKEY_RIGHT_ALT,
+    ] {
+        assert!(raw_device_qualifier(rawkey), "{rawkey:#04x}");
+    }
+    for code in [KeyCode::KeyS, KeyCode::ArrowRight, KeyCode::ControlLeft] {
+        let rawkey = positional_rawkey(code).unwrap();
+        assert!(!raw_device_qualifier(rawkey), "{code:?}");
+    }
 }
 
 #[test]
@@ -276,6 +272,300 @@ fn aggregate_modifier_release_clears_held_amiga_qualifiers() {
     app.update_host_modifiers(ModifiersState::empty());
     assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_SHIFT));
     assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_RIGHT_SHIFT));
+}
+
+#[test]
+fn focus_loss_releases_every_held_host_key() {
+    // macOS sends no key releases when the window loses the focus, only a
+    // ModifiersChanged with nothing held. Cmd-Tab presses Cmd (Left Amiga)
+    // here and releases it in the app switcher, so the machine was left
+    // holding Left Amiga, and Intuition took every later click as a screen
+    // drag.
+    use crate::bus::PortDevice;
+    let mut app = test_app();
+    app.main_window_focused = true;
+    let held = [KeyCode::SuperLeft, KeyCode::ControlLeft, KeyCode::KeyA]
+        .map(|code| positional_rawkey(code).expect("the key has an Amiga rawkey"));
+    for rawkey in held {
+        app.handle_live_amiga_key_event(rawkey, true);
+        assert!(app.emu.bus().keyboard.is_held(rawkey));
+    }
+    app.update_host_modifiers(ModifiersState::empty());
+    assert!(
+        app.emu.bus().keyboard.is_held(held[0]),
+        "an empty ModifiersChanged alone leaves Left Amiga down"
+    );
+
+    // A keyboard-joystick control held across the switch is stuck the
+    // same way.
+    app.emu
+        .bus_mut()
+        .input
+        .set_port_device(0, PortDevice::Joystick);
+    app.emu
+        .bus_mut()
+        .input
+        .set_port_device(1, PortDevice::Joystick);
+    app.joystick_input_mode = JoystickInputMode::Gamepad;
+    app.keyboard_joy_held[0].set(KeyCode::ArrowDown, true);
+    app.pump_joystick_input();
+    assert!(app.emu.bus().input.ports[1].down);
+
+    app.release_host_keys_on_focus_loss();
+    for rawkey in held {
+        assert!(!app.amiga_rawkey_held(rawkey), "rawkey {rawkey:#04x} held");
+        assert!(
+            !app.emu.bus().keyboard.is_held(rawkey),
+            "keyboard matrix still holds rawkey {rawkey:#04x}"
+        );
+    }
+    assert!(!app.live_input_held());
+    assert!(!app.keyboard_joy_held[0].any_held());
+    assert!(!app.emu.bus().input.ports[1].down);
+}
+
+#[test]
+fn focus_loss_keeps_scheduled_and_control_key_holds() {
+    // --key-after, --script and the control protocol's input.key reach the
+    // machine through the same host-keyboard entry point as a real key,
+    // but they are timed in emulated time: a long press must last until
+    // its own scheduled release, not end because the window lost focus.
+    let mut app = test_app();
+    app.main_window_focused = true;
+    let scripted = 0x20; // A
+    let live = positional_rawkey(KeyCode::SuperLeft).expect("Cmd is Left Amiga");
+    app.handle_amiga_key_event(scripted, true);
+    app.handle_live_amiga_key_event(live, true);
+    assert!(app.emu.bus().keyboard.is_held(scripted));
+    assert!(app.emu.bus().keyboard.is_held(live));
+
+    app.release_host_keys_on_focus_loss();
+    assert!(
+        app.emu.bus().keyboard.is_held(scripted),
+        "a scripted hold outlasts the focus"
+    );
+    assert!(app.amiga_rawkey_held(scripted));
+    assert!(
+        !app.emu.bus().keyboard.is_held(live),
+        "the operator's own key is let go"
+    );
+
+    // The scripted hold still ends where it was scheduled to.
+    app.handle_amiga_key_event(scripted, false);
+    assert!(!app.emu.bus().keyboard.is_held(scripted));
+}
+
+#[test]
+fn keyboard_remap_reaches_the_amiga_keyboard() {
+    // Caps Lock as Ctrl, the remap a host keymap (xmodmap, an XKB option)
+    // cannot make: the host key code is the scancode, not the keysym.
+    let mut app = test_app();
+    app.main_window_focused = true;
+    app.keymap.keyboard_mut().set(KeyCode::CapsLock, Some(0x63));
+    assert_eq!(app.amiga_rawkey_for(KeyCode::CapsLock), Some(0x63));
+
+    app.handle_host_amiga_key(KeyCode::CapsLock, true);
+    assert!(app.emu.bus().keyboard.is_held(0x63));
+    assert!(
+        !app.amiga_rawkey_held(0x62),
+        "Caps Lock no longer types Caps Lock"
+    );
+    app.handle_host_amiga_key(KeyCode::CapsLock, false);
+    assert!(!app.amiga_rawkey_held(0x63));
+
+    // A key moved to nothing types nothing.
+    app.keymap.keyboard_mut().set(KeyCode::KeyA, None);
+    app.handle_host_amiga_key(KeyCode::KeyA, true);
+    assert!(!app.amiga_rawkey_held(0x20));
+    assert!(!app.live_input_held());
+}
+
+#[test]
+fn a_key_remapped_onto_a_qualifier_outlives_a_modifier_update_blind_to_it() {
+    // winit's ModifiersState follows the host's own Shift and Alt keys, so
+    // a host key remapped onto an Amiga Shift never shows in it. Without
+    // the remap's own bookkeeping, the first ModifiersChanged after the
+    // press -- any other modifier going down -- let go of the Shift while
+    // the key was still held, on hosts with no raw-device key events.
+    let mut app = test_app();
+    app.main_window_focused = true;
+    app.keymap
+        .keyboard_mut()
+        .set(KeyCode::CapsLock, Some(AMIGA_RAWKEY_LEFT_SHIFT));
+    app.handle_host_amiga_key(KeyCode::CapsLock, true);
+    app.update_host_modifiers(ModifiersState::CONTROL);
+    assert!(rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_SHIFT));
+    app.handle_host_amiga_key(KeyCode::CapsLock, false);
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_SHIFT));
+
+    // Across families too: a host Shift typing Amiga Alt reports Shift,
+    // which says nothing about Alt.
+    app.keymap
+        .keyboard_mut()
+        .set(KeyCode::ShiftLeft, Some(AMIGA_RAWKEY_LEFT_ALT));
+    app.handle_host_amiga_key(KeyCode::ShiftLeft, true);
+    app.update_host_modifiers(ModifiersState::SHIFT);
+    assert!(rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_ALT));
+    app.handle_host_amiga_key(KeyCode::ShiftLeft, false);
+
+    // A host Alt still typing Amiga Alt is followed as before: an update
+    // with Alt up lets go of it.
+    app.handle_host_amiga_key(KeyCode::AltRight, true);
+    app.update_host_modifiers(ModifiersState::empty());
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_RIGHT_ALT));
+
+    // Focus loss forgets the remapped hold with the key itself.
+    app.handle_host_amiga_key(KeyCode::CapsLock, true);
+    app.release_host_keys_on_focus_loss();
+    app.handle_amiga_key_event(AMIGA_RAWKEY_RIGHT_SHIFT, true);
+    app.update_host_modifiers(ModifiersState::empty());
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_RIGHT_SHIFT));
+}
+
+#[test]
+fn raw_device_qualifiers_follow_the_keyboard_remap() {
+    let raw = |app: &mut super::App, code: KeyCode, pressed: bool| {
+        app.handle_raw_device_key_event(RawKeyEvent {
+            physical_key: PhysicalKey::Code(code),
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+        });
+    };
+    let mut app = test_app();
+    app.main_window_focused = true;
+    // A host Shift moved onto Ctrl is no longer a qualifier to the
+    // listener, so it presses no Amiga Shift behind the remap's back.
+    app.keymap
+        .keyboard_mut()
+        .set(KeyCode::ShiftLeft, Some(0x63));
+    raw(&mut app, KeyCode::ShiftLeft, true);
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_SHIFT));
+    assert!(!rawkey_is_held(&app.held_rawkeys, 0x63));
+
+    // A host Shift moved onto Alt is still the listener's, sides apart.
+    app.keymap
+        .keyboard_mut()
+        .set(KeyCode::ShiftRight, Some(AMIGA_RAWKEY_LEFT_ALT));
+    raw(&mut app, KeyCode::ShiftRight, true);
+    assert!(rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_ALT));
+    app.update_host_modifiers(ModifiersState::SHIFT);
+    assert!(rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_ALT));
+    raw(&mut app, KeyCode::ShiftRight, false);
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_ALT));
+}
+
+#[test]
+fn raw_device_events_never_route_an_ordinary_key_remapped_onto_a_qualifier() {
+    // With S remapped onto Left Shift, Alt+S is still the window's
+    // screenshot shortcut. The raw-device listener sees S go down too;
+    // were it to route S by its remap target it would press the guest's
+    // Shift for a key the window kept for itself.
+    let mut app = test_app();
+    app.main_window_focused = true;
+    app.keymap
+        .keyboard_mut()
+        .set(KeyCode::KeyS, Some(AMIGA_RAWKEY_LEFT_SHIFT));
+    app.keymap
+        .keyboard_mut()
+        .set(KeyCode::CapsLock, Some(AMIGA_RAWKEY_RIGHT_ALT));
+    for code in [KeyCode::KeyS, KeyCode::CapsLock] {
+        app.handle_raw_device_key_event(RawKeyEvent {
+            physical_key: PhysicalKey::Code(code),
+            state: ElementState::Pressed,
+        });
+    }
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_SHIFT));
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_RIGHT_ALT));
+    assert!(!app.raw_device_held_rawkeys.iter().any(|held| *held));
+}
+
+#[test]
+fn an_amiga_key_stays_down_until_its_last_host_key_goes_up() {
+    let mut app = test_app();
+    app.main_window_focused = true;
+    // Caps Lock as a second Ctrl, both held, Left Ctrl let go first.
+    app.keymap.keyboard_mut().set(KeyCode::CapsLock, Some(0x63));
+    app.handle_host_amiga_key(KeyCode::CapsLock, true);
+    app.handle_host_amiga_key(KeyCode::ControlLeft, true);
+    app.handle_host_amiga_key(KeyCode::ControlLeft, false);
+    assert!(
+        app.emu.bus().keyboard.is_held(0x63),
+        "Caps Lock still holds Ctrl"
+    );
+    app.handle_host_amiga_key(KeyCode::CapsLock, false);
+    assert!(!app.emu.bus().keyboard.is_held(0x63));
+
+    // The built-in aliases share keys the same way: Right Ctrl and Right
+    // Super both type Right Amiga.
+    app.handle_host_amiga_key(KeyCode::ControlRight, true);
+    app.handle_host_amiga_key(KeyCode::SuperRight, true);
+    app.handle_host_amiga_key(KeyCode::SuperRight, false);
+    assert!(app.emu.bus().keyboard.is_held(0x67));
+    app.handle_host_amiga_key(KeyCode::ControlRight, false);
+    assert!(!app.emu.bus().keyboard.is_held(0x67));
+
+    // A release goes to the Amiga key its press went to, even if the map
+    // moved the host key while it was down.
+    app.handle_host_amiga_key(KeyCode::KeyA, true);
+    app.keymap.keyboard_mut().set(KeyCode::KeyA, Some(0x5F));
+    app.handle_host_amiga_key(KeyCode::KeyA, false);
+    assert!(!app.amiga_rawkey_held(0x20));
+    assert!(!app.live_input_held());
+}
+
+#[test]
+fn applying_a_new_map_forgets_raw_qualifier_state_recorded_under_the_old() {
+    // Left Shift held on a raw-device host while a map moving it onto Ctrl
+    // is applied: its release now translates to Ctrl, so the raw Shift bit
+    // set by the press would never clear, and would block modifier-state
+    // cleanup of both guest Shifts from then on.
+    let mut app = test_app();
+    app.main_window_focused = true;
+    app.handle_raw_device_key_event(RawKeyEvent {
+        physical_key: PhysicalKey::Code(KeyCode::ShiftLeft),
+        state: ElementState::Pressed,
+    });
+    assert!(rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_SHIFT));
+
+    let mut map = app.keymap.clone();
+    map.keyboard_mut().set(KeyCode::ShiftLeft, Some(0x63));
+    app.apply_input_map(map);
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_LEFT_SHIFT));
+    app.handle_raw_device_key_event(RawKeyEvent {
+        physical_key: PhysicalKey::Code(KeyCode::ShiftLeft),
+        state: ElementState::Released,
+    });
+    assert!(!app.raw_device_held_rawkeys.iter().any(|held| *held));
+
+    app.handle_amiga_key_event(AMIGA_RAWKEY_RIGHT_SHIFT, true);
+    app.update_host_modifiers(ModifiersState::empty());
+    assert!(!rawkey_is_held(&app.held_rawkeys, AMIGA_RAWKEY_RIGHT_SHIFT));
+}
+
+#[test]
+fn host_key_holds_release_on_the_last_holder_and_heal_stale_entries() {
+    let mut holds = super::HostKeyHolds::default();
+    holds.press(KeyCode::CapsLock, 0x63, false);
+    holds.press(KeyCode::ControlLeft, 0x63, true);
+    // A second report of the same press (window and raw device) is one hold.
+    holds.press(KeyCode::ControlLeft, 0x63, true);
+    assert_eq!(holds.release(KeyCode::ControlLeft, Some(0x63)), None);
+    assert_eq!(holds.rawkey_of(KeyCode::CapsLock), Some(0x63));
+    assert_eq!(holds.release(KeyCode::CapsLock, Some(0x62)), Some(0x63));
+    // A release with no press on record falls back to the map.
+    assert_eq!(holds.release(KeyCode::KeyA, Some(0x20)), Some(0x20));
+    assert_eq!(holds.release(KeyCode::KeyA, None), None);
+
+    // A holder whose release was lost (the machine was reset under it) is
+    // dropped by the next press of its key, which finds the key up: it
+    // must not keep that key down after the new holder lets go.
+    holds.press(KeyCode::CapsLock, 0x63, false);
+    holds.press(KeyCode::ControlLeft, 0x63, false);
+    assert_eq!(holds.release(KeyCode::ControlLeft, None), Some(0x63));
+    assert_eq!(holds.rawkey_of(KeyCode::CapsLock), None);
 }
 
 #[test]
@@ -434,6 +724,93 @@ fn keyboard_joystick_second_button_aliases_release_independently() {
 
     held.set(KeyCode::AltLeft, false);
     assert!(!mapping.joystick_state(&held).button2);
+}
+
+#[test]
+fn port_devices_have_the_controls_their_pins_carry() {
+    use crate::bus::PortDevice as D;
+    use crate::keymap::{JoyControl as C, CONTROLS};
+    for control in CONTROLS {
+        assert!(control.on_device(D::Cd32Pad), "{control:?}");
+        let stick = matches!(
+            control,
+            C::Up | C::Down | C::Left | C::Right | C::Fire | C::Button2
+        );
+        assert_eq!(control.on_device(D::Joystick), stick, "{control:?}");
+        // The key-driven mouse: motion, and its three buttons.
+        let mouse = stick || control == C::Green;
+        assert_eq!(control.on_device(D::Mouse), mouse, "{control:?}");
+        assert_eq!(control.on_device(D::GamepadMouse), mouse, "{control:?}");
+        for device in [D::Analogue, D::LightPen, D::None] {
+            assert!(!control.on_device(device), "{control:?} on {device:?}");
+        }
+    }
+}
+
+/// The host keyboard as the main window feeds it to the machine: the
+/// keyboard joystick first, then the Amiga keyboard.
+fn feed_host_key(app: &mut super::App, code: KeyCode, pressed: bool) {
+    if !app.handle_keyboard_joystick_key(code, pressed) {
+        if let Some(rawkey) = app.amiga_rawkey_for(code) {
+            app.handle_live_amiga_key_event(rawkey, pressed);
+        }
+    }
+}
+
+#[test]
+fn keyboard_joystick_leaves_cd32_button_keys_typing_on_a_plain_joystick() {
+    use crate::bus::PortDevice as D;
+    const RETURN: u8 = 0x44;
+    let mut app = test_app();
+    app.emu.bus_mut().input.set_port_device(0, D::Mouse);
+    app.emu.bus_mut().input.set_port_device(1, D::Joystick);
+    app.set_joystick_input_mode(JoystickInputMode::Keyboard);
+    assert!(app.keyboard_mapping_active(0));
+
+    // Play is a CD32 pad button: a plain joystick has no use for it, so
+    // Return stays the Amiga's Return key, as a typed prompt needs.
+    feed_host_key(&mut app, KeyCode::Enter, true);
+    assert!(app.amiga_rawkey_held(RETURN));
+    assert!(!app.keyboard_joy_held[0].is_set(KeyCode::Enter));
+    feed_host_key(&mut app, KeyCode::Enter, false);
+    assert!(!app.amiga_rawkey_held(RETURN));
+    // The joystick's own controls are still the joystick's.
+    feed_host_key(&mut app, KeyCode::KeyC, true);
+    assert!(app.emu.bus().input.ports[1].fire);
+    assert!(!app.amiga_rawkey_held(positional_rawkey(KeyCode::KeyC).unwrap()));
+    feed_host_key(&mut app, KeyCode::KeyC, false);
+    assert!(!app.emu.bus().input.ports[1].fire);
+
+    // A CD32 pad has Play, so there Return presses it instead.
+    app.emu.bus_mut().input.set_port_device(1, D::Cd32Pad);
+    feed_host_key(&mut app, KeyCode::Enter, true);
+    assert!(!app.amiga_rawkey_held(RETURN));
+    assert!(app.keyboard_joystick_state(0).play);
+    // A press it took is its to release, whatever the port holds by then.
+    app.emu.bus_mut().input.set_port_device(1, D::Joystick);
+    assert!(app.handle_keyboard_joystick_key(KeyCode::Enter, false));
+    assert!(!app.keyboard_joystick_state(0).play);
+    assert!(!app.amiga_rawkey_held(RETURN));
+
+    // A key-driven mouse takes green as its middle button, and nothing
+    // else of the pad's.
+    app.emu.bus_mut().input.set_port_device(1, D::Mouse);
+    assert_eq!(app.host_routing().keyboard, Some(1));
+    assert!(app.handle_keyboard_joystick_key(KeyCode::KeyD, true));
+    assert!(app.handle_keyboard_joystick_key(KeyCode::KeyD, false));
+    feed_host_key(&mut app, KeyCode::Enter, true);
+    assert!(app.amiga_rawkey_held(RETURN));
+    feed_host_key(&mut app, KeyCode::Enter, false);
+
+    // The numpad mapping's Enter is Play too: numpad Enter on a joystick.
+    app.emu.bus_mut().input.set_port_device(0, D::Joystick);
+    app.emu.bus_mut().input.set_port_device(1, D::Joystick);
+    assert!(app.keyboard_mapping_active(1));
+    let enter = positional_rawkey(KeyCode::NumpadEnter).unwrap();
+    feed_host_key(&mut app, KeyCode::NumpadEnter, true);
+    assert!(app.amiga_rawkey_held(enter));
+    feed_host_key(&mut app, KeyCode::NumpadEnter, false);
+    assert!(!app.amiga_rawkey_held(enter));
 }
 
 #[test]
@@ -850,6 +1227,43 @@ fn input_mapping_panel_rebinds_only_on_save() {
     app.joystick_input_mode = JoystickInputMode::Keyboard;
     assert!(app.handle_keyboard_joystick_key(KeyCode::KeyQ, true));
     assert!(app.emu.bus().input.ports[1].fire);
+    app.handle_keyboard_joystick_key(KeyCode::KeyQ, false);
+
+    // The Amiga Keys tab edits the keyboard remap the same way: in the
+    // working copy until Save. (Kept in this test, the one that writes
+    // keymap.toml, so two tests never race on the developer's file.)
+    let ctrl = crate::keymap::AMIGA_KEYS
+        .iter()
+        .position(|key| key.rawkey == 0x63)
+        .unwrap();
+    app.open_input_mapping();
+    app.activate_ui_control(UiControl::RemapKeysTab);
+    app.activate_ui_control(UiControl::RemapKeyBind(ctrl));
+    assert!(app.ui_handle_key(KeyCode::CapsLock, None, None));
+    assert_eq!(
+        app.amiga_rawkey_for(KeyCode::CapsLock),
+        Some(0x62),
+        "the live remap must not change before Save"
+    );
+    // A key held when Save lands is let go under the map it went down
+    // with, not released later as whatever the new map makes it.
+    app.main_window_focused = true;
+    app.handle_host_amiga_key(KeyCode::KeyA, true);
+    assert!(app.amiga_rawkey_held(0x20));
+    app.activate_ui_control(UiControl::RemapSave);
+    assert!(!app.amiga_rawkey_held(0x20), "Save lets go of held keys");
+    assert_eq!(app.amiga_rawkey_for(KeyCode::CapsLock), Some(0x63));
+    let reloaded = crate::keymap::KeyMap::load();
+    assert_eq!(
+        reloaded.keyboard().rawkey_for(KeyCode::CapsLock),
+        Some(0x63)
+    );
+
+    app.open_input_mapping();
+    app.activate_ui_control(UiControl::RemapKeysTab);
+    app.activate_ui_control(UiControl::RemapDefaults);
+    app.activate_ui_control(UiControl::RemapSave);
+    assert!(app.keymap.keyboard().is_empty());
 
     // Restore the defaults so the edited map does not leak into the rest of
     // the suite, then put the developer's own file back byte for byte.
@@ -882,6 +1296,93 @@ fn input_mapping_panel_discards_edits_when_closed() {
     app.activate_ui_control(UiControl::PanelClose);
     assert!(app.ui.panel.is_none());
     assert_eq!(app.keymap, before, "closing discards the edits");
+}
+
+#[test]
+fn input_mapping_amiga_keys_tab_arms_pages_and_resets() {
+    let mut app = test_app();
+    app.open_input_mapping();
+    let panel = |app: &super::App| match app.ui.panel.as_ref() {
+        Some(Panel::InputMap(panel)) => panel.map.clone(),
+        _ => panic!("panel open"),
+    };
+    let state = |app: &super::App| match app.ui.panel.as_ref() {
+        Some(Panel::InputMap(panel)) => (
+            panel.amiga_keys,
+            panel.page,
+            panel.capturing,
+            panel.capturing_key,
+        ),
+        _ => panic!("panel open"),
+    };
+
+    // A controller row armed, then the tab switched: the capture belongs
+    // to the tab it was armed on.
+    app.activate_ui_control(UiControl::RemapBind(0));
+    app.activate_ui_control(UiControl::RemapKeysTab);
+    assert_eq!(state(&app), (true, 0, None, None));
+
+    // The pages stop at both ends.
+    app.activate_ui_control(UiControl::RemapKeysPage(false));
+    assert_eq!(state(&app).1, 0);
+    let last = super::ui::input_map_key_pages() - 1;
+    for _ in 0..last + 3 {
+        app.activate_ui_control(UiControl::RemapKeysPage(true));
+    }
+    assert_eq!(state(&app).1, last);
+
+    // A key that cannot be remapped leaves the row armed; Escape cancels
+    // the capture, not the panel.
+    let help = crate::keymap::AMIGA_KEYS
+        .iter()
+        .position(|key| key.rawkey == 0x5F)
+        .unwrap();
+    app.activate_ui_control(UiControl::RemapKeyBind(help));
+    assert!(app.ui_handle_key(KeyCode::Fn, None, None));
+    assert_eq!(state(&app).3, Some(help));
+    assert!(app.ui_handle_key(KeyCode::Escape, None, None));
+    assert_eq!(state(&app).3, None);
+    assert!(app.ui.panel.is_some());
+
+    app.activate_ui_control(UiControl::RemapKeyBind(help));
+    app.ui_handle_key(KeyCode::Insert, None, None);
+    assert_eq!(
+        panel(&app).keyboard().rawkey_for(KeyCode::Insert),
+        Some(0x5F)
+    );
+    app.activate_ui_control(UiControl::RemapKeyReset(help));
+    assert!(panel(&app).keyboard().is_empty());
+
+    // Defaults on each kind of tab restores only that half of the map.
+    app.activate_ui_control(UiControl::RemapKeyBind(help));
+    app.ui_handle_key(KeyCode::Insert, None, None);
+    app.activate_ui_control(UiControl::RemapSet(0));
+    app.activate_ui_control(UiControl::RemapClear(0));
+    app.activate_ui_control(UiControl::RemapKeysTab);
+    app.activate_ui_control(UiControl::RemapDefaults);
+    assert!(panel(&app).keyboard().is_empty());
+    assert_ne!(
+        panel(&app).mapping(0),
+        crate::keymap::KeyMap::default().mapping(0),
+        "the keyboard's Defaults leaves the controller edits"
+    );
+    app.activate_ui_control(UiControl::RemapKeyBind(help));
+    app.ui_handle_key(KeyCode::Insert, None, None);
+    app.activate_ui_control(UiControl::RemapSet(0));
+    app.activate_ui_control(UiControl::RemapDefaults);
+    assert_eq!(
+        panel(&app).mapping(0),
+        crate::keymap::KeyMap::default().mapping(0)
+    );
+    assert_eq!(
+        panel(&app).keyboard().rawkey_for(KeyCode::Insert),
+        Some(0x5F)
+    );
+
+    // Closing discards it all.
+    let before = app.keymap.clone();
+    app.activate_ui_control(UiControl::PanelClose);
+    assert_eq!(app.keymap, before);
 }
 
 #[test]
@@ -1136,6 +1637,143 @@ fn the_host_disk_list_scrolls_under_the_focus() {
     );
 }
 
+/// A boot order longer than its page scrolls -- under the focus, from its
+/// arrows and from the wheel -- and the column the focus walks down is
+/// kept as the list moves.
+#[test]
+fn the_boot_order_scrolls_under_the_focus_its_arrows_and_the_wheel() {
+    use crate::config::MachineModel;
+    use crate::video::launcher::{LauncherField as F, LauncherTab, BOOTPRI_PAGE_ROWS};
+    use crate::video::nav::{Dir, NavTarget};
+    use crate::video::ui::panel_control_at;
+    use winit::event::MouseScrollDelta;
+
+    let mut app = test_app();
+    app.open_launcher();
+    let state = app.launcher_state_mut().expect("the launcher is open");
+    state.setup.select_model(Some(MachineModel::A1200));
+    state.setup.cycle(F::LideBoard, true);
+    state.setup.cycle(F::ScsiController, true);
+    // Every bay filled but the IDE slave, which is listed all the same --
+    // greyed, with nothing on its row to stand on.
+    for f in [
+        F::IdeMaster,
+        F::ScsiUnit0,
+        F::ScsiUnit1,
+        F::ScsiUnit2,
+        F::ScsiUnit3,
+        F::ScsiUnit4,
+        F::ScsiUnit5,
+        F::ScsiUnit6,
+        F::LideDrive0,
+        F::LideDrive1,
+        F::LideDrive2,
+        F::LideDrive3,
+    ] {
+        state
+            .setup
+            .set_path(f, std::path::PathBuf::from("disk.hdf"));
+    }
+    state.tab = LauncherTab::BootPriority;
+    let drives = state.setup.boot_priority_row_count();
+    assert!(drives > BOOTPRI_PAGE_ROWS);
+    let scroll = |app: &super::App| app.launcher_state().map(|s| s.setup.boot_scroll());
+
+    // Off the last drive in view: the list moves, not the focus out of it,
+    // and the focus stays on the priority it was walking down.
+    app.nav.show(Some(NavTarget::Ui(UiControl::LauncherCycle {
+        field: F::ScsiUnit6Boot,
+        forward: false,
+    })));
+    app.nav_move(Dir::Down, None);
+    assert_eq!(
+        app.nav.focus(),
+        Some(NavTarget::Ui(UiControl::LauncherCycle {
+            field: F::LideDrive0Boot,
+            forward: false,
+        })),
+        "the next drive down"
+    );
+    assert_eq!(scroll(&app), Some(1), "and the list scrolled to show it");
+    // Back up past the top of the window, the same in reverse: the empty
+    // slave bay is stepped over, and the master above it scrolled in.
+    for _ in 0..8 {
+        app.nav_move(Dir::Up, None);
+    }
+    assert_eq!(
+        app.nav.focus(),
+        Some(NavTarget::Ui(UiControl::LauncherCycle {
+            field: F::IdeMasterBoot,
+            forward: false,
+        })),
+    );
+    assert_eq!(scroll(&app), Some(0), "and the list came back with it");
+    // With only empty bays above, the walk leaves the list for Back and
+    // the list shows its top as it goes.
+    app.launcher_state_mut()
+        .unwrap()
+        .setup
+        .clear_path(F::IdeMaster);
+    app.activate_ui_control_with_event_loop(UiControl::LauncherBootScroll(1), None);
+    app.nav.show(Some(NavTarget::Ui(UiControl::LauncherCycle {
+        field: F::ScsiUnit0Boot,
+        forward: false,
+    })));
+    app.nav_move(Dir::Up, None);
+    assert_eq!(
+        app.nav.focus(),
+        Some(NavTarget::Ui(UiControl::LauncherNavTab(
+            LauncherTab::Storage
+        ))),
+    );
+    assert_eq!(scroll(&app), Some(0));
+
+    // The arrows: the pointer finds both, and each moves the list a drive.
+    let find = |app: &super::App, control| {
+        let panel = app.ui.panel.as_ref().expect("the launcher is open");
+        (0..present_height() as i32).find_map(|y| {
+            (0..FB_WIDTH as i32)
+                .find(|&x| panel_control_at(panel, (x, y)) == Some(control))
+                .map(|x| (x, y))
+        })
+    };
+    let down = UiControl::LauncherBootScroll(1);
+    let up = UiControl::LauncherBootScroll(-1);
+    assert!(find(&app, down).is_some(), "a down arrow to press");
+    assert!(find(&app, up).is_some(), "and an up one");
+    app.activate_ui_control_with_event_loop(down, None);
+    assert_eq!(scroll(&app), Some(1));
+    app.activate_ui_control_with_event_loop(up, None);
+    app.activate_ui_control_with_event_loop(up, None);
+    assert_eq!(scroll(&app), Some(0), "the top is as far as it goes");
+
+    // The wheel over the drives scrolls them, three rows a notch, as far
+    // as the end of the list.
+    let wheel = (0..present_height() as i32)
+        .find_map(|y| {
+            (0..FB_WIDTH as i32).find_map(|x| {
+                (crate::video::ui::launcher_wheel_control(&app.ui, (x, y))
+                    == Some(UiControl::LauncherBootScroll(0)))
+                .then_some((x, y))
+            })
+        })
+        .expect("the drives take the wheel");
+    app.cursor_pos = Some(wheel);
+    assert!(app.scroll_launcher_with_wheel(MouseScrollDelta::LineDelta(0.0, -1.0)));
+    assert_eq!(scroll(&app), Some(3));
+    app.scroll_launcher_with_wheel(MouseScrollDelta::LineDelta(0.0, -10.0));
+    assert_eq!(scroll(&app), Some(drives - BOOTPRI_PAGE_ROWS));
+
+    // A boot order that fits its page has no arrows and leaves the wheel.
+    let state = app.launcher_state_mut().unwrap();
+    for f in [F::LideDrive0, F::LideDrive1, F::LideDrive2, F::LideDrive3] {
+        state.setup.clear_path(f);
+    }
+    assert!(!state.setup.boot_order_scrolls());
+    assert_eq!(find(&app, down), None);
+    assert!(!app.scroll_launcher_with_wheel(MouseScrollDelta::LineDelta(0.0, -1.0)));
+}
+
 #[test]
 fn opening_the_menu_builds_it_and_closing_puts_it_away() {
     let mut app = test_app();
@@ -1243,8 +1881,11 @@ fn smart_framing_reuses_the_capture_and_pointer_aperture() {
     assert_eq!(image.pixels, reference.pixels);
     assert_eq!(image.width, reference.width);
     assert_eq!(image.height, reference.height);
+    // The square canvas's left edge is an off-capture pad: probe the
+    // first captured column instead.
+    let x = TV_LIVE_PAD_X;
     let (sx, sy) = super::canvas_source_point(
-        0,
+        x,
         100,
         app.present_rows,
         app.present_width,
@@ -1255,7 +1896,7 @@ fn smart_framing_reuses_the_capture_and_pointer_aperture() {
     )
     .unwrap();
     assert_eq!(
-        app.canvas_to_field_pixel(0, 100),
+        app.canvas_to_field_pixel(x, 100),
         app.present_placement
             .unwrap()
             .field_point(sx, sy, app.present_rows)
@@ -1373,6 +2014,72 @@ fn player_settings_written_are_all_read_back_on_the_next_launch() {
         restored.to_toml_string().unwrap(),
         written.to_toml_string().unwrap()
     );
+}
+
+/// winit on Wayland answers `Window::fullscreen` from the compositor's last
+/// configure, so straight after the fullscreen hotkey the window still reads
+/// the state it is leaving. The write-through then saved the opposite of the
+/// user's choice: leaving fullscreen stored `full_screen = true`, and the
+/// next WHDLoad drop and the next launch opened fullscreen. The choice is
+/// the request until the window catches up, and the window's word again
+/// once a request has gone unanswered too long.
+#[test]
+fn fullscreen_request_stands_in_for_a_lagging_window_report() {
+    use super::{effective_fullscreen, FullscreenRequest, FULLSCREEN_REQUEST_TIMEOUT};
+    let at = std::time::Instant::now();
+    let leave = Some(FullscreenRequest::new(false, true, at));
+    let enter = Some(FullscreenRequest::new(true, false, at));
+    // Leaving: the window still reports fullscreen.
+    assert!(!effective_fullscreen(true, leave, at));
+    // Entering: the window still reports windowed.
+    assert!(effective_fullscreen(false, enter, at));
+    // A request the window has caught up with agrees with it.
+    assert!(effective_fullscreen(true, enter, at));
+    assert!(!effective_fullscreen(false, leave, at));
+    // Nothing asked: the window's report.
+    assert!(effective_fullscreen(true, None, at));
+    assert!(!effective_fullscreen(false, None, at));
+    // A request the window never answered gives way to its report.
+    let late = at + FULLSCREEN_REQUEST_TIMEOUT;
+    assert!(effective_fullscreen(true, leave, late));
+    assert!(!effective_fullscreen(false, enter, late));
+}
+
+/// A fullscreen request is answered only by a report that moves to it.
+/// Entering and then leaving before the compositor answered either leaves
+/// the window reading windowed, which matches the leave; the answer to the
+/// enter can still arrive first and must not read as the user's choice, or
+/// a menu change made then saves `full_screen = true` again. A refused
+/// request expires, and a host that reports at once confirms on the next
+/// look.
+#[test]
+fn fullscreen_request_waits_for_the_window_to_move_to_it() {
+    use super::FULLSCREEN_REQUEST_TIMEOUT;
+    use super::{effective_fullscreen, FullscreenReport, FullscreenRequest};
+    let at = std::time::Instant::now();
+
+    // Windowed; enter is asked, then leave, before any configure arrives.
+    let mut leave = FullscreenRequest::new(false, false, at);
+    assert_eq!(leave.observe(false, at), FullscreenReport::Pending);
+    // The enter's configure arrives first: still leaving, as far as the
+    // user's choice goes.
+    assert_eq!(leave.observe(true, at), FullscreenReport::Pending);
+    assert!(!effective_fullscreen(true, Some(leave), at));
+    // Then the leave's.
+    assert_eq!(leave.observe(false, at), FullscreenReport::Confirmed);
+
+    // A compositor that refuses: the report never moves, and the request
+    // gives way once it has waited long enough.
+    let mut refused = FullscreenRequest::new(true, false, at);
+    assert_eq!(refused.observe(false, at), FullscreenReport::Pending);
+    assert_eq!(
+        refused.observe(false, at + FULLSCREEN_REQUEST_TIMEOUT),
+        FullscreenReport::Expired
+    );
+
+    // X11 and Windows report the request at once.
+    let mut immediate = FullscreenRequest::new(true, false, at);
+    assert_eq!(immediate.observe(true, at), FullscreenReport::Confirmed);
 }
 
 /// Menu changes in the full build are written through to the saved default
@@ -1545,14 +2252,18 @@ fn library_wheel_scrolls_games_and_favourites_and_accumulates_trackpad_motion() 
 #[test]
 fn native_screenshot_sprite_pitch_distinguishes_ecs_from_aga() {
     use crate::chipset::agnus::AgnusRevision;
-    for (revision, width) in [
-        (AgnusRevision::Ecs8372Rev4, 640),
-        (AgnusRevision::Ecs8375, 640),
-        (AgnusRevision::AgaAlice, 1280),
+    use crate::chipset::denise::DeniseRevision;
+    // BPLCON3 = SPRES 11 over a lo-res playfield. Lisa serializes 35 ns
+    // sprite samples; ECS Denise has no SPRES bits and stays on the
+    // playfield's lo-res pitch.
+    for (revision, denise, width) in [
+        (AgnusRevision::Ecs8372Rev4, DeniseRevision::Ecs8373, 320),
+        (AgnusRevision::Ecs8375, DeniseRevision::Ecs8373, 320),
+        (AgnusRevision::AgaAlice, DeniseRevision::AgaLisa, 1280),
     ] {
         let mut app = test_app();
         let bus = app.emu.bus_mut();
-        bus.set_agnus_revision(revision);
+        bus.set_chipset_revisions(revision, denise);
         for (offset, value) in [
             (0x08E, 0x2C81),
             (0x090, 0x2CC1),
@@ -1566,7 +2277,12 @@ fn native_screenshot_sprite_pitch_distinguishes_ecs_from_aga() {
         }
         app.emu.step_video_frame().unwrap();
         app.emu.step_video_frame().unwrap();
-        assert_eq!(app.emu.bus().frame_render_base().bplcon3 & 0xC0, 0xC0);
+        let spres = if denise == DeniseRevision::AgaLisa {
+            0xC0
+        } else {
+            0
+        };
+        assert_eq!(app.emu.bus().frame_render_base().bplcon3 & 0xC0, spres);
         app.set_native_screenshots(true);
         let image = app.capture_present_image();
         assert_eq!(
@@ -1743,6 +2459,43 @@ fn middle_click_releases_capture_and_held_guest_buttons_in_every_mode() {
         // A fresh uncaptured click follows the ordinary input/capture path.
         assert!(!app.handle_middle_click_release(MouseButton::Middle, ElementState::Pressed));
     }
+}
+
+#[test]
+fn click_capture_grabs_unasked_only_when_fullscreen_shows_just_the_display() {
+    // Click mode waits for a click because the status bar and the strips
+    // under the display are clickable too. Fullscreen with none of them,
+    // every click lands on the display and the first would only take the
+    // grab, so the mode grabs as auto does instead.
+    use super::app_input::grabs_without_a_click;
+    use crate::config::MouseCapture;
+    for bare in [false, true] {
+        assert!(grabs_without_a_click(MouseCapture::Auto, bare));
+        assert!(!grabs_without_a_click(MouseCapture::Manual, bare));
+        assert_eq!(grabs_without_a_click(MouseCapture::Click, bare), bare);
+    }
+}
+
+#[test]
+fn click_capture_waits_for_a_click_outside_fullscreen() {
+    // The fixture has no window, so it is never fullscreen: asking for the
+    // grab at one of auto mode's moments leaves a click-mode session
+    // uncaptured and owing nothing.
+    let mut app = test_app();
+    app.mouse_capture = crate::config::MouseCapture::Click;
+    app.main_window_focused = true;
+    assert!(
+        app.mouse_port().is_some(),
+        "the fixture has a mouse on port 1"
+    );
+    assert!(!app.fullscreen_display_is_bare());
+    app.apply_auto_mouse_capture();
+    app.capture_if_display_left_bare();
+    assert!(!app.mouse_captured);
+    assert!(
+        !app.auto_capture_hint_shown,
+        "no grab, so no hint about releasing one"
+    );
 }
 
 #[test]
@@ -1959,6 +2712,7 @@ fn captured_mouse_motion_matches_the_cropped_cursor_map() {
         rect: (40, 20, 320, 200),
         par: (3, 2),
         horizontal_repeat: 1,
+        native_pitch: None,
     };
     let cropped = super::display_src_layout((960, 400), true, crop, None);
     assert_eq!(
@@ -1995,6 +2749,7 @@ fn captured_mouse_motion_uses_logical_units_on_hidpi_displays() {
         rect: (0, 0, 320, 200),
         par: (1, 1),
         horizontal_repeat: 1,
+        native_pitch: None,
     };
     for dpi in [1.0, 1.5, 2.0, 3.0] {
         for zoom in [1, 2, 4] {
@@ -2798,7 +3553,7 @@ fn joystick_toggle_is_hit_tested_and_draws_each_mode() {
         let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
         let mut v = view(FrontPanelStatus::default(), true, false);
         v.joystick_input_mode = mode;
-        draw_status_bar(&mut frame, &v, scale);
+        draw_status_bar_into(&mut frame, &v, scale);
         let lit = (toggle.y..toggle.y + toggle.h).any(|y| {
             (toggle.x..toggle.x + toggle.w)
                 .any(|x| pixel(&frame, x, y, scale) == BUTTON_GLYPH.to_le_bytes())
@@ -2832,6 +3587,28 @@ fn named_key_parser_accepts_modifiers_and_raw_codes() {
     assert_eq!(parse_amiga_key("0x04"), Some(0x04));
     assert_eq!(parse_amiga_key("$04"), Some(0x04));
     assert_eq!(parse_amiga_key("unknown-key"), None);
+}
+
+#[test]
+fn digit_key_names_press_the_digit_keys() {
+    // 1-9 share their raw codes, but the zero key is $0A: raw code 0 is the
+    // backtick key, so a bare 0 must not be read as a number.
+    for (name, raw) in [
+        ("1", 0x01),
+        ("2", 0x02),
+        ("5", 0x05),
+        ("9", 0x09),
+        ("0", 0x0A),
+        (" 0 ", 0x0A),
+    ] {
+        assert_eq!(parse_amiga_key(name), Some(raw), "{name:?}");
+    }
+    // The raw code stays reachable in its hex forms, and other decimal
+    // codes are untouched.
+    assert_eq!(parse_amiga_key("0x00"), Some(0x00));
+    assert_eq!(parse_amiga_key("$00"), Some(0x00));
+    assert_eq!(parse_amiga_key("10"), Some(10));
+    assert_eq!(parse_amiga_key("00"), Some(0x00));
 }
 
 #[test]
@@ -2977,6 +3754,129 @@ fn warp_does_not_yield_to_scripted_keys() {
     assert!(!app.emu.warp_input_yield());
 }
 
+/// The yield can be turned off (`[emulation] warp_input_yield = false`,
+/// Warp Settings -> Yield to Input) by an operator who would rather keep
+/// full warp through their clicks and key presses than have held keys and
+/// double-clicks behave. Off, a live key leaves warp at full speed, and
+/// turning it off while a yield is in force ends that yield at once rather
+/// than after its grace.
+#[test]
+fn warp_input_yield_can_be_turned_off() {
+    use crate::video::menu::MenuAction;
+    let mut app = test_app();
+    app.warp_speed = WarpSpeed::X4;
+    assert!(app.warp_yields_to_input, "on by default");
+
+    app.handle_live_amiga_key_event(0x20, true);
+    app.update_warp_input_yield();
+    assert!(app.emu.warp_input_yield());
+
+    app.run_menu_action(MenuAction::ToggleWarpInputYield, None);
+    assert!(!app.warp_yields_to_input);
+    assert!(!app.emu.warp_input_yield(), "off ends the yield in force");
+    assert!(!app.emu.paced(), "warp itself stays on");
+    assert_eq!(app.warp_burst_plan(false), (4, None));
+    assert_eq!(
+        app.machine_config.emulation.warp_input_yield,
+        Some(false),
+        "kept for the next launch like the other warp settings"
+    );
+
+    app.handle_live_amiga_key_event(0x20, false);
+    app.handle_live_amiga_key_event(0x21, true);
+    app.update_warp_input_yield();
+    assert!(
+        !app.emu.warp_input_yield(),
+        "a live key no longer slows warp"
+    );
+
+    app.run_menu_action(MenuAction::ToggleWarpInputYield, None);
+    assert!(app.emu.warp_input_yield(), "back on, the held key yields");
+}
+
+/// From the operator's side warp yielding to their input looks like warp
+/// breaking (reported as such). The first yield after warp is engaged says
+/// what is happening on screen: once per stretch of warp, so it does not
+/// come back on every click, and never over a message already showing --
+/// the warp toggle's own, typically, since its shortcut's Cmd or Alt is a
+/// held Amiga key -- in which case it waits for the next yield.
+#[test]
+fn warp_input_yield_is_named_once_per_stretch_of_warp() {
+    fn yield_again(app: &mut super::App) {
+        app.warp_input_yield_until = Some(std::time::Instant::now());
+        app.update_warp_input_yield();
+        assert!(!app.emu.warp_input_yield());
+        app.note_live_input();
+        app.update_warp_input_yield();
+        assert!(app.emu.warp_input_yield());
+    }
+    fn osd(app: &mut super::App) -> Option<String> {
+        app.active_osd_text().map(|(text, _)| text)
+    }
+    let mut app = test_app();
+    app.osd = None;
+    yield_again(&mut app);
+    assert_eq!(osd(&mut app).as_deref(), Some(super::WARP_INPUT_YIELD_HINT));
+
+    app.osd = None;
+    yield_again(&mut app);
+    assert_eq!(osd(&mut app), None, "once per stretch of warp");
+
+    // Warp off and on again starts a new stretch, but the message already
+    // up keeps the screen and the hint waits for the next yield.
+    app.emu.set_paced(true);
+    app.update_warp_input_yield();
+    app.emu.set_paced(false);
+    app.show_osd("Warp speed on (Max)");
+    yield_again(&mut app);
+    assert_eq!(osd(&mut app).as_deref(), Some("Warp speed on (Max)"));
+    app.osd = None;
+    yield_again(&mut app);
+    assert_eq!(osd(&mut app).as_deref(), Some(super::WARP_INPUT_YIELD_HINT));
+
+    // A yield that outlasts the message in its way -- the toggle's Alt
+    // still held, or clicks landing inside the grace -- names itself as
+    // soon as that message has gone, without waiting for a fresh yield.
+    app.emu.set_paced(true);
+    app.update_warp_input_yield();
+    app.emu.set_paced(false);
+    app.show_osd("Warp speed on (Max)");
+    app.handle_live_amiga_key_event(0x20, true);
+    app.update_warp_input_yield();
+    assert!(app.emu.warp_input_yield());
+    assert_eq!(osd(&mut app).as_deref(), Some("Warp speed on (Max)"));
+    app.osd.as_mut().expect("message up").expires_at = std::time::Instant::now();
+    app.update_warp_input_yield();
+    assert!(app.emu.warp_input_yield(), "the held key keeps the yield");
+    assert_eq!(osd(&mut app).as_deref(), Some(super::WARP_INPUT_YIELD_HINT));
+}
+
+/// The message box does not wrap, and autocrop anchors it to the guest's
+/// playfield, two canvas pixels per lores pixel. The hint's whole line fits
+/// a 320-pixel playfield; on a 256-pixel one it would run 45 pixels out of
+/// the crop, so the short form is drawn there instead, and that still fits
+/// a 192-pixel playfield.
+#[test]
+fn warp_input_yield_hint_stays_inside_narrow_cropped_playfields() {
+    use super::{WARP_INPUT_YIELD_HINT as FULL, WARP_INPUT_YIELD_HINT_SHORT as SHORT};
+    for scale in [1, 2] {
+        for (lores_width, expected) in [(320, FULL), (256, SHORT), (192, SHORT)] {
+            let anchor = (40, 20, 2 * lores_width, 200);
+            let text = super::osd_fitted_text(FULL, Some(SHORT), scale, 0, anchor);
+            assert_eq!(text, expected, "{lores_width} lores pixels at {scale}x");
+            let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
+            let rect = super::draw_osd(&mut frame, text, false, scale, 0, anchor);
+            assert!(
+                rect.x + rect.w <= (anchor.0 + anchor.2) * scale,
+                "{text:?} runs out of a {lores_width}-pixel crop at {scale}x"
+            );
+        }
+    }
+    // A message with no short form is drawn whole, however narrow.
+    let narrow = (40, 20, 2 * 192, 200);
+    assert_eq!(super::osd_fitted_text(FULL, None, 1, 0, narrow), FULL);
+}
+
 #[test]
 fn cycle_warp_speed_walks_the_levels() {
     let mut app = test_app();
@@ -3070,6 +3970,99 @@ fn transient_debug_observers_block_runahead() {
         app.runahead_block_reason(),
         Some("debugger PC history active")
     );
+}
+
+/// Run-ahead used to count CPU-budget quanta (shorter than a field) as
+/// frames and to restore its anchor the way a save-state load does, which
+/// blocks the field in progress. Within a few refreshes a burst ended with
+/// no completed field to present, or on the field already shown, and
+/// run-ahead turned itself off: "speculative frame was not renderable"
+/// (#1065). Every burst now commits one field and looks whole fields
+/// ahead, so every refresh presents a new future field, rendered from the
+/// newest input, once and in order, and run-ahead stays on. A refresh that
+/// kept its picture would show a future computed from older input.
+#[test]
+fn runahead_bursts_present_each_future_field_once_and_stay_enabled() {
+    for level in [1u8, 2, 4] {
+        let mut app = test_app();
+        app.emu.set_paced(true);
+        app.emu.bus_mut().set_rtc_present(false);
+        app.run_ahead_frames = level;
+        assert_eq!(app.runahead_effective_frames(), level);
+
+        let mut presented = Vec::new();
+        for pass in 0..12 {
+            assert_eq!(
+                app.step_local_burst(false),
+                Some(true),
+                "level {level}, pass {pass}: every refresh presents a new future field"
+            );
+            presented.push(app.last_rendered_emulated_frame.unwrap());
+            assert_eq!(app.run_ahead_frames, level, "run-ahead stays enabled");
+            assert_eq!(
+                app.last_rendered_emulated_frame,
+                Some(app.emu.bus().emulated_frames() + u64::from(level)),
+                "level {level}, pass {pass}: the display is that many fields ahead of the \
+                 committed machine"
+            );
+        }
+        assert!(
+            presented.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "level {level}: each future field is presented once, in order: {presented:?}"
+        );
+    }
+}
+
+/// A burst can end on the field the display already shows (the guest held
+/// a field open), and right after a reset no field has completed yet.
+/// Neither is a rendering failure that should disable run-ahead; the
+/// display just keeps its image.
+#[test]
+fn runahead_future_with_nothing_new_is_unchanged_not_unrenderable() {
+    use super::app_session::RunAheadFuture;
+    let mut app = test_app();
+    assert!(!app.emu.bus().frame_render_available());
+    assert_eq!(app.present_runahead_future(), RunAheadFuture::Unchanged);
+
+    assert!(app.emu.step_runahead_frame().unwrap());
+    assert_eq!(app.present_runahead_future(), RunAheadFuture::Presented);
+    assert_eq!(app.present_runahead_future(), RunAheadFuture::Unchanged);
+}
+
+/// The guest can hold the beam back with VHPOSW writes, so a field need not
+/// end. A run-ahead step that waited for the field to end never returned
+/// and hung the window thread; it now gives up after a bounded emulated
+/// time, the burst ends without speculating, and run-ahead stays on.
+#[test]
+fn runahead_burst_returns_when_the_guest_holds_the_field_open() {
+    // start: move.w #0,$dff02c.l ; bra.s start
+    let mut app = test_app_with_audio_cpu_and_program(
+        Box::new(NullSink),
+        crate::config::CpuModel::M68000,
+        &[0x33fc, 0x0000, 0x00df, 0xf02c, 0x60f6],
+    );
+    app.emu.set_paced(true);
+    app.emu.bus_mut().set_rtc_present(false);
+    app.run_ahead_frames = 2;
+    assert_eq!(app.runahead_effective_frames(), 2);
+    for pass in 0..3 {
+        let start = app.emu.bus().emulated_cck();
+        assert_eq!(
+            app.step_local_burst(false),
+            None,
+            "pass {pass}: no speculation past a field that does not end"
+        );
+        assert!(
+            app.emu.bus().emulated_cck() > start,
+            "the machine still runs"
+        );
+        assert_eq!(
+            app.emu.bus().emulated_frames(),
+            0,
+            "the guest holds field 0 open"
+        );
+        assert_eq!(app.run_ahead_frames, 2, "run-ahead stays enabled");
+    }
 }
 
 #[test]
@@ -3279,7 +4272,7 @@ fn status_bar_draws_hdd_led_only_on_ide_machines() {
     let hdd = led_row_rect(2, 3);
 
     // No IDE port: the HDD row stays status-bar background.
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(FrontPanelStatus::default(), true, false),
         scale,
@@ -3289,7 +4282,7 @@ fn status_bar_draws_hdd_led_only_on_ide_machines() {
         STATUS_BG.to_le_bytes()
     );
 
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
@@ -3306,7 +4299,7 @@ fn status_bar_draws_hdd_led_only_on_ide_machines() {
         HDD_LED_OFF.to_le_bytes()
     );
 
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
@@ -3328,12 +4321,13 @@ fn status_bar_draws_hdd_led_only_on_ide_machines() {
 fn status_bar_draws_power_and_fdd_led_states() {
     let scale = 1;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: true,
                 fdd_led_on: false,
+                fdd_drive_leds: [false; 4],
                 fdd_track: Some(5),
                 hdd_led: None,
                 cd_led: None,
@@ -3372,12 +4366,13 @@ fn status_bar_draws_power_and_fdd_led_states() {
         TRACK_SEGMENT_ON.to_le_bytes()
     );
 
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: false,
                 fdd_led_on: true,
+                fdd_drive_leds: [true, false, false, false],
                 fdd_track: Some(42),
                 hdd_led: None,
                 cd_led: None,
@@ -3402,12 +4397,13 @@ fn power_led_is_bright_dim_or_off_by_the_led_line() {
     let center = |frame: &[u8]| pixel(frame, power.x + power.w / 2, power.y + power.h / 2, scale);
     let render = |led_engaged: bool, powered: bool| {
         let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-        draw_status_bar(
+        draw_status_bar_into(
             &mut frame,
             &view(
                 FrontPanelStatus {
                     power_led_bright: led_engaged,
                     fdd_led_on: false,
+                    fdd_drive_leds: [false; 4],
                     fdd_track: Some(0),
                     hdd_led: None,
                     cd_led: None,
@@ -3433,12 +4429,13 @@ fn power_led_is_bright_dim_or_off_by_the_led_line() {
 fn status_bar_extinguishes_power_led_when_host_power_is_off() {
     let scale = 1;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: true,
                 fdd_led_on: false,
+                fdd_drive_leds: [false; 4],
                 fdd_track: Some(0),
                 hdd_led: None,
                 cd_led: None,
@@ -3483,12 +4480,13 @@ fn status_bar_power_button_glyph_tracks_power_state() {
 
     for (powered_on, expected) in [(true, POWER_GLYPH_ON), (false, POWER_GLYPH_OFF)] {
         let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-        draw_status_bar(
+        draw_status_bar_into(
             &mut frame,
             &view(
                 FrontPanelStatus {
                     power_led_bright: powered_on,
                     fdd_led_on: false,
+                    fdd_drive_leds: [false; 4],
                     fdd_track: Some(0),
                     hdd_led: None,
                     cd_led: None,
@@ -3611,12 +4609,13 @@ fn status_bar_pause_button_glyph_tracks_pause_state() {
 
     // Paused: a play triangle fills the centre column.
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: true,
                 fdd_led_on: false,
+                fdd_drive_leds: [false; 4],
                 fdd_track: Some(0),
                 hdd_led: None,
                 cd_led: None,
@@ -3633,12 +4632,13 @@ fn status_bar_pause_button_glyph_tracks_pause_state() {
     // Running: the gap between the two pause bars leaves the centre
     // column on the button face.
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: true,
                 fdd_led_on: false,
+                fdd_drive_leds: [false; 4],
                 fdd_track: Some(0),
                 hdd_led: None,
                 cd_led: None,
@@ -3657,12 +4657,13 @@ fn status_bar_pause_button_glyph_tracks_pause_state() {
 fn status_bar_draws_disk_image_button_next_to_track_counter() {
     let scale = 1;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: true,
-                fdd_led_on: true,
+                fdd_led_on: false,
+                fdd_drive_leds: [false; 4],
                 fdd_track: Some(5),
                 hdd_led: None,
                 cd_led: None,
@@ -3696,6 +4697,63 @@ fn status_bar_draws_disk_image_button_next_to_track_counter() {
 }
 
 #[test]
+fn status_bar_lights_each_drive_label_from_its_own_led() {
+    // Each disk button's label is that drive's activity LED: amber only
+    // behind the drives whose motors run, with the drive number still
+    // printed on it, while the case LED shows any of them.
+    for (scale, media_bar) in [(1, media(2, None)), (2, media(4, Some(true)))] {
+        let layout = bar_layout(&media_bar);
+        let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
+        let mut v = view(
+            FrontPanelStatus {
+                fdd_led_on: true,
+                fdd_drive_leds: [false, true, false, false],
+                ..FrontPanelStatus::default()
+            },
+            true,
+            false,
+        );
+        v.media = media_bar;
+        draw_status_bar_into(&mut frame, &v, scale);
+
+        let connected = (0..4).filter(|&idx| media_bar.drives[idx].connected);
+        for idx in connected {
+            let button = layout.drive_load[idx].unwrap();
+            // The 16px disk body is centred vertically in the button. Its
+            // label spans body rows 9-14 from 6px into the button, and the
+            // 3x5 drive number's bottom row (solid for every digit) is
+            // body row 13 from 12px in.
+            let body_y = button.y + (button.h - 16) / 2;
+            let at = |x: usize, y: usize| pixel(&frame, x * scale, y * scale, scale);
+            let label = at(button.x + 7, body_y + 10);
+            let digit = at(button.x + 12, body_y + 13);
+            let expected = if idx == 1 { DISK_LABEL_LIT } else { DISK_LABEL };
+            assert_eq!(
+                label,
+                expected.to_le_bytes(),
+                "DF{idx} label, scale {scale}"
+            );
+            assert_eq!(
+                digit,
+                DISK_BODY_SHADOW.to_le_bytes(),
+                "DF{idx} number, scale {scale}"
+            );
+        }
+        // PWR and FDD only: the view reports no CD LED.
+        let fdd = led_row_rect(1, 2);
+        assert_eq!(
+            pixel(
+                &frame,
+                (fdd.x + fdd.w / 2) * scale,
+                (fdd.y + fdd.h / 2) * scale,
+                scale
+            ),
+            FDD_LED_ON.to_le_bytes()
+        );
+    }
+}
+
+#[test]
 fn status_bar_greys_swap_and_eject_on_a_bridged_drive() {
     // A real drive's disk is loaded and ejected by hand, so the buttons stay
     // drawn -- the drive is still visibly there, and numbered -- but dim,
@@ -3716,7 +4774,7 @@ fn status_bar_greys_swap_and_eject_on_a_bridged_drive() {
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
     let mut v = view(FrontPanelStatus::default(), true, false);
     v.media = bar;
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
     assert_eq!(
         pixel(&frame, swap.x + 5, swap.y + 8, scale),
         BUTTON_GLYPH_DISABLED.to_le_bytes(),
@@ -3742,7 +4800,7 @@ fn status_bar_draws_swap_and_eject_buttons_with_enable_states() {
     // Single disk, inserted: swap is dim, eject is live.
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
     let mut v = view(FrontPanelStatus::default(), true, false);
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
     assert_eq!(
         pixel(&frame, swap.x + 5, swap.y + 8, scale),
         BUTTON_GLYPH_DISABLED.to_le_bytes()
@@ -3757,7 +4815,7 @@ fn status_bar_draws_swap_and_eject_buttons_with_enable_states() {
     bar.drives[0].inserted = false;
     v.media = bar;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
     assert_eq!(
         pixel(&frame, swap.x + 5, swap.y + 8, scale),
         BUTTON_GLYPH.to_le_bytes()
@@ -3792,7 +4850,7 @@ fn status_bar_draws_cd_buttons_only_on_cd_machines() {
         hover: None,
         control_connected: false,
     };
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
     // The disc body below the hub.
     assert_eq!(
         pixel(&frame, cd_load.x + 11, cd_load.y + 17, scale),
@@ -3844,7 +4902,7 @@ fn status_bar_adapts_track_counters_to_connected_drives() {
         false,
     );
     v.media = cd_only_media;
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
 
     let counter = cd_only.cd.unwrap();
     let hundreds = track_counter_digit_rect(counter, 0);
@@ -3867,7 +4925,7 @@ fn status_bar_adapts_track_counters_to_connected_drives() {
     // background rather than an orphaned FDD "---" display.
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
     v.media = media(0, None);
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
     let bay = fdd_track_counter_rect();
     assert_eq!(
         pixel(&frame, bay.x + 1, bay.y + 1, scale),
@@ -3911,6 +4969,7 @@ fn status_bar_cylinder_mode_lights_the_point_after_the_cylinder() {
     let status = FrontPanelStatus {
         power_led_bright: true,
         fdd_led_on: true,
+        fdd_drive_leds: [true, false, false, false],
         fdd_track: Some(81),
         hdd_led: None,
         cd_led: None,
@@ -3924,7 +4983,7 @@ fn status_bar_cylinder_mode_lights_the_point_after_the_cylinder() {
 
     crate::video::set_track_display(TrackDisplay::Track);
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(&mut frame, &view(status, true, false), scale);
+    draw_status_bar_into(&mut frame, &view(status, true, false), scale);
     assert_ne!(
         pixel(&frame, point.0, point.1, scale),
         TRACK_SEGMENT_ON.to_le_bytes(),
@@ -3933,7 +4992,7 @@ fn status_bar_cylinder_mode_lights_the_point_after_the_cylinder() {
 
     crate::video::set_track_display(TrackDisplay::Cylinder);
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(&mut frame, &view(status, true, false), scale);
+    draw_status_bar_into(&mut frame, &view(status, true, false), scale);
     crate::video::set_track_display(TrackDisplay::Track);
     assert_eq!(
         pixel(&frame, point.0, point.1, scale),
@@ -3997,7 +5056,7 @@ fn status_bar_draws_cd_led_on_cd_machines() {
         false,
     );
     v.media = media(1, Some(true));
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
     let cd = led_row_rect(2, 3);
     assert_eq!(
         pixel(&frame, cd.x + cd.w / 2, cd.y + cd.h / 2, scale),
@@ -4017,7 +5076,7 @@ fn status_bar_draws_cd_led_on_cd_machines() {
         false,
     );
     v.media = media(1, Some(true));
-    draw_status_bar(&mut frame, &v, scale);
+    draw_status_bar_into(&mut frame, &v, scale);
     let cd = led_row_rect(3, 4);
     assert!(cd.y + cd.h <= super::status_bar_top() + super::STATUS_BAR_HEIGHT);
     assert_eq!(
@@ -4028,7 +5087,7 @@ fn status_bar_draws_cd_led_on_cd_machines() {
     // No CD drive: the CD row is absent and that area stays bar
     // background.
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(FrontPanelStatus::default(), true, false),
         scale,
@@ -4115,12 +5174,13 @@ fn control_at_maps_media_and_screenshot_buttons() {
 fn status_bar_draws_volume_control_and_maps_pointer_position() {
     let scale = 1;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: true,
                 fdd_led_on: true,
+                fdd_drive_leds: [true, false, false, false],
                 fdd_track: Some(5),
                 hdd_led: None,
                 cd_led: None,
@@ -4221,6 +5281,7 @@ fn status_bar_latches_fdd_track_when_no_drive_is_selected() {
         FrontPanelStatus {
             power_led_bright: true,
             fdd_led_on: true,
+            fdd_drive_leds: [true, false, false, false],
             fdd_track: Some(42),
             hdd_led: None,
             cd_led: None,
@@ -4236,6 +5297,7 @@ fn status_bar_latches_fdd_track_when_no_drive_is_selected() {
         FrontPanelStatus {
             power_led_bright: true,
             fdd_led_on: false,
+            fdd_drive_leds: [false; 4],
             fdd_track: None,
             hdd_led: None,
             cd_led: None,
@@ -4252,12 +5314,13 @@ fn status_bar_draws_at_hidpi_texture_scale() {
     let scale = 2;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
 
-    draw_status_bar(
+    draw_status_bar_into(
         &mut frame,
         &view(
             FrontPanelStatus {
                 power_led_bright: true,
                 fdd_led_on: true,
+                fdd_drive_leds: [true, false, false, false],
                 fdd_track: Some(159),
                 hdd_led: None,
                 cd_led: None,
@@ -4321,7 +5384,14 @@ fn present_frame_copy_scales_texture_rows_at_hidpi() {
     src[(OUT_HEIGHT - 1) * FB_WIDTH] = 0xAABB_CCDD;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
 
-    copy_present_frame(&src, OUT_HEIGHT, FB_WIDTH, &mut frame, scale);
+    copy_present_frame(
+        &src,
+        OUT_HEIGHT,
+        FB_WIDTH,
+        &mut frame,
+        scale,
+        present_height(),
+    );
 
     // The top output row samples the top source row exactly (the
     // centre-aligned position clamps at the edge), and horizontal
@@ -4368,7 +5438,7 @@ fn present_frame_copy_passes_35ns_canvas_through_on_matching_hidpi_texture() {
     src[1] = 0x5566_7788;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
 
-    copy_present_frame(&src, rows, src_width, &mut frame, scale);
+    copy_present_frame(&src, rows, src_width, &mut frame, scale, present_height());
 
     assert_eq!(pixel(&frame, 0, 0, 1), src[0].to_le_bytes());
     assert_eq!(pixel(&frame, 1, 0, 1), src[1].to_le_bytes());
@@ -4386,7 +5456,7 @@ fn present_frame_copy_downmaps_35ns_canvas_on_single_scale_texture() {
     src[2] = 0x5566_7788;
     let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
 
-    copy_present_frame(&src, rows, src_width, &mut frame, scale);
+    copy_present_frame(&src, rows, src_width, &mut frame, scale, present_height());
 
     assert_eq!(pixel(&frame, 0, 0, 1), src[0].to_le_bytes());
     assert_eq!(pixel(&frame, 1, 0, 1), src[2].to_le_bytes());
@@ -4586,7 +5656,14 @@ fn window_copies_match_a_per_pixel_reference() {
         // duplicated across the texture scale.
         let out_rows = present_height() * scale;
         let mut frame = vec![0u8; stride * texture_height(scale) * 4];
-        copy_present_frame(&src, OUT_HEIGHT, FB_WIDTH, &mut frame, scale);
+        copy_present_frame(
+            &src,
+            OUT_HEIGHT,
+            FB_WIDTH,
+            &mut frame,
+            scale,
+            present_height(),
+        );
         for y in 0..out_rows {
             let src_y = crate::screenshot::scaled_source_row(y, OUT_HEIGHT, out_rows);
             for x in 0..stride {
@@ -4598,6 +5675,55 @@ fn window_copies_match_a_per_pixel_reference() {
             }
         }
     }
+}
+
+#[test]
+fn worker_composes_display_rows_before_tint_and_badge_and_preserves_chrome() {
+    use super::{compose_worker_texture, draw_record_badge, DisplayCopy, PictureFrame};
+    let scale = 2;
+    let display_rows = crate::video::PRESENT_HEIGHT_SQUARE;
+    let stride = texture_width(scale) * 4;
+    let rows = 570;
+    let fb: Vec<_> = (0..FB_WIDTH * rows)
+        .map(|i| 0xff00_0000 | i as u32)
+        .collect();
+    let frame = vec![0x75; (display_rows * scale + 8) * stride];
+    let centre = crate::config::TvCentre { h: 2, v: -2 };
+    let lut = tint_lut(Tint::Green).unwrap();
+    let anchor = (6, 3, FB_WIDTH - 12, display_rows - 6);
+    let mut expected = frame.clone();
+    copy_window_present_frame(
+        &fb,
+        rows,
+        FB_WIDTH,
+        &mut expected,
+        scale,
+        Overscan::Tv,
+        centre,
+        Some(TV_NTSC_PRESENT_HEIGHT),
+        true,
+        display_rows,
+    );
+    tint_rows_in_place(&mut expected[..stride * display_rows * scale], &lut);
+    draw_record_badge(&mut expected, scale, 5, anchor);
+    let picture = PictureFrame {
+        fb,
+        rows: rows as u32,
+        width: FB_WIDTH as u32,
+        copy: Some(DisplayCopy {
+            scale,
+            display_rows,
+            overscan: Overscan::Tv,
+            centre,
+            aperture: Some(TV_NTSC_PRESENT_HEIGHT),
+            tube: true,
+            tint: Some(lut),
+            badge: Some((5, anchor)),
+        }),
+    };
+    let mut actual = vec![0; frame.len()];
+    compose_worker_texture(&mut actual, &frame, Some(&picture));
+    assert!(actual == expected);
 }
 
 #[test]
@@ -4847,6 +5973,7 @@ fn tv_window_copy_preserves_true_overscan_fetches() {
         crate::config::TvCentre::default(),
         None,
         false,
+        present_height(),
     );
 
     assert_eq!(pixel(&frame, 0, 0, scale), left_overscan.to_le_bytes());
@@ -4867,19 +5994,7 @@ fn tube_window_copy_shows_the_whole_field_when_a_bezel_is_drawn() {
     src[..FB_WIDTH].fill(top);
     src[(OUT_HEIGHT - 1) * FB_WIDTH..].fill(bottom);
 
-    let rows = present_height();
-    let mut tube = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    copy_window_present_frame(
-        &src,
-        OUT_HEIGHT,
-        FB_WIDTH,
-        &mut tube,
-        scale,
-        Overscan::Tv,
-        crate::config::TvCentre::default(),
-        Some(TV_PAL_PRESENT_HEIGHT),
-        true,
-    );
+    let (tube, rows) = tube_glass_copy(&src, TV_PAL_PRESENT_HEIGHT, scale);
     assert_eq!(pixel(&tube, FB_WIDTH / 2, 0, scale), top.to_le_bytes());
     assert_eq!(
         pixel(&tube, FB_WIDTH / 2, rows - 1, scale),
@@ -4897,6 +6012,7 @@ fn tube_window_copy_shows_the_whole_field_when_a_bezel_is_drawn() {
         crate::config::TvCentre::default(),
         Some(TV_PAL_PRESENT_HEIGHT),
         false,
+        present_height(),
     );
     assert_ne!(pixel(&tv, FB_WIDTH / 2, 0, scale), top.to_le_bytes());
     assert_ne!(
@@ -4907,7 +6023,7 @@ fn tube_window_copy_shows_the_whole_field_when_a_bezel_is_drawn() {
 
 #[test]
 fn tube_window_copy_stops_at_the_rendered_ntsc_field() {
-    use crate::video::deinterlace::{OUT_HEIGHT, OUT_PIXELS};
+    use crate::video::deinterlace::OUT_PIXELS;
     let scale = 1;
     // A 60 Hz field renders TUBE_NTSC_PRESENT_HEIGHT woven rows; the
     // buffer rows below them are stale history and must never reach the
@@ -4921,19 +6037,7 @@ fn tube_window_copy_stops_at_the_rendered_ntsc_field() {
         .fill(bottom);
     src[TUBE_NTSC_PRESENT_HEIGHT * FB_WIDTH..].fill(stale);
 
-    let rows = present_height();
-    let mut tube = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
-    copy_window_present_frame(
-        &src,
-        OUT_HEIGHT,
-        FB_WIDTH,
-        &mut tube,
-        scale,
-        Overscan::Tv,
-        crate::config::TvCentre::default(),
-        Some(TV_NTSC_PRESENT_HEIGHT),
-        true,
-    );
+    let (tube, rows) = tube_glass_copy(&src, TV_NTSC_PRESENT_HEIGHT, scale);
     assert_eq!(pixel(&tube, FB_WIDTH / 2, 0, scale), top.to_le_bytes());
     assert_eq!(
         pixel(&tube, FB_WIDTH / 2, rows - 1, scale),
@@ -5359,6 +6463,28 @@ fn reboot_button_hit_rect_is_bounded_to_status_bar_button() {
     assert!(!button.contains((button.x as i32, (button.y - 1) as i32)));
 }
 
+/// The window copy a monitor bezel presents: the tube aperture of the
+/// standard whose TV aperture has `tv_aperture_rows` rows, on the tv
+/// canvas the bezel keeps (`video::square_canvas`), as
+/// `copy_window_present_frame` draws it with the bezel shown. Returns the
+/// texture and its canvas rows.
+fn tube_glass_copy(src: &[u32], tv_aperture_rows: usize, scale: usize) -> (Vec<u8>, usize) {
+    use crate::video::deinterlace::OUT_HEIGHT;
+    use crate::video::PRESENT_HEIGHT_TV;
+    let mut frame = vec![0u8; texture_width(scale) * PRESENT_HEIGHT_TV * scale * 4];
+    copy_tv_aperture_to_window(
+        src,
+        OUT_HEIGHT,
+        &mut frame,
+        scale,
+        crate::video::present_common::tube_aperture_rows(tv_aperture_rows),
+        PRESENT_HEIGHT_TV,
+        0,
+        (0, 0),
+    );
+    (frame, PRESENT_HEIGHT_TV)
+}
+
 fn pixel(frame: &[u8], x: usize, y: usize, scale: usize) -> [u8; 4] {
     frame[(y * texture_width(scale) + x) * 4..(y * texture_width(scale) + x) * 4 + 4]
         .try_into()
@@ -5564,6 +6690,37 @@ fn vsync_menu_toggle_preserves_guest_pacing_and_configuration_choice() {
     assert!(crate::config::Config::try_from(saved).unwrap().vsync);
 }
 
+/// The Recording menu and the configuration screen's Recording page are two
+/// ways to the same `[recording]` choices: the page opens on what the menu
+/// last chose, and the machine its Run starts records the way the page
+/// says.
+#[test]
+fn the_recording_page_follows_the_menu_and_reaches_the_session() {
+    use crate::config::VideoFormat;
+    use crate::gifclip::ClipFormat;
+    use crate::video::launcher::LauncherField as F;
+    use crate::video::menu::MenuAction;
+
+    let mut app = test_app();
+    app.run_menu_action(MenuAction::SetClipFormat(ClipFormat::Apng), None);
+    app.run_menu_action(MenuAction::SetVideoFormat(VideoFormat::Mp4), None);
+    app.open_launcher();
+    let setup = &app.launcher_state().unwrap().setup;
+    assert_eq!(setup.value_label(F::RecordingClipFormat), "APNG (lossless)");
+    assert_eq!(setup.value_label(F::RecordingVideoFormat), "MP4 (H.264)");
+
+    let setup = &mut app.launcher_state_mut().unwrap().setup;
+    setup.cycle(F::RecordingClipFormat, true);
+    setup.cycle(F::RecordingClipSeconds, true);
+    let raw = setup.to_raw();
+    let cfg = crate::config::Config::try_from(raw.clone()).expect("config");
+    let emu = test_emulator(Box::new(NullSink), crate::config::CpuModel::M68000, &[]);
+    app.run_machine(emu, &cfg, raw);
+    assert_eq!(app.clip_format, ClipFormat::Gif);
+    assert_eq!(app.video_format, VideoFormat::Mp4);
+    assert_eq!(app.clip_settings.seconds, 15);
+}
+
 /// An interactive App around a real machine with one or more `[copperhf]`
 /// units configured, built over the bundled AROS ROM the way
 /// `tests/copperhf_machine.rs` does (the NOP-sled `test_app` fixture has no
@@ -5571,10 +6728,6 @@ fn vsync_menu_toggle_preserves_guest_pacing_and_configuration_choice() {
 /// `(unit number, image path)` pairs; each attaches at boot like a real
 /// `[copperhf] unitN = "..."` config line.
 fn test_app_with_copperhf_units(units: &[(usize, PathBuf)]) -> super::App {
-    std::env::set_var(
-        "COPPERLINE_AROS_DIR",
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/aros"),
-    );
     let mut toml = String::from("[copperhf]\n");
     for (unit, path) in units {
         toml.push_str(&format!("unit{unit} = {:?}\n", path.to_string_lossy()));
@@ -5656,10 +6809,6 @@ fn copperhf_test_fixture_builds_a_machine_with_the_configured_unit() {
 #[test]
 fn clipboard_unit_is_fitted_only_where_the_configuration_asked_for_it() {
     fn board_fitted(toml: &str) -> bool {
-        std::env::set_var(
-            "COPPERLINE_AROS_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/aros"),
-        );
         let raw: crate::config::RawConfig = toml::from_str(toml).expect("test config");
         let mut cfg = crate::config::Config::try_from(raw).expect("config validates");
         cfg.resolve_clipboard_share(false);
@@ -7009,13 +8158,9 @@ fn recording_captures_emulated_frames_with_audio() {
     let mut step_quanta = 0;
     while rendered_frames < frames_to_record {
         app.emu.step_frame().expect("step frame");
-        let rendered = if app.render_worker.is_some() {
-            app.finish_render_for_current_frame()
-        } else {
-            app.render_emulated_frame_if_needed()
-        };
-        app.capture_recorder_output(rendered);
-        if rendered {
+        let previous = app.last_submitted_render_frame;
+        app.render_emulated_frame_if_needed();
+        if previous != app.last_submitted_render_frame {
             rendered_frames += 1;
         }
         step_quanta += 1;
@@ -7051,6 +8196,441 @@ fn recording_captures_emulated_frames_with_audio() {
         (700.0..=920.0).contains(&per_frame),
         "audio samples per frame {per_frame}"
     );
+}
+
+// A scheduler quantum can end before the beam crosses a field boundary.
+fn step_to_next_video_frame(app: &mut super::App) {
+    let frame = app.emu.bus().emulated_frames();
+    for _ in 0..4 {
+        app.emu.step_frame().unwrap();
+        if app.emu.bus().emulated_frames() != frame {
+            return;
+        }
+    }
+    panic!("beam did not advance to the next field");
+}
+
+#[test]
+fn recording_keeps_moving_frames_in_order_across_render_modes() {
+    fn record(path: &std::path::Path, threaded: bool) {
+        // JOY0DAT -> COLOR00. The same mouse pulses paint distinct frames.
+        let program = [0x33f9, 0x00df, 0xf00a, 0x00df, 0xf180, 0x60f4];
+        let mut app = test_app_with_audio_cpu_and_program(
+            Box::new(NullSink),
+            crate::config::CpuModel::M68000,
+            &program,
+        );
+        app.render_worker = threaded.then(super::RenderWorker::new);
+        app.emu
+            .bus_mut()
+            .input
+            .set_port_device(0, crate::bus::PortDevice::Mouse);
+        while app.last_rendered_emulated_frame.is_none() {
+            app.emu.step_frame().unwrap();
+            app.finish_render_for_current_frame();
+        }
+        assert!(app.start_recording_to(path.to_owned()));
+        let initial = app.present_fb_generation;
+        for dx in [3, 0, 0, 7, 2, 0, 5, 0] {
+            app.emu.bus_mut().input.add_mouse_delta(0, dx, 0);
+            if dx != 0 {
+                app.emu
+                    .bus_mut()
+                    .paula
+                    .drive_sounds_mut()
+                    .step_pulse(0, dx as u8);
+            }
+            step_to_next_video_frame(&mut app);
+            app.render_emulated_frame_if_needed();
+        }
+        // A framing change can force a repaint of this same guest field.
+        app.reset_render_pipeline();
+        app.render_emulated_frame_if_needed();
+        app.stop_recording();
+        assert!(app.present_fb_generation > initial + 1);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let inline = dir.path().join("inline.avi");
+    let threaded = dir.path().join("threaded.avi");
+    record(&inline, false);
+    record(&threaded, true);
+    let reference = std::fs::read(inline).unwrap();
+    assert_eq!(u32::from_le_bytes(reference[48..52].try_into().unwrap()), 8);
+    // The first MOVI video chunk is followed by this field's PCM.
+    let video = reference.windows(4).position(|w| w == b"movi").unwrap() + 4;
+    let chunk_len = |at| u32::from_le_bytes(reference[at + 4..at + 8].try_into().unwrap()) as usize;
+    let audio = video + 8 + chunk_len(video).next_multiple_of(2);
+    assert_eq!(&reference[audio..audio + 4], b"01wb");
+    assert!(reference[audio + 8..audio + 8 + chunk_len(audio)]
+        .iter()
+        .any(|&b| b != 0));
+    assert!(
+        std::fs::read(threaded).unwrap() == reference,
+        "recordings differ"
+    );
+}
+
+// Interpose a channel so the test controls when the App sees each real
+// worker completion, independently of the scheduler on the test host.
+fn hold_render_results(
+    app: &mut super::App,
+) -> (
+    std::sync::mpsc::Receiver<super::RenderWorkerResult>,
+    std::sync::mpsc::Sender<super::RenderWorkerResult>,
+) {
+    let mut worker = super::RenderWorker::new();
+    let (deliver, results) = std::sync::mpsc::channel();
+    let ready = std::mem::replace(&mut worker.result_rx, results);
+    app.render_worker = Some(worker);
+    (ready, deliver)
+}
+
+#[test]
+fn recording_retires_stale_jobs_with_their_own_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stale.avi");
+    let mut app = test_app();
+    step_recorded_frames(&mut app, 0);
+    let (ready, deliver) = hold_render_results(&mut app);
+    let completed = || {
+        ready
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    };
+
+    // An unrecorded job and the first recorded job have the same guest
+    // frame number on either side of a presentation discontinuity.
+    step_to_next_video_frame(&mut app);
+    app.render_emulated_frame_threaded();
+    let unrecorded = completed();
+    app.render_generation += 1;
+    app.last_submitted_render_frame = None;
+    assert!(app.start_recording_to(path.clone()));
+    app.render_emulated_frame_threaded();
+    let first = completed();
+    assert_eq!(unrecorded.emulated_frame, first.emulated_frame);
+    deliver.send(unrecorded).unwrap();
+    assert!(!app.collect_threaded_render_results(false));
+    assert_eq!(app.recording_audio.len(), 1);
+    deliver.send(first).unwrap();
+    assert!(app.collect_threaded_render_results(false));
+
+    // Discard the next picture after it was submitted for recording.
+    // Its PCM belongs to the interval for which the first picture held.
+    let mut samples = 0;
+    for stale in [true, false] {
+        step_to_next_video_frame(&mut app);
+        app.render_emulated_frame_threaded();
+        let result = completed();
+        let interval = app.recording_audio.front().unwrap().samples.len();
+        assert!(interval > 0);
+        samples += interval;
+        if stale {
+            app.render_generation += 1;
+        }
+        deliver.send(result).unwrap();
+        assert_eq!(app.collect_threaded_render_results(false), !stale);
+        assert!(app.recording_audio.is_empty());
+    }
+
+    assert!(app.finish_recording().unwrap().starts_with("Saved "));
+    let data = std::fs::read(path).unwrap();
+    assert_eq!(u32::from_le_bytes(data[48..52].try_into().unwrap()), 3);
+    assert_eq!(
+        u32::from_le_bytes(data[264..268].try_into().unwrap()) as usize,
+        samples
+    );
+}
+
+#[test]
+fn recording_reports_render_worker_disconnect_with_audio_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    step_recorded_frames(&mut app, 0);
+    let (_ready, deliver) = hold_render_results(&mut app);
+    assert!(app.start_recording_to(dir.path().join("lost.avi")));
+    step_to_next_video_frame(&mut app);
+    app.render_emulated_frame_threaded();
+    assert_eq!(app.recording_audio.len(), 1);
+    drop(deliver);
+
+    // Stop blocks for the outstanding picture and sees the disconnect.
+    app.stop_recording();
+    assert_eq!(
+        app.osd.as_ref().unwrap().text,
+        "Recording save failed (see log)"
+    );
+    assert!(app.recorder.is_none());
+    assert!(app.render_worker.is_none());
+    assert!(app.recording_audio.is_empty());
+    step_to_next_video_frame(&mut app);
+    assert!(app.emu.bus_mut().paula.take_captured_audio().is_empty());
+}
+
+#[test]
+fn unchanged_board_reuses_scanout_and_capture_until_a_guest_write() {
+    use crate::zorro_device::{BoardDevice, DeviceHost, ZorroDevice};
+    let mut app = test_app();
+    let mut board = crate::z3660::Z3660::new();
+    let mut host = DeviceHost::new(&mut app.emu.bus_mut().mem);
+    board.write(0x18c, 4, (4 << 16) | 2, &mut host); // ORIG_RES
+    board.write(0x100, 4, 0x216, &mut host); // 32-bit colour
+    app.emu.bus_mut().devices.push(BoardDevice::Z3660(board));
+    assert_eq!(app.render_rtg_frame_if_active(), Some(true));
+    assert!(app.rtg_fb.capture.get().is_none());
+    let first = app.rtg_fb.native.clone(); // queued for presentation
+    let first_capture = app.capture_screenshot_image(false).pixels.into_owned();
+    let generation = app.present_fb_generation;
+    step_to_next_video_frame(&mut app);
+    app.main_presentation_dirty = false;
+    assert_eq!(app.render_rtg_frame_if_active(), Some(true));
+    assert_eq!(app.present_fb_generation, generation);
+    assert!(!app.main_presentation_dirty);
+    assert!(std::sync::Arc::ptr_eq(&first, &app.rtg_fb.native));
+
+    let bus = app.emu.bus_mut();
+    bus.devices.last_mut().unwrap().write(
+        0x0020_0000,
+        4,
+        0x2040_80ff,
+        &mut DeviceHost::new(&mut bus.mem),
+    );
+    step_to_next_video_frame(&mut app);
+    assert_eq!(app.render_rtg_frame_if_active(), Some(true));
+    assert!(app.rtg_fb.capture.get().is_none());
+    assert_ne!(app.present_fb_generation, generation);
+    assert_ne!(first[0], app.rtg_fb.native[0]);
+    // The board stays active while the guest programs a zero-width mode.
+    // A screenshot before chipset fallback must still see the last frame,
+    // even when scanout reuses the native buffer in place.
+    assert!(std::sync::Arc::get_mut(&mut app.rtg_fb.native).is_some());
+    let bus = app.emu.bus_mut();
+    bus.devices
+        .last_mut()
+        .unwrap()
+        .write(0x18c, 4, 2, &mut DeviceHost::new(&mut bus.mem));
+    step_to_next_video_frame(&mut app);
+    assert!(app.emu.bus().rtg_active());
+    assert_eq!(app.render_rtg_frame_if_active(), None);
+    assert!(!app.rtg_fb.valid);
+    assert!(app.rtg_fb.capture.get().is_none());
+    let capture = app.capture_screenshot_image(false);
+    assert_eq!(first_capture[0], first[0]);
+    assert_eq!(capture.pixels[0], 0xff20_4080);
+    assert_eq!((capture.width, capture.height), (FB_WIDTH as u32, 2));
+}
+
+/// Step the fixture until it has rendered `frames` emulated frames,
+/// feeding the active recording (none are fed while `frames` is 0: that
+/// only waits for the first renderable frame).
+fn step_recorded_frames(app: &mut super::App, frames: u32) {
+    let mut rendered_frames = 0;
+    for _ in 0..(frames.max(1) * 2 + 4) {
+        app.emu.step_frame().expect("step frame");
+        let rendered = if app.render_worker.is_some() {
+            app.finish_render_for_current_frame()
+        } else {
+            app.render_emulated_frame_if_needed()
+        };
+        if frames == 0 {
+            if rendered {
+                return;
+            }
+            continue;
+        }
+        rendered_frames += u32::from(rendered);
+        if rendered_frames == frames {
+            return;
+        }
+    }
+    panic!("the fixture stopped producing renderable frames");
+}
+
+/// Poll the app's MP4 conversions until none is left running.
+fn wait_for_mp4_saves(app: &mut super::App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !app.mp4_saves.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ffmpeg never finished"
+        );
+        app.poll_mp4_saves();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// An MP4 recording is captured into an AVI beside it, and on Stop the
+/// host's ffmpeg makes the MP4 from it in the background: H.264 at twice
+/// the captured picture (even rows, as 4:2:0 needs, from the TV aspect's
+/// odd 537), with the AVI removed once it is there.
+#[test]
+fn mp4_recording_is_made_from_its_avi_when_it_stops() {
+    let Some(ffmpeg) = crate::ffmpeg::find(None, &[]) else {
+        eprintln!("no ffmpeg on this host; skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    app.ffmpeg_path = Some(ffmpeg);
+    step_recorded_frames(&mut app, 0);
+    let mp4 = dir.path().join("rec.mp4");
+    let avi = crate::recorder::mp4::avi_beside(&mp4);
+    assert!(app.start_recording_to(mp4.clone()));
+    assert_eq!(app.recorder.as_ref().map(|r| r.path()), Some(avi.as_path()));
+    step_recorded_frames(&mut app, 5);
+    app.stop_recording();
+    assert!(app.recorder.is_none());
+    assert!(app.recording_mp4.is_none());
+    assert_eq!(app.mp4_saves.len(), 1, "ffmpeg is making the MP4");
+    assert!(
+        app.collecting_background_work(),
+        "the event loop keeps polling until the MP4's outcome is collected"
+    );
+    assert_eq!(
+        app.active_osd_text().map(|(text, _)| text).as_deref(),
+        Some("Saving rec.mp4...")
+    );
+    wait_for_mp4_saves(&mut app);
+    let osd = app.active_osd_text().map(|(text, _)| text).unwrap();
+    if osd.starts_with("MP4 failed") && avi.is_file() {
+        // An ffmpeg without libx264 cannot make one: the host's, not this.
+        eprintln!("this host's ffmpeg made no MP4; skipping the file checks");
+        return;
+    }
+    assert!(osd.starts_with("Saved rec.mp4 ("), "{osd}");
+    let bytes = std::fs::read(&mp4).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert_eq!(
+        crate::recorder::mp4::h264_dimensions(&bytes),
+        Some((
+            2 * FB_WIDTH as u16,
+            2 * crate::video::capture_height() as u16
+        ))
+    );
+    assert!(!avi.exists(), "the AVI goes once the MP4 is there");
+}
+
+/// A GIF clip is written on a thread that wakes nothing when it is done:
+/// until its outcome is collected the event loop keeps polling, paused or
+/// not, so the "Saved" notice arrives with the file rather than with the
+/// next key press.
+#[test]
+fn a_gif_clip_being_written_keeps_the_event_loop_polling() {
+    let mut app = test_app();
+    app.paused = true;
+    assert!(!app.collecting_background_work());
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.clip_save = Some(rx);
+    assert!(app.collecting_background_work());
+    app.poll_clip_save();
+    assert!(
+        app.collecting_background_work(),
+        "the clip is still being written"
+    );
+    tx.send(Ok((std::path::PathBuf::from("clip.gif"), 10, 1.0)))
+        .unwrap();
+    app.poll_clip_save();
+    assert!(!app.collecting_background_work());
+    assert_eq!(
+        app.active_osd_text().map(|(text, _)| text).as_deref(),
+        Some("Saved clip.gif (1.0s)")
+    );
+}
+
+/// When ffmpeg fails, the recording is not lost: the AVI stays, the OSD
+/// says so, and nothing half-made is left under the MP4's name.
+#[cfg(unix)]
+#[test]
+fn a_failed_mp4_conversion_keeps_the_avi() {
+    if crate::envcfg::var_os("COPPERLINE_FFMPEG").is_some() {
+        return; // it would outrank the stand-in
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    app.ffmpeg_path = Some(crate::recorder::mp4::fake_ffmpeg(
+        dir.path(),
+        "for last; do :; done; echo partial > \"$last\"; echo 'no libx264' >&2; exit 1",
+    ));
+    step_recorded_frames(&mut app, 0);
+    let mp4 = dir.path().join("rec.mp4");
+    assert!(app.start_recording_to(mp4.clone()));
+    step_recorded_frames(&mut app, 3);
+    app.stop_recording();
+    // ffmpeg wakes nothing when it exits, so until its outcome is
+    // collected the event loop must keep polling, paused or not.
+    app.paused = true;
+    assert!(app.collecting_background_work());
+    wait_for_mp4_saves(&mut app);
+    assert!(!app.collecting_background_work());
+    assert_eq!(
+        app.active_osd_text().map(|(text, _)| text).as_deref(),
+        Some("MP4 failed, kept rec.recording.avi (see log)")
+    );
+    assert!(crate::recorder::mp4::avi_beside(&mp4).is_file());
+    assert!(!mp4.exists());
+}
+
+/// Quitting while recording finishes the recording as Stop would, and the
+/// ffmpeg making its MP4 carries on after the session is gone.
+#[cfg(unix)]
+#[test]
+fn quitting_while_recording_still_makes_the_mp4() {
+    if crate::envcfg::var_os("COPPERLINE_FFMPEG").is_some() {
+        return; // it would outrank the stand-in
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    // The stand-in notes how far it got (and any signal that ended it),
+    // so a missing MP4 says whether ffmpeg ran at all.
+    let log = dir.path().join("ffmpeg.log");
+    app.ffmpeg_path = Some(crate::recorder::mp4::fake_ffmpeg(
+        dir.path(),
+        &format!(
+            "log='{}'\n\
+             for s in HUP INT QUIT PIPE TERM USR1 USR2; do trap \"echo signal $s >> '$log'; exit 1\" $s; done\n\
+             echo \"started: $*\" >> \"$log\"\n\
+             sleep 0.2\n\
+             for last; do :; done\n\
+             echo mp4 > \"$last\" || echo \"write failed: $last\" >> \"$log\"\n\
+             echo done >> \"$log\"",
+            log.display()
+        ),
+    ));
+    step_recorded_frames(&mut app, 0);
+    let mp4 = dir.path().join("rec.mp4");
+    assert!(app.start_recording_to(mp4.clone()));
+    assert_eq!(app.recording_mp4.as_deref(), Some(mp4.as_path()));
+    step_recorded_frames(&mut app, 3);
+    assert!(
+        app.recorder.is_some(),
+        "still recording when the session ends"
+    );
+    assert!(app.ffmpeg().is_some());
+    drop(app);
+    let avi = crate::recorder::mp4::avi_beside(&mp4);
+    let data = std::fs::read(&avi).expect("the recording was finished");
+    assert_eq!(&data[0..4], b"RIFF");
+    assert_ne!(
+        u32::from_le_bytes(data[48..52].try_into().unwrap()),
+        0,
+        "the AVI holds the frames recorded"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !mp4.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ffmpeg did not outlive the session; its log: {:?}; files left: {:?}",
+            std::fs::read_to_string(&log).unwrap_or_else(|e| format!("none ({e})")),
+            std::fs::read_dir(dir.path())
+                .map(|d| d
+                    .filter_map(|e| e.ok().map(|e| e.file_name()))
+                    .collect::<Vec<_>>())
+                .unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let noted = std::fs::read_to_string(&log).unwrap();
+    assert!(noted.starts_with("started: "), "{noted:?}");
 }
 
 #[test]
@@ -7760,6 +9340,17 @@ fn number_row_keys_map_onto_the_ten_slots_in_printed_order() {
     // The numpad keeps driving the emulated machine (it is the port-2
     // joystick mapping), so it must not be swallowed as a slot shortcut.
     assert_eq!(super::save_slot_for_key(KeyCode::Numpad0), None);
+}
+
+#[test]
+fn the_rewind_off_notice_names_the_real_menu_row() {
+    let mut app = test_app();
+    assert!(!app.emu.time_travel_enabled());
+    app.rewind_one_step();
+    let (text, _) = app
+        .active_osd_text()
+        .expect("the hotkey reports that rewind is off");
+    assert!(text.contains("Emulation Settings > Rewind"), "{text}");
 }
 
 #[test]
@@ -9980,6 +11571,278 @@ fn dropped_files_coalesce_across_events() {
     assert_eq!(app.disk_playlists[0].len(), 2);
 }
 
+#[test]
+fn native_wayland_drops_queued_together_stay_separate() {
+    use super::wayland_data::DropEvent;
+    let mut app = test_app();
+    // Two whole drops completed before the main loop drained the receiver:
+    // each is its own action, so the second replaces DF0's disk rather
+    // than joining the first as one two-disk batch.
+    let dropped = |name: &str| DropEvent::Dropped {
+        files: vec![PathBuf::from(name)],
+        x: 10.0,
+        y: 10.0,
+    };
+    app.apply_wayland_drop_events(vec![
+        DropEvent::Hovered { x: 10.0, y: 10.0 },
+        dropped("a.adf"),
+        DropEvent::Hovered { x: 10.0, y: 10.0 },
+        dropped("b.adf"),
+    ]);
+    assert_eq!(app.disk_playlists[0], vec![PathBuf::from("b.adf")]);
+    assert!(app.pending_dropped_files.is_empty());
+    assert!(!app.drop_hover);
+}
+
+#[test]
+fn native_wayland_drag_hint_follows_hover_and_cancel() {
+    use super::wayland_data::DropEvent;
+    let mut app = test_app();
+    app.apply_wayland_drop_events(vec![DropEvent::Hovered { x: 4.0, y: 5.0 }]);
+    assert!(app.drop_hover);
+    app.apply_wayland_drop_events(vec![DropEvent::Cancelled]);
+    assert!(!app.drop_hover);
+}
+
+#[test]
+fn native_wayland_drag_position_follows_the_pointer() {
+    use super::wayland_data::DropEvent;
+    let mut app = test_app();
+    // No window here, so the logical surface position is taken at scale 1.
+    app.apply_wayland_drop_events(vec![DropEvent::Hovered { x: 4.0, y: 5.0 }]);
+    assert_eq!(
+        app.drop_pointer,
+        Some(winit::dpi::PhysicalPosition::new(4.0, 5.0))
+    );
+    app.apply_wayland_drop_events(vec![
+        DropEvent::Moved { x: 6.0, y: 7.0 },
+        DropEvent::Moved { x: 8.0, y: 9.0 },
+    ]);
+    assert_eq!(
+        app.drop_pointer,
+        Some(winit::dpi::PhysicalPosition::new(8.0, 9.0))
+    );
+    app.apply_wayland_drop_events(vec![DropEvent::Cancelled]);
+    assert_eq!(app.drop_pointer, None);
+    // A motion after the drag is gone steers nothing.
+    app.apply_wayland_drop_events(vec![DropEvent::Moved { x: 1.0, y: 1.0 }]);
+    assert_eq!(app.drop_pointer, None);
+}
+
+#[test]
+fn drop_target_follows_the_zones_and_the_drive_buttons() {
+    use super::app_media::drop_target_at;
+    let mut media = test_app().media_bar();
+    media.drives[1].connected = true;
+    let height = present_height() as i32;
+    assert_eq!(drop_target_at(None, &media), DropTarget::Insert);
+    assert_eq!(drop_target_at(Some((10, 10)), &media), DropTarget::Insert);
+    // The two halves of the display meet at its middle, margins included.
+    assert_eq!(
+        drop_target_at(Some((10, height / 2 - 1)), &media),
+        DropTarget::Insert
+    );
+    assert_eq!(
+        drop_target_at(Some((10, height / 2)), &media),
+        DropTarget::InsertAndReset
+    );
+    assert_eq!(
+        drop_target_at(Some((10, height - 1)), &media),
+        DropTarget::InsertAndReset
+    );
+    // Below the display, each connected drive's buttons take its own drop.
+    let layout = bar_layout(&media);
+    for drive in 0..2 {
+        for rect in [
+            layout.drive_load[drive],
+            layout.drive_swap[drive],
+            layout.drive_eject[drive],
+        ] {
+            let rect = rect.expect("a connected drive has buttons");
+            let centre = ((rect.x + rect.w / 2) as i32, (rect.y + rect.h / 2) as i32);
+            assert_eq!(
+                drop_target_at(Some(centre), &media),
+                DropTarget::Drive(drive)
+            );
+        }
+    }
+    // The rest of the status bar inserts as usual.
+    let power = power_button_rect();
+    let centre = (
+        (power.x + power.w / 2) as i32,
+        (power.y + power.h / 2) as i32,
+    );
+    assert_eq!(drop_target_at(Some(centre), &media), DropTarget::Insert);
+}
+
+#[test]
+fn dropped_floppy_on_the_reset_zone_boots_it_from_df0() {
+    let mut app = test_app();
+    app.emu
+        .bus_mut()
+        .floppy
+        .set_connected_drives([true, true, false, false]);
+    for _ in 0..3 {
+        app.emu.step_frame().expect("frame");
+    }
+    // A cold boot clears chip RAM; a warm keyboard reset would not.
+    app.emu.bus_mut().mem.chip_ram[0x4000..0x4004].copy_from_slice(b"CPLN");
+    let adf = temp_adf("reset-zone.adf");
+    app.handle_dropped_files_at(vec![adf.clone()], DropTarget::InsertAndReset);
+    // DF0 even with a second drive: no chooser.
+    assert!(app.ui.panel.is_none());
+    assert!(app.emu.bus().floppy.disk_inserted(0));
+    assert!(!app.emu.bus().floppy.disk_inserted(1));
+    assert_eq!(app.disk_playlists[0], vec![adf.clone()]);
+    assert!(app.powered_on);
+    assert_eq!(app.emu.stats.frames, 0, "the machine starts over");
+    assert_ne!(&app.emu.bus().mem.chip_ram[0x4000..0x4004], b"CPLN");
+    let osd = &app.osd.as_ref().unwrap().text;
+    assert!(osd.starts_with("Reset with DF0:"), "{osd}");
+    std::fs::remove_file(&adf).unwrap();
+}
+
+#[test]
+fn dropped_floppy_that_fails_to_load_on_the_reset_zone_does_not_reset() {
+    let mut app = test_app();
+    for _ in 0..3 {
+        app.emu.step_frame().expect("frame");
+    }
+    app.handle_dropped_files_at(
+        vec![PathBuf::from("/no/such/disk.adf")],
+        DropTarget::InsertAndReset,
+    );
+    assert!(
+        app.emu.stats.frames > 0,
+        "the running machine is left alone"
+    );
+    assert!(app.osd.as_ref().unwrap().text.contains("load failed"));
+}
+
+#[test]
+fn reset_zone_switches_on_a_machine_that_is_off() {
+    let mut app = test_app();
+    app.power_off();
+    assert!(!app.powered_on);
+    let adf = temp_adf("reset-zone-off.adf");
+    app.handle_dropped_files_at(vec![adf.clone()], DropTarget::InsertAndReset);
+    assert!(app.powered_on);
+    assert!(app.emu.bus().floppy.disk_inserted(0));
+    std::fs::remove_file(&adf).unwrap();
+}
+
+#[test]
+fn dropped_floppies_on_a_drive_button_skip_the_chooser() {
+    let mut app = test_app();
+    app.emu
+        .bus_mut()
+        .floppy
+        .set_connected_drives([true, true, false, false]);
+    let first = temp_adf("drive-button-1.adf");
+    let second = temp_adf("drive-button-2.adf");
+    app.handle_dropped_files_at(vec![first.clone(), second.clone()], DropTarget::Drive(1));
+    assert!(app.ui.panel.is_none());
+    assert!(!app.emu.bus().floppy.disk_inserted(0));
+    assert!(app.emu.bus().floppy.disk_inserted(1));
+    assert_eq!(app.disk_playlists[1], vec![first.clone(), second.clone()]);
+    std::fs::remove_file(&first).unwrap();
+    std::fs::remove_file(&second).unwrap();
+}
+
+#[test]
+fn reset_zone_leaves_the_machine_running_when_any_disk_fails() {
+    // A floppy that loads and a CD the machine has no drive for: the reset
+    // would boot without the CD, so there is none.
+    let mut app = test_app();
+    for _ in 0..3 {
+        app.emu.step_frame().expect("frame");
+    }
+    let adf = temp_adf("reset-zone-mixed.adf");
+    app.handle_dropped_files_at(
+        vec![adf.clone(), PathBuf::from("game.cue")],
+        DropTarget::InsertAndReset,
+    );
+    assert!(
+        app.emu.bus().floppy.disk_inserted(0),
+        "the floppy still goes in"
+    );
+    assert!(
+        app.emu.stats.frames > 0,
+        "the running machine is left alone"
+    );
+    std::fs::remove_file(&adf).unwrap();
+}
+
+#[cfg(feature = "fluxbridge")]
+#[test]
+fn reset_zone_refuses_a_configured_physical_df0_on_a_machine_that_is_off() {
+    // Powered off, the machine has let go of the drive, so the bay is
+    // empty; the power-on would take the drive back and throw the image
+    // out. The drop is refused instead of booting nothing.
+    let mut app = test_app();
+    app.machine_config.floppy.df0 = Some(crate::config::RawFloppyDrive {
+        bridge: Some("greaseweazle".to_string()),
+        ..Default::default()
+    });
+    app.power_off();
+    let adf = temp_adf("reset-zone-physical.adf");
+    app.handle_dropped_files_at(vec![adf.clone()], DropTarget::InsertAndReset);
+    assert!(!app.powered_on, "the machine stays off");
+    assert!(!app.emu.bus().floppy.disk_inserted(0));
+    assert_eq!(app.osd.as_ref().unwrap().text, "DF0: is a physical drive");
+    // `off` hands the bay back to images.
+    app.machine_config.floppy.df0.as_mut().unwrap().bridge = Some("off".to_string());
+    app.handle_dropped_files_at(vec![adf.clone()], DropTarget::InsertAndReset);
+    assert!(app.powered_on);
+    assert!(app.emu.bus().floppy.disk_inserted(0));
+    std::fs::remove_file(&adf).unwrap();
+}
+
+#[test]
+fn drops_over_the_debugger_panels_land_on_no_zone() {
+    use super::present::drop_position_on_layout;
+    let pane = (100, 50, 800, 600);
+    let layout = super::debug_present_layout(pane, false, None, None);
+    let (dx, dy, dw, dh) = layout.display_dst;
+    let at = |x: u32, y: u32| winit::dpi::PhysicalPosition::new(f64::from(x), f64::from(y));
+    // Inside the display's pane, even beside the picture, a drop lands.
+    assert!(drop_position_on_layout(&layout, Some(pane), at(dx + dw / 2, dy + dh / 2)).is_some());
+    assert!(drop_position_on_layout(&layout, Some(pane), at(pane.0, dy + 1)).is_some());
+    // Over the panels round the pane it lands nowhere, rather than being
+    // pulled onto the display.
+    assert_eq!(
+        drop_position_on_layout(&layout, Some(pane), at(dx + dw / 2, pane.1 + pane.3 + 10)),
+        None
+    );
+    assert_eq!(
+        drop_position_on_layout(&layout, Some(pane), at(pane.0 + pane.2 + 10, dy + 1)),
+        None
+    );
+    // Without a pane (the ordinary window) the letterbox is pulled in.
+    assert!(drop_position_on_layout(&layout, None, at(dx + dw / 2, dy + dh + 10)).is_some());
+}
+
+#[test]
+fn drop_zones_need_a_boot_drive_and_no_netplay() {
+    let mut app = test_app();
+    assert!(app.drop_zones_apply());
+    app.emu
+        .bus_mut()
+        .floppy
+        .set_connected_drives([false, true, false, false]);
+    // Nothing to boot from without DF0: or a CD drive: drops just insert.
+    assert!(!app.drop_zones_apply());
+}
+
+#[test]
+fn drop_zones_are_off_while_input_is_recorded() {
+    // A recorded script cannot say the machine was reset, so its replay
+    // would put later input before the insert.
+    let mut app = test_app();
+    app.input_recorder = Some(crate::inputrec::InputRecorder::new(0.0));
+    assert!(!app.drop_zones_apply());
+}
+
 /// Windowed control-protocol drain tests: a synthetic ControlHandle
 /// (channel pair, no sockets) feeds commands straight into the same
 /// drain `about_to_wait` runs, against the real App and emulator.
@@ -10304,6 +12167,43 @@ mod control_drain {
     }
 
     #[test]
+    fn windowed_reset_still_ends_holds_whose_release_was_queued() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        let requests = [
+            ("input.mouse", json!({"left": true, "middle": true})),
+            ("input.mouse", json!({"left": false, "at_seconds": 0.1})),
+            ("input.joy", json!({"port": 2, "up": true, "red": true})),
+            (
+                "input.joy",
+                json!({"port": 2, "red": true, "at_seconds": 0.1}),
+            ),
+            ("machine.reset", json!({"kind": "warm"})),
+        ];
+        for (id, (method, params)) in (1..).zip(requests) {
+            push(&cmd_tx, id, method, params);
+            app.drain_control();
+            assert_eq!(reply(&reply_rx)["id"], id);
+        }
+
+        for _ in 0..6 {
+            app.emu.step_frame().unwrap();
+            app.drain_control();
+        }
+        let ports = &app.emu.bus().input.ports;
+        assert!(
+            !ports[0].fire,
+            "the queued left release landed at the reset"
+        );
+        assert!(ports[0].button3, "middle, never released, stays held");
+        assert!(!ports[1].up, "the queued joystick state let go of up");
+        assert!(ports[1].fire, "fire, held in every state, stays held");
+        // The input pump re-asserts the scripted set every quantum, so the
+        // release has to reach it as well as the port.
+        assert!(!app.auto_joy_held[1].up);
+        assert!(app.auto_joy_held[1].red);
+    }
+
+    #[test]
     fn windowed_state_load_clears_future_input() {
         let (mut app, cmd_tx, reply_rx) = attached_app();
         let path = std::env::temp_dir().join(format!(
@@ -10347,18 +12247,416 @@ mod control_drain {
     }
 
     #[test]
-    fn connected_arms_time_travel_and_shutdown_requests_exit() {
+    fn connecting_arms_nothing_and_shutdown_requests_exit() {
         let (mut app, cmd_tx, reply_rx) = attached_app();
-        assert!(!app.emu.time_travel_enabled());
         cmd_tx.send(CtlMsg::Connected).unwrap();
         app.drain_control();
-        assert!(app.emu.time_travel_enabled(), "connect arms the ring");
+        assert!(
+            !app.emu.time_travel_enabled(),
+            "connecting does not arm the reverse ring"
+        );
+        assert!(
+            !app.emu.machine.ui_pc_history_enabled(),
+            "connecting does not arm the PC history"
+        );
+        // Inspection, input and capture leave it that way.
+        push(&cmd_tx, 1, "status", Value::Null);
+        push(&cmd_tx, 2, "regs.get", Value::Null);
+        push(&cmd_tx, 3, "capture.digest", Value::Null);
+        app.drain_control();
+        assert_eq!(reply(&reply_rx)["result"]["tt_armed"], false);
+        assert!(!app.emu.time_travel_enabled());
+        assert!(!app.emu.machine.ui_pc_history_enabled());
 
         cmd_tx.send(CtlMsg::Shutdown { id: json!(9) }).unwrap();
         app.drain_control();
         assert!(app.control_exit_requested());
-        let msg = reply(&reply_rx);
+        let msg = loop {
+            let msg = reply(&reply_rx);
+            if msg["id"] == 9 {
+                break msg;
+            }
+        };
         assert_eq!(msg["id"], 9);
+    }
+
+    /// The reverse ring's identity, as far as a test can see it: its
+    /// capture interval and the positions it has retained.
+    fn ring_shape(app: &super::super::App) -> Option<(u64, usize, Option<u64>)> {
+        app.emu
+            .time_travel_ring()
+            .map(|ring| (ring.interval_frames(), ring.len(), ring.oldest_pos()))
+    }
+
+    /// The reply to `id`, skipping anything queued before it.
+    fn reply_to(reply_rx: &Receiver<String>, id: u64) -> Value {
+        loop {
+            let msg = reply(reply_rx);
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_break_add_arms_the_capture_and_disconnect_releases_it() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        let target = app.emu.machine.pc().wrapping_add(8) & 0x00FF_FFFF;
+        push(
+            &cmd_tx,
+            1,
+            "break.add",
+            json!({"kind": "pc", "addr": target}),
+        );
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 1)["result"]["id"], 1);
+        assert!(app.emu.time_travel_enabled(), "break.add arms the ring");
+        assert!(
+            app.emu.machine.ui_pc_history_enabled(),
+            "break.add arms the PC history"
+        );
+        assert_eq!(
+            app.emu.time_travel_ring().map(|ring| ring.len()),
+            Some(1),
+            "the ring is anchored where the client armed it"
+        );
+
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert!(
+            !app.emu.time_travel_enabled(),
+            "the ring the client armed goes with it"
+        );
+        assert!(!app.emu.machine.ui_pc_history_enabled());
+    }
+
+    #[test]
+    fn a_step_arms_the_capture_so_the_client_can_step_back_over_it() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        app.paused = true;
+        let before = app.emu.retired_instructions();
+        push(&cmd_tx, 1, "step", json!({"n": 2}));
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 1)["result"]["reason"], "step");
+        assert!(app.emu.time_travel_enabled());
+        assert!(app.emu.machine.ui_pc_history_enabled());
+
+        push(&cmd_tx, 2, "reverse_step", json!({"n": 2}));
+        app.drain_control();
+        let back = reply_to(&reply_rx, 2);
+        assert_eq!(back["result"]["reason"], "reverse");
+        assert_eq!(
+            back["result"]["retired_instructions"].as_u64(),
+            Some(before),
+            "history starts where the step armed it"
+        );
+    }
+
+    #[test]
+    fn a_reverse_step_before_any_history_arms_and_reports_none() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        // Run a little first, so instructions lie behind the position
+        // the reverse step arms the ring at.
+        app.emu.step_frame().unwrap();
+        assert!(app.emu.retired_instructions() > 0);
+        app.paused = true;
+        push(&cmd_tx, 1, "reverse_step", json!({}));
+        app.drain_control();
+        assert_eq!(
+            reply_to(&reply_rx, 1)["error"]["code"],
+            crate::control::proto::HISTORY_EXHAUSTED,
+            "nothing is recorded behind the position the ring was armed at"
+        );
+        assert!(app.emu.time_travel_enabled(), "the reverse method armed it");
+        push(&cmd_tx, 2, "status", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 2)["result"]["tt_armed"], true);
+    }
+
+    #[test]
+    fn a_rewind_ring_survives_a_client_unchanged() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        app.toggle_rewind();
+        assert!(app.rewind_armed);
+        for _ in 0..(3 * app.rewind_interval_frames) {
+            app.emu.step_frame().unwrap();
+        }
+        let shape = ring_shape(&app);
+        assert!(
+            shape.is_some_and(|(interval, len, _)| {
+                interval == app.rewind_interval_frames && len > 1
+            }),
+            "the rewind ring is recording history: {shape:?}"
+        );
+        app.paused = true;
+
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(
+            &cmd_tx,
+            1,
+            "break.add",
+            json!({"kind": "pc", "addr": "$F80100"}),
+        );
+        push(&cmd_tx, 2, "reverse_anchor", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 2)["id"], 2);
+        let (interval, len, oldest) = ring_shape(&app).expect("still armed");
+        assert_eq!(
+            (interval, oldest),
+            (shape.unwrap().0, shape.unwrap().2),
+            "the client uses the user's ring, interval and history"
+        );
+        assert_eq!(len, shape.unwrap().1 + 1, "plus the client's own anchor");
+
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert_eq!(
+            ring_shape(&app),
+            Some((interval, len, oldest)),
+            "rewind still holds the ring the client used"
+        );
+    }
+
+    #[test]
+    fn a_client_ring_turned_into_rewind_recording_stays_after_disconnect() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 1, "reverse_anchor", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 1)["id"], 1);
+        assert!(app.emu.time_travel_enabled());
+
+        // The user switches rewind on: the rewind recording joins the
+        // ring's holders, restarting it at its own interval, and still
+        // holds it once the client has gone.
+        app.toggle_rewind();
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert_eq!(
+            app.emu
+                .time_travel_ring()
+                .map(|ring| ring.interval_frames()),
+            Some(app.rewind_interval_frames),
+            "rewind keeps recording at the user's interval"
+        );
+    }
+
+    #[test]
+    fn rewind_switched_off_under_a_client_leaves_the_client_holding_the_ring() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        app.toggle_rewind();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 1, "pc_history", Value::Null);
+        app.drain_control();
+        assert!(reply_to(&reply_rx, 1)["result"]["pcs"].is_array());
+
+        app.toggle_rewind();
+        assert!(!app.rewind_armed);
+        assert!(
+            app.emu.time_travel_enabled(),
+            "the client still holds the ring after rewind is switched off"
+        );
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert!(
+            !app.emu.time_travel_enabled(),
+            "with rewind off, the leaving client was the last holder"
+        );
+    }
+
+    #[test]
+    fn pc_history_stops_when_its_last_holder_leaves() {
+        // The debugger armed it: the client leaves it on.
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        app.open_debugger();
+        assert!(app.emu.machine.ui_pc_history_enabled());
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 1, "pc_history", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 1)["id"], 1);
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert!(
+            app.emu.machine.ui_pc_history_enabled(),
+            "the open debugger's PC history stays"
+        );
+        app.close_tool_panel(super::super::ToolPanelKind::Debugger);
+        assert!(!app.emu.machine.ui_pc_history_enabled());
+
+        // The client armed it: the debugger opening and closing in
+        // between does not take it away, and the client's leaving does.
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 2, "pc_history", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 2)["id"], 2);
+        app.open_debugger();
+        app.close_tool_panel(super::super::ToolPanelKind::Debugger);
+        assert!(
+            app.emu.machine.ui_pc_history_enabled(),
+            "closing the debugger leaves a client's PC history recording"
+        );
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert!(!app.emu.machine.ui_pc_history_enabled());
+
+        // The debugger armed it and closed while the client held it: the
+        // client is left the last reader, and turns it off as it leaves.
+        app.open_debugger();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 3, "pc_history", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 3)["id"], 3);
+        app.close_tool_panel(super::super::ToolPanelKind::Debugger);
+        assert!(app.emu.machine.ui_pc_history_enabled());
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert!(!app.emu.machine.ui_pc_history_enabled());
+    }
+
+    #[test]
+    fn state_load_rearms_only_a_holding_client() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        let path = std::env::temp_dir().join(format!(
+            "copperline-control-lazy-rewind-{}.clstate",
+            std::process::id()
+        ));
+        let path_param = json!({"path": path.display().to_string()});
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 1, "state.save", path_param.clone());
+        push(&cmd_tx, 2, "state.load", path_param.clone());
+        app.drain_control();
+        assert!(reply_to(&reply_rx, 2)["result"].is_object());
+        assert!(
+            !app.emu.time_travel_enabled(),
+            "a load does not arm the ring for a client that never asked"
+        );
+
+        app.paused = true;
+        push(&cmd_tx, 3, "step", json!({"n": 3}));
+        push(&cmd_tx, 4, "state.load", path_param);
+        push(&cmd_tx, 5, "reverse_step", json!({}));
+        app.drain_control();
+        std::fs::remove_file(&path).ok();
+        assert!(reply_to(&reply_rx, 4)["result"].is_object());
+        assert_eq!(
+            app.emu.time_travel_ring().map(|ring| ring.len()),
+            Some(1),
+            "the holder's ring restarts on the loaded timeline"
+        );
+        assert_eq!(
+            reply_to(&reply_rx, 5)["error"]["code"],
+            crate::control::proto::HISTORY_EXHAUSTED
+        );
+    }
+
+    #[test]
+    fn state_load_restarts_a_rewind_ring_the_client_does_not_hold() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        let path = std::env::temp_dir().join(format!(
+            "copperline-control-rewind-load-{}.clstate",
+            std::process::id()
+        ));
+        let path_param = json!({"path": path.display().to_string()});
+        app.rewind_interval_frames = 1;
+        app.toggle_rewind();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        for _ in 0..3 {
+            app.emu.step_frame().unwrap();
+        }
+        push(&cmd_tx, 1, "state.save", path_param.clone());
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 1)["id"], 1);
+        for _ in 0..3 {
+            app.emu.step_frame().unwrap();
+        }
+        app.paused = true;
+        push(&cmd_tx, 2, "state.load", path_param);
+        push(&cmd_tx, 3, "reverse_step", json!({}));
+        app.drain_control();
+        std::fs::remove_file(&path).ok();
+        assert!(reply_to(&reply_rx, 2)["result"].is_object());
+        assert_eq!(
+            reply_to(&reply_rx, 3)["error"]["code"],
+            crate::control::proto::HISTORY_EXHAUSTED,
+            "a reverse step after a load must not land on the old timeline"
+        );
+        assert_eq!(
+            app.emu
+                .time_travel_ring()
+                .map(|ring| ring.interval_frames()),
+            Some(1),
+            "the rewind ring keeps its own interval"
+        );
+    }
+
+    #[test]
+    fn the_last_holder_leaving_releases_the_ring_a_client_armed() {
+        // The client arms the ring, the debugger opens and keeps it past
+        // the client's disconnect, and closing the debugger releases it.
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 1, "reverse_anchor", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 1)["id"], 1);
+        app.open_debugger();
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert!(app.emu.time_travel_enabled(), "the debugger still holds it");
+        app.close_tool_panel(super::super::ToolPanelKind::Debugger);
+        assert!(
+            !app.emu.time_travel_enabled(),
+            "with its last holder gone the ring is released"
+        );
+        assert!(!app.emu.machine.ui_pc_history_enabled());
+
+        // Across a machine swap: the holders carry over to the new
+        // machine, and the last of them leaving still releases it.
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        push(&cmd_tx, 2, "pc_history", Value::Null);
+        app.drain_control();
+        assert_eq!(reply_to(&reply_rx, 2)["id"], 2);
+        app.open_debugger();
+        let raw = crate::config::RawConfig::default();
+        let cfg = crate::config::Config::try_from(raw.clone()).expect("default config");
+        let emu = super::test_emulator(
+            Box::new(crate::audio::NullSink),
+            crate::config::CpuModel::M68000,
+            &[],
+        );
+        app.run_machine(emu, &cfg, raw);
+        assert!(app.emu.time_travel_enabled());
+        assert!(app.emu.machine.ui_pc_history_enabled());
+        app.close_tool_panel(super::super::ToolPanelKind::Debugger);
+        assert!(app.emu.time_travel_enabled(), "the client still holds it");
+        cmd_tx.send(CtlMsg::Disconnected).unwrap();
+        app.drain_control();
+        assert!(!app.emu.time_travel_enabled());
+        assert!(!app.emu.machine.ui_pc_history_enabled());
+    }
+
+    #[test]
+    fn a_refused_break_add_arms_nothing() {
+        let (mut app, cmd_tx, reply_rx) = attached_app();
+        cmd_tx.send(CtlMsg::Connected).unwrap();
+        let target = app.emu.machine.pc().wrapping_add(8) & 0x00FF_FFFF;
+        app.emu.machine.ui_set_breakpoint(target, None, 0);
+        push(
+            &cmd_tx,
+            1,
+            "break.add",
+            json!({"kind": "pc", "addr": target}),
+        );
+        app.drain_control();
+        assert_eq!(
+            reply_to(&reply_rx, 1)["error"]["code"],
+            crate::control::proto::INVALID_PARAMS,
+            "the point is already set"
+        );
+        assert!(!app.emu.time_travel_enabled());
+        assert!(!app.emu.machine.ui_pc_history_enabled());
     }
 
     #[test]
@@ -10612,7 +12910,7 @@ fn clip_ring_captures_presented_frames_and_saves_a_gif() {
     );
     assert!(ring.bytes() > 0);
 
-    let written = app.save_clip_gif_to(&path).expect("clip written");
+    let written = app.save_clip_to(&path).expect("clip written");
     assert_eq!(written as usize, ring.frame_count());
     let bytes = std::fs::read(&path).expect("clip file exists");
     std::fs::remove_file(&path).ok();
@@ -10630,9 +12928,29 @@ fn clip_ring_captures_presented_frames_and_saves_a_gif() {
     assert_eq!(usize::from(frame.height), crate::video::capture_height());
     assert!(frame.palette.is_some(), "frames carry their own palette");
 
+    // The same ring saved to a .png path is an APNG of the same canvas.
+    let apng_path = path.with_extension("png");
+    let written_apng = app.save_clip_to(&apng_path).expect("APNG clip written");
+    assert!(
+        (1..=written).contains(&written_apng),
+        "{written_apng} frames"
+    );
+    let bytes = std::fs::read(&apng_path).expect("APNG clip file exists");
+    std::fs::remove_file(&apng_path).ok();
+    let reader = png::Decoder::new(std::io::Cursor::new(&bytes[..]))
+        .read_info()
+        .expect("APNG parses");
+    let info = reader.info();
+    assert_eq!(
+        info.animation_control().expect("animated").num_frames,
+        written_apng
+    );
+    assert_eq!(info.width as usize, crate::video::FB_WIDTH);
+    assert_eq!(info.height as usize, crate::video::capture_height());
+
     // Without a ring there is nothing to save.
     let bare = test_app();
-    assert!(bare.save_clip_gif_to(&path).is_err());
+    assert!(bare.save_clip_to(&path).is_err());
 }
 
 /// A clip slot reached while `present_fb` still holds the picture the
@@ -10731,11 +13049,74 @@ fn windowless_run_writes_a_gif_clip_deterministically() {
     while let Some(frame) = decoder.read_next_frame().expect("clip frame parses") {
         frames += 1;
         total_delay += u32::from(frame.delay);
+        assert!(
+            frame.delay >= 2,
+            "a {} cs frame plays at 10 cs",
+            frame.delay
+        );
     }
     // 0.2 s at the automatic rate (25 fps PAL, 30 fps NTSC) is five or
-    // six frames whose delays add up to the window: 20 cs.
-    assert!((5..=7).contains(&frames), "{frames} frames");
+    // six frames whose delays add up to the window: 20 cs. The test
+    // machine presents its first frames unevenly, and a frame taken one
+    // centisecond before the next is dropped, so one may be missing.
+    assert!((4..=7).contains(&frames), "{frames} frames");
     assert!((19..=21).contains(&total_delay), "{total_delay} cs");
+}
+
+/// `--gif-after` to a `.png` path writes an APNG through the same loop:
+/// deterministic, one screenshot-shaped canvas, and frame delays that
+/// add up to the window to the millisecond.
+#[test]
+fn windowless_run_writes_an_apng_clip_for_a_png_path() {
+    let run = |name: &str| -> Vec<u8> {
+        let path = temp_capture_path(name);
+        let mut app = test_app();
+        app.pending_gif_captures = vec![super::GifCaptureSpec {
+            start_secs: 0.05,
+            seconds: 0.2,
+            path: path.clone(),
+        }];
+        app.run_headless().expect("windowless APNG capture run");
+        let bytes = std::fs::read(&path).expect("clip written");
+        std::fs::remove_file(&path).ok();
+        bytes
+    };
+    let first = run("clip-a.png");
+    let second = run("clip-b.png");
+    assert_eq!(
+        first, second,
+        "the same run must produce a byte-identical clip"
+    );
+
+    let decoder = png::Decoder::new(std::io::Cursor::new(&first[..]));
+    let mut reader = decoder.read_info().expect("APNG parses");
+    assert_eq!(reader.info().width as usize, crate::video::FB_WIDTH);
+    assert_eq!(
+        reader.info().height as usize,
+        crate::video::capture_height()
+    );
+    let frames = reader
+        .info()
+        .animation_control()
+        .expect("acTL present")
+        .num_frames;
+    assert!((1..=7).contains(&frames), "{frames} frames");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("frame size")];
+    let mut total_ms = 0.0;
+    for _ in 0..frames {
+        reader.next_frame(&mut buf).expect("APNG frame parses");
+        let fctl = reader.info().frame_control().expect("fcTL present");
+        let ms = f64::from(fctl.delay_num) * 1000.0 / f64::from(fctl.delay_den);
+        assert!(ms > 10.0, "a {ms} ms frame plays at 100 ms");
+        total_ms += ms;
+    }
+    // Delays are whole milliseconds rounded cumulatively from the first
+    // frame, so they add up to the 200 ms window within a millisecond of
+    // where the first captured frame fell.
+    assert!(
+        (180.0..=201.0).contains(&total_ms),
+        "{total_ms} ms for a 200 ms window"
+    );
 }
 
 /// Scheduled captures of different kinds share one run: a clip that
@@ -11623,10 +14004,10 @@ fn canvas_content_rect_folds_a_programmable_glass_onto_the_canvas() {
 
 /// Autocrop presents a programmable (multisync) scan's content the way
 /// it presents a standard one's: the display source is the content
-/// rect on the canvas, at the uniform pixel shape (a programmable
-/// scan's rows are not woven pairs for the per-axis fit to step by
-/// half a row), and the same suspensions -- a bezel, RTG scanout --
-/// still apply.
+/// rect on the canvas, at the uniform pixel shape under integer scaling
+/// (a programmable scan's rows are not woven pairs for the per-axis fit
+/// to step by half a row) and at the 4:3 glass's under a smooth fit,
+/// and the same suspensions -- a bezel, RTG scanout -- still apply.
 #[test]
 fn display_canvas_src_crops_a_programmable_scan() {
     use crate::video::bitplane::ContentRect;
@@ -11652,28 +14033,390 @@ fn display_canvas_src_crops_a_programmable_scan() {
     )
     .unwrap();
 
-    let src = app
-        .display_canvas_src_for(false, true)
-        .expect("autocrop crops the programmable scan");
-    assert_eq!(src.rect, expected);
-    assert_eq!(src.par, (1, 1));
-
     // Per-axis integer scaling keeps the uniform multiple on a
     // programmable scan, cropped or not.
-    let per_axis = app.display_canvas_src_for(true, true).unwrap();
-    assert_eq!(per_axis, src);
+    let per_axis = app
+        .display_canvas_src_for(true, true)
+        .expect("autocrop crops the programmable scan");
+    assert_eq!(per_axis.rect, expected);
+    assert_eq!(per_axis.par, (1, 1));
     let uncropped = app.display_canvas_src_for(true, false).unwrap();
     assert_eq!(uncropped.rect, (0, 0, FB_WIDTH, present_height()));
     assert_eq!(uncropped.par, (1, 1));
 
-    // Both modes off: the classic layout.
-    assert_eq!(app.display_canvas_src_for(false, false), None);
-    // A standard scan under per-axis scaling asks for the glass shape.
+    // A smooth fit keeps the scan's whole canvas on the 4:3 glass, as the
+    // tv canvas showed it: the square canvas's rows squeezed onto the
+    // glass's, cropped or not.
+    let glass = (
+        present_height() as u32,
+        crate::video::PRESENT_HEIGHT_TV as u32,
+    );
+    let smooth = app.display_canvas_src_for(false, true).unwrap();
+    assert_eq!(smooth.rect, expected);
+    assert_eq!(smooth.par, glass);
+    let whole = app.display_canvas_src_for(false, false).unwrap();
+    assert_eq!(whole.rect, (0, 0, FB_WIDTH, present_height()));
+    assert_eq!(whole.par, glass);
+    // A standard scan asks for the glass shape under either scaling.
     app.present_programmable = false;
     app.present_rows = crate::video::deinterlace::OUT_HEIGHT;
     app.present_tv_aperture_rows = Some(TV_PAL_PRESENT_HEIGHT);
-    let standard = app.display_canvas_src_for(true, false).unwrap();
-    assert_ne!(standard.par, (1, 1));
+    for integer in [false, true] {
+        let standard = app.display_canvas_src_for(integer, false).unwrap();
+        assert_eq!(
+            standard.par,
+            super::glass_par(app.overscan, app.present_tv_aperture_rows, app.present_rows)
+        );
+        assert_ne!(standard.par, (1, 1));
+    }
+}
+
+/// A smooth fit of the tv aspect sizes the window from the 4:3 picture,
+/// not from the square canvas behind it: at the canvas size the picture
+/// fills the window above the chrome with no letterbox and the chrome
+/// band keeps its own rows. An RTG frame, which shows no sub-rect, draws
+/// the whole display region onto the same rect rather than letterboxing
+/// the taller texture whole.
+#[test]
+fn a_smooth_tv_window_fills_the_glass_from_the_square_canvas() {
+    use super::scaler::ScaleFilter::SharpBilinear;
+    use crate::video::{PRESENT_HEIGHT_SQUARE, PRESENT_HEIGHT_TV};
+    assert_eq!(present_height(), PRESENT_HEIGHT_SQUARE);
+    assert_eq!(crate::video::display_height(), PRESENT_HEIGHT_TV);
+    let chrome = super::window_present_height() - PRESENT_HEIGHT_SQUARE;
+    assert_eq!(super::window_canvas_height(), PRESENT_HEIGHT_TV + chrome);
+    let app = test_app();
+    let src = app
+        .display_canvas_src_for(false, false)
+        .expect("the tv aspect draws the glass");
+    for multiple in [1u32, 2] {
+        let width = FB_WIDTH as u32 * multiple;
+        let surface = (width, super::window_canvas_height() as u32 * multiple);
+        let glass = (0, 0, width, PRESENT_HEIGHT_TV as u32 * multiple);
+        let picture = super::surface_present_layout(surface, 1.0, false, Some(src), None);
+        let rtg = super::surface_present_layout(surface, 1.0, false, None, None);
+        assert_eq!(picture.display_dst, glass);
+        assert_eq!(picture.filter, SharpBilinear);
+        assert_eq!(rtg.display_dst, glass);
+        assert_eq!(rtg.src_canvas, (0, 0, FB_WIDTH, PRESENT_HEIGHT_SQUARE));
+        let band = (chrome > 0).then_some((
+            0,
+            PRESENT_HEIGHT_TV as u32 * multiple,
+            width,
+            chrome as u32 * multiple,
+        ));
+        assert_eq!(picture.chrome_dst, band);
+        assert_eq!(rtg.chrome_dst, band);
+    }
+}
+
+/// In a window taller than the 4:3 picture, a smooth fit of the tv aspect
+/// without autocrop keeps the classic letterbox: picture and chrome
+/// centred together, the status bar directly under the picture -- for the
+/// full canvas, the TV aperture and an RTG frame alike. A rect of another
+/// shape (an autocrop crop) fits the space above the bottom-anchored band.
+#[test]
+fn a_tall_smooth_tv_window_keeps_the_bar_under_the_picture() {
+    use super::present::{aperture_canvas_rect, glass_par, DisplaySrc};
+    use crate::config::Overscan;
+    use crate::video::present_common::TV_NTSC_PRESENT_HEIGHT;
+    use crate::video::PRESENT_HEIGHT_TV;
+    let chrome = super::window_canvas_height() - PRESENT_HEIGHT_TV;
+    assert!(chrome > 0, "the status bar is shown by default");
+    let surface = (FB_WIDTH as u32, 1000u32);
+    let top = (1000 - super::window_canvas_height() as u32) / 2;
+    let glass = (0, top, FB_WIDTH as u32, PRESENT_HEIGHT_TV as u32);
+    let bar = Some((
+        0,
+        top + PRESENT_HEIGHT_TV as u32,
+        FB_WIDTH as u32,
+        chrome as u32,
+    ));
+    let full = DisplaySrc {
+        rect: (0, 0, FB_WIDTH, present_height()),
+        par: glass_par(Overscan::Full, None, present_height()),
+        horizontal_repeat: 1,
+        native_pitch: None,
+    };
+    let ntsc = DisplaySrc {
+        rect: aperture_canvas_rect(TV_NTSC_PRESENT_HEIGHT),
+        par: glass_par(Overscan::Tv, Some(TV_NTSC_PRESENT_HEIGHT), present_height()),
+        horizontal_repeat: 1,
+        native_pitch: None,
+    };
+    for src in [Some(full), Some(ntsc), None] {
+        let layout = super::surface_present_layout(surface, 1.0, false, src, None);
+        assert_eq!(layout.display_dst, glass, "{src:?}");
+        assert_eq!(layout.chrome_dst, bar, "{src:?}");
+    }
+    // A 640x512 crop of the same canvas fits the space above the band.
+    let crop = DisplaySrc {
+        rect: (38, 29, 640, 512),
+        ..full
+    };
+    let layout = super::surface_present_layout(surface, 1.0, false, Some(crop), None);
+    assert_eq!(
+        layout.chrome_dst,
+        Some((0, 1000 - chrome as u32, FB_WIDTH as u32, chrome as u32))
+    );
+}
+
+/// A DblNTSC-like 35 ns frame's native glass at the window canvas's
+/// rows: 784 native columns (392 hi-res) by 480 rows, of which 400
+/// were captured.
+fn native_dblntsc_glass() -> super::NativeGlassFrame {
+    use crate::video::present_common::FieldPlacement;
+    let geometry = crate::video::FrameGeometry {
+        programmable: true,
+        visible_start_vpos: 20,
+        visible_lines: 400,
+        line_cck: 130,
+        frame_lines: 525,
+        lace: false,
+    };
+    let placement = FieldPlacement::for_field(
+        geometry,
+        2,
+        480,
+        Some((8, 392)),
+        Some((40, 480)),
+        geometry.visible_start_vpos,
+        0,
+    )
+    .native_glass(present_height(), false)
+    .expect("the glass fits the canvas");
+    super::NativeGlassFrame {
+        rows: present_height(),
+        width: 2 * FB_WIDTH,
+        placement,
+        content_rect: None,
+    }
+}
+
+/// Under integer scaling a programmable scan's natively placed glass is
+/// the display source: its rect on the canvas at the pixel shape that
+/// has it fill 4:3, fitted in native pixels, so every 35 ns column and
+/// every line lands on a whole block of surface pixels. Smooth scaling,
+/// a bezel, RTG scanout or an open overlay bring back the resampled
+/// glass.
+#[test]
+fn display_canvas_src_draws_the_native_glass_under_integer_scaling() {
+    use crate::video::bitplane::ContentRect;
+    let mut app = test_app();
+    let native = native_dblntsc_glass();
+    app.present_programmable = true;
+    app.present_rows = 480;
+    app.present_width = 2 * FB_WIDTH;
+    app.present_native = Some(native);
+
+    assert_eq!(app.native_display_for(true), Some(native));
+    assert_eq!(app.native_display_for(false), None);
+    let src = app.native_canvas_src(native, false);
+    let top = (present_height() - 480) / 2;
+    assert_eq!(src.rect, (162, top, 392, 480));
+    assert_eq!(src.native_pitch, Some(2));
+    // 784 x 480 native pixels filling the aspect's own picture shape.
+    let (glass_w, glass_h) = (FB_WIDTH, crate::video::capture_height());
+    assert_eq!(
+        u64::from(src.par.0) * (glass_h * 784) as u64,
+        u64::from(src.par.1) * (glass_w * 480) as u64
+    );
+    let layout = super::display_src_layout((1920, 1050), true, src, None);
+    let (columns, rows) = layout.factors.expect("a whole-number fit");
+    assert_eq!((columns % 2, rows % 2), (0, 0), "{layout:?}");
+    assert_eq!(layout.display_dst.2 as usize, 784 * columns / 2);
+    assert_eq!(layout.display_dst.3 as usize, 480 * rows / 2);
+    assert_eq!(layout.filter, super::scaler::ScaleFilter::Nearest);
+
+    // Autocrop shows the native content envelope, one to one.
+    app.native_content_rect = Some(ContentRect {
+        x0: 324 + 64,
+        x1: 324 + 64 + 640,
+        y0: top + 80,
+        y1: top + 480,
+    });
+    let cropped = app.native_canvas_src(native, true);
+    assert_eq!(cropped.rect, (162 + 32, top + 80, 320, 400));
+
+    // A bezel frames the resampled glass instead; so does RTG scanout,
+    // and an open overlay draws over a square-pixel canvas.
+    app.bezel = crate::config::BezelStyle::Model1084;
+    assert_eq!(app.native_display_for(true), None);
+    assert_eq!(app.native_glass_rows_for(true), None);
+    app.bezel = crate::config::BezelStyle::None;
+    app.drop_hover = true;
+    assert_eq!(app.native_display_for(true), None);
+    app.drop_hover = false;
+    app.rtg_present_dims = Some((640, 480));
+    assert_eq!(app.native_display_for(true), None);
+
+    // A frame painted straight into the main deinterlacer (the
+    // powered-off test screen) replaces the glass rather than sitting
+    // under it.
+    app.rtg_present_dims = None;
+    assert_eq!(app.native_display_for(true), Some(native));
+    super::paint_test_screen(&mut app.fb);
+    app.deinterlacer.push_field(
+        &app.fb,
+        crate::video::FB_HEIGHT,
+        FB_WIDTH,
+        false,
+        true,
+        true,
+    );
+    app.refresh_present_from_deinterlacer();
+    assert_eq!(app.native_display_for(true), None);
+}
+
+/// End to end through the render worker on a DblNTSC frame (a 130-cck
+/// super-hires line whose horizontal blank encloses the programmed
+/// sync): asked for the native glass, the worker builds it from the
+/// rendered field one to one -- the unblanked span's 784 native columns
+/// centred on the 35 ns canvas, black around them -- and the
+/// presentation buffer captures keep is byte for byte what it is
+/// without the request.
+#[test]
+fn render_worker_builds_the_native_glass_beside_an_unchanged_presentation() {
+    use crate::chipset::agnus::{
+        AgnusRevision, BEAMCON0_BLANKEN, BEAMCON0_VARBEAMEN, BEAMCON0_VARHSYEN,
+    };
+    use crate::chipset::denise::DeniseRevision;
+    use crate::video::bitplane::RenderInput;
+    let mut app = test_app();
+    {
+        let bus = app.emu.bus_mut();
+        bus.set_chipset_revisions(AgnusRevision::AgaAlice, DeniseRevision::AgaLisa);
+        bus.agnus.write_htotal(0x81);
+        bus.agnus.write_vtotal(0x1DD);
+        bus.agnus.write_hsstrt(0x0B);
+        bus.agnus.write_hsstop(0x15);
+        bus.agnus.write_hbstrt(0x01);
+        bus.agnus.write_hbstop(0x21);
+        bus.agnus
+            .write_beamcon0(BEAMCON0_VARBEAMEN | BEAMCON0_BLANKEN | BEAMCON0_VARHSYEN);
+        // ECSENA | SHRES, and EXTBLKEN so the blank shows.
+        bus.denise.bplcon0 = 0x0041;
+        bus.denise.bplcon3 = 0x0001;
+        bus.denise.palette.write_ocs(0, 0x0F80);
+    }
+    app.emu.step_video_frame().unwrap();
+    app.emu.step_video_frame().unwrap();
+    assert!(app.emu.bus().frame_geometry().programmable);
+    assert_eq!(app.emu.bus().frame_canvas_scale(), 2);
+
+    let width = 2 * FB_WIDTH;
+    let canvas_rows = crate::video::PRESENT_HEIGHT_SQUARE;
+    let render = |native_rows: Option<usize>| {
+        let job = super::RenderJob {
+            generation: 0,
+            input: RenderInput::from_bus(app.emu.bus()),
+            h_shift: 0,
+            overscan: Overscan::Tv,
+            deinterlace: true,
+            phosphor: 0.0,
+            native_rows,
+            presentation_fb: Vec::new(),
+            native_fb: Vec::new(),
+        };
+        let mut fb = vec![0u32; crate::video::MAX_CANVAS_PIXELS];
+        super::render_job_to_presentation(
+            job,
+            &mut fb,
+            &mut crate::video::deinterlace::Deinterlacer::new(),
+            &mut super::NativeGlassBuilder::default(),
+            &mut super::RepeatedPresentationCache::default(),
+        )
+    };
+    let plain = render(None);
+    let native = render(Some(canvas_rows));
+    assert_eq!(plain.native, None);
+    assert_eq!(
+        (native.present_rows, native.present_width, native.placement),
+        (plain.present_rows, plain.present_width, plain.placement)
+    );
+    let active = plain.present_rows * plain.present_width;
+    assert_eq!(
+        native.presentation_fb[..active],
+        plain.presentation_fb[..active]
+    );
+
+    // The field the glass came from, rendered straight.
+    let mut field = vec![0u32; crate::video::MAX_CANVAS_PIXELS];
+    crate::video::bitplane::render_from_input(&RenderInput::from_bus(app.emu.bus()), &mut field);
+    let frame = native.native.expect("a DblNTSC glass fits the canvas");
+    assert_eq!((frame.rows, frame.width), (canvas_rows, width));
+    let (x, y, w, h) = frame.placement.native_glass_rect(canvas_rows).unwrap();
+    // The unblanked span: 392 hi-res columns from x = 8, natively.
+    assert_eq!((x, w), ((width - 784) / 2, 784));
+    let field_rows = app.emu.bus().frame_geometry().visible_lines;
+    assert_eq!((y, h), ((canvas_rows - field_rows) / 2, field_rows));
+    let black = rgba(0, 0, 0);
+    let middle = &native.native_fb[(y + h / 2) * width..(y + h / 2 + 1) * width];
+    assert!(
+        middle[x..x + w].iter().all(|&px| px != black),
+        "the glass shows the unblanked border colour to its edges"
+    );
+    for row in 0..canvas_rows {
+        let out = &native.native_fb[row * width..(row + 1) * width];
+        if (y..y + h).contains(&row) {
+            let src = &field[(row - y) * width..(row - y + 1) * width];
+            assert_eq!(out[x..x + w], src[16..16 + 784], "row {row}");
+            assert!(out[..x].iter().chain(&out[x + w..]).all(|&px| px == black));
+        } else {
+            assert!(out.iter().all(|&px| px == black), "row {row}");
+        }
+    }
+}
+
+/// The texture factor of a natively drawn 35 ns glass is kept even, so
+/// the present copy gives each native column whole texels; a classic
+/// canvas's factor is left alone.
+#[test]
+fn texture_scale_stays_a_whole_multiple_of_the_native_glass_pitch() {
+    let plan = |texture_scale| super::PresentPlan {
+        texture_scale,
+        multiple: Some(texture_scale),
+    };
+    for (scale, aligned) in [(1, 2), (2, 2), (3, 4), (4, 4)] {
+        assert_eq!(
+            super::align_texture_scale(plan(scale), 2).texture_scale,
+            aligned
+        );
+        assert_eq!(super::align_texture_scale(plan(scale), 1), plan(scale));
+    }
+    // hidpi_texture off still holds a 35 ns glass's columns.
+    let capped = cap_texture_scale(plan(3), false);
+    assert_eq!(super::align_texture_scale(capped, 2).texture_scale, 2);
+}
+
+/// The present copy replicates a native glass buffer exactly at an even
+/// texture factor: one texel column per 35 ns column at 2x and two at 4x,
+/// and `texture_scale` texel rows per canvas row, so the nearest draw at
+/// whole surface pixels per native pixel shows every one of them.
+#[test]
+fn present_copy_replicates_a_native_glass_exactly_at_even_texture_scales() {
+    let rows = present_height();
+    let width = 2 * FB_WIDTH;
+    let src: Vec<u32> = (0..width * rows)
+        .map(|i| 0xFF00_0000 | (((i / width) as u32) << 12) | (i % width) as u32)
+        .collect();
+    for scale in [2, 4] {
+        let mut frame = vec![0u8; texture_width(scale) * texture_height(scale) * 4];
+        copy_present_frame(&src, rows, width, &mut frame, scale, rows);
+        let stride = texture_width(scale);
+        let per_column = stride / width;
+        for ty in 0..rows * scale {
+            for tx in 0..stride {
+                let at = (ty * stride + tx) * 4;
+                let px = u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
+                assert_eq!(
+                    px,
+                    src[(ty / scale) * width + tx / per_column],
+                    "scale {scale} texel ({tx}, {ty})"
+                );
+            }
+        }
+    }
 }
 
 /// The autocrop latch grows immediately (content must never be cut),
@@ -11729,6 +14472,7 @@ fn display_src_layout_refits_the_multiple_against_the_rect() {
         rect,
         par: (1, 1),
         horizontal_repeat: 1,
+        native_pitch: None,
     };
     let game = (38, 69, 640, 400);
     // A 200-line lo-res game (400 woven rows, 640 canvas px wide) on a
@@ -12037,6 +14781,7 @@ fn per_axis_layout_draws_the_rect_at_its_factors() {
         rect: (38, 71, 640, 400),
         par: ntsc,
         horizontal_repeat: 1,
+        native_pitch: None,
     };
     let layout = super::display_src_layout((1920, 1036), true, src, None);
     assert_eq!(layout.factors, Some((2, 5)));
@@ -14544,6 +17289,48 @@ mod gdb_and_control {
     }
 
     #[test]
+    fn the_reverse_ring_stays_while_a_gdb_session_holds_it() {
+        // The control client arms the ring first; the GDB session joins
+        // it as it is (same ring, same history) and keeps it past the
+        // control client's disconnect.
+        let mut d = attached(false);
+        d.ctl_tx.send(CtlMsg::Connected).unwrap();
+        push(&d.ctl_tx, 1, "reverse_anchor", Value::Null);
+        drain(&mut d.app);
+        let shape = |app: &App| {
+            app.emu
+                .time_travel_ring()
+                .map(|ring| (ring.interval_frames(), ring.len(), ring.oldest_pos()))
+        };
+        let armed = shape(&d.app);
+        assert!(armed.is_some());
+        d.gdb_tx.send(GdbMsg::Connected).unwrap();
+        drain(&mut d.app);
+        assert_eq!(shape(&d.app), armed, "attaching does not replace the ring");
+        d.ctl_tx.send(CtlMsg::Disconnected).unwrap();
+        drain(&mut d.app);
+        assert!(
+            d.app.emu.time_travel_enabled(),
+            "the GDB session's hold outlives the control client"
+        );
+
+        // Switching rewind on and off does not take it from the session.
+        d.app.toggle_rewind();
+        d.app.toggle_rewind();
+        assert!(!d.app.rewind_armed);
+        assert!(d.app.emu.time_travel_enabled());
+
+        // A `D` detach ends the session with its socket still open, and
+        // with it the last hold on the ring.
+        packet(&d.gdb_tx, "D");
+        drain(&mut d.app);
+        assert!(
+            !d.app.emu.time_travel_enabled(),
+            "a detached session no longer holds the ring"
+        );
+    }
+
+    #[test]
     fn a_breakpoint_answers_both_pending_clients_and_keeps_the_panel_closed() {
         let mut d = attached(true);
         assert!(d.app.paused, "attaching gdb stops the target");
@@ -15641,7 +18428,7 @@ fn multitap_keyboard_takeover_keeps_guest_key_releases_balanced() {
         app.emu.bus_mut().input.set_port_device(port, D::Joystick);
     }
     app.apply_host_gamepads([Some(PadState::default()); 4]);
-    let raw = host_to_amiga_rawkey(KeyCode::ArrowLeft).unwrap();
+    let raw = positional_rawkey(KeyCode::ArrowLeft).unwrap();
     assert!(!app.handle_keyboard_joystick_key(KeyCode::ArrowLeft, true));
     app.handle_amiga_key_event(raw, true);
     app.apply_host_gamepads([None; 4]);

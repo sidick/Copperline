@@ -5,73 +5,22 @@ crates.io library, so the root package remains marked `publish = false`.
 
 ## Branches
 
-Copperline has two long-lived branches:
+`main` is the only long-lived branch. It is the default branch, every pull
+request targets it, and every release is tagged on it.
 
-- `main` is the default branch and the development line. New features, and
-  anything that breaks compatibility, land here for the next major release.
-  Nothing is released from `main`: when that release is ready for its first
-  beta, cut `v2` from `main` and tag the beta there.
-- `v1` is the 1.x maintenance branch, cut from `main` after 1.0.0. Fixes land
-  here, and 1.x releases are tagged from it.
+To release, follow the rest of this checklist on `main`: bump the version,
+run the checks, push the release commit, tag it, then commit the Homebrew
+update. Push the release commit to `main` before the tag: the `Browser demo`
+and `Docs site HTML` workflows publish to copperline.dev only when the
+tagged commit is already on `main`, and skip any other `v*` tag with a
+notice (the release-asset workflows still run for it). To show an earlier
+release on the site again, run those two workflows by hand (Actions tab,
+"Use workflow from") on its tag.
 
-Fixes reach `main` by merging `v1` forward, not by cherry-picking:
-
-```sh
-git checkout main
-git merge --no-ff v1
-```
-
-Merge forward after each fix lands on `v1` and after every release from it,
-so `git log main..v1` stays empty between merges and no fix is left behind.
-The exception is a fix that was made on `main` first and also affects 1.x:
-cherry-pick it onto a branch from `v1` with `git cherry-pick -x`, so the
-commit records where it came from, and open the pull request against `v1`.
-
-What may land on `v1`: bug fixes, documentation corrections, packaging fixes,
-dependency patch and security updates, and small additions that change no
-existing behaviour. What may not: anything that stops existing
-configurations, save states or scripts working the same way. That rules out
-removed or renamed configuration keys and command-line flags, changed
-defaults, save-state chunk version bumps (an additive `#[serde(default)]`
-field is fine), netplay wire protocol changes, MSRV bumps and new major or
-minor series of dependencies. Dependabot opens grouped patch updates against
-`v1`; it raises security updates against `main` only, so port those by hand
-(`cargo deny` in CI on `v1` flags the advisory).
-
-Resolving a forward merge:
-
-- `Cargo.toml` and the lockfiles: a release bump on `v1` edits the version
-  line that `main` also owns. Keep `main`'s version.
-- `crates/copperline-web/Cargo.lock`, `crates/copperline-player/Cargo.lock`
-  and `crates/copperline-libretro/Cargo.lock`: `main` deleted them when the
-  frontends joined the root workspace, which locks them in the root
-  `Cargo.lock`. A `v1` change to one shows as a modify/delete conflict; keep
-  the deletion.
-- `packaging/linux/dev.copperline.Copperline.metainfo.xml`: keep both
-  sides, so `main` lists every release.
-- `Formula/copperline.rb`: take `v1`'s while `v1` is the newest stable line.
-  The tap serves the formula from the default branch, so the forward merge is
-  what moves `brew upgrade` users to a 1.x release. `brew install --HEAD`
-  builds `main`.
-- Golden renders (`timing-test/golden/`, `tests/golden/`): when both sides
-  changed one, re-bless on the merge result rather than picking a side (see
-  `timing-test/README.md`).
-
-To release from `v1`, follow the rest of this checklist on `v1`: bump the
-version, run the checks, push the branch, tag, then commit the Homebrew
-update there and merge forward. Push the release commit to `v1` before the
-tag: the `Browser demo` and `Docs site HTML` workflows publish to
-copperline.dev only when the tagged commit is already on a `vN` release
-branch, and skip any other `v*` tag with a notice (the release-asset
-workflows still run for it). Once two release branches are live, such as
-`v1` alongside a `v2` beta, the site shows whichever of their tags was pushed
-last; to switch it back, run those two workflows by hand (Actions tab, "Use
-workflow from") on the tag the site should show.
-
-The push-triggered workflows run on both branches, and pull requests are
-checked whichever branch they target. Those workflows save Rust build caches
-only on `main`; on `v1` they restore the default branch's. The CPU
-conformance workflow follows the same cache policy for PR and scheduled runs.
+The push-triggered workflows run on `main`, and pull requests are checked
+before they merge. Those workflows save Rust build caches only on `main`.
+The CPU conformance workflow follows the same cache policy for PR and
+scheduled runs.
 
 ## Changelog and manual compatibility
 
@@ -87,8 +36,7 @@ Review `docs/guide/troubleshooting.md` when a compatibility rule or hardware
 limit changes. The HTML banner and sidebar footer, and the PDF opening page,
 are generated from the checked-out package version and source revision; run
 `python3 tools/prepare-docs.py` before building HTML (the PDF helper does this
-automatically). After a forward merge, regenerate from the destination branch
-rather than keeping the maintenance branch's generated version text.
+automatically).
 
 The published `/docs` site describes the last published build, which may be a
 different series from an installed executable. Keep the version identity in
@@ -117,22 +65,35 @@ readers of an older version have a matching manual.
      `assets/fmv/README.md`)
    - `assets/services/services_rom.bin`, the guest-side host-filesystem
      handler built from `guest/services/`
+   - `assets/copperhf/copperhf_rom.bin`, the built-in `copperhf.device`
+     autoboot ROM built from `guest/copperhf/`
    - `assets/hrtmon/hrtmon.rom`, HRTMon 2.39 assembled reproducibly from
      the upstream source by `hrtmon-rom/build.sh` (GPL-2.0-or-later; see
      `assets/hrtmon/README.md` and `LICENSE`)
+   - `assets/a2091/copperline-a2091.rom`, the bundled open A2091 autoboot ROM
+     built from `a2091-rom/` (see `assets/a2091/README.md` and
+     `assets/a2091/THIRD_PARTY_NOTICES.txt`)
    - `assets/a4091/a4091_cdfs.rom`, the upstream A4091 v42.39 autoboot ROM
      (mixed redistribution notices and an exact component inventory are in
      `assets/a4091/THIRD_PARTY_NOTICES.txt`)
+   - `assets/lide/lide.rom`, `assets/lide/lide-atbus.rom`, and
+     `assets/lide/cdfs.rom`, the bundled `lide.device` and ODFileSystem ROMs
+     (see `assets/lide/README.md` and `assets/lide/THIRD_PARTY_NOTICES.txt`)
    - `assets/hostsocket/hostsocket_rom.bin` and
      `assets/hostsocket/hostsocket_plugin.wasm`, the bundled HostSocket board
      artifacts built from `guest/hostsocket/` and `crates/hostsocket-plugin/`
-   - `docs/images/*.png`; review provenance before release when these change
-   - `timing-test/*.bin` probe programs: `boot.bin`, `test.bin`,
-     `audprobe-*`, `bfprobe`, `bltprobe-*`, `bplprobe-*`, `clxprobe`,
-     `dblpal-*`, `ddfprobe-*`, `fwdprobe`, `hamprobe-*`, `probesrv`,
-     `rdprobe`, `regprobe-*`, and `sprprobe-*`; each is built from its
-     adjacent `.asm`
-   - `timing-test/golden/*.png`, the blessed golden renders for
+   - `assets/zz9k/zz9k_plugin.wasm`, the bundled `zz9k` crypto accelerator
+     WASM plugin built from `crates/zz9k-plugin/`
+   - `assets/toaster/monitor-preview.png` and
+     `assets/toaster/monitor-program.png`, the default Video Toaster monitor
+     artwork
+   - `docs/images/*.png` and `docs/images/vscode/*.png`; review provenance
+     before release when these change
+   - `fuzz/corpus/archives/*`, `tests/fuzz-regressions/archives/*`,
+     `tests/assets/whdload/TestGame.lha`, `tests/fixtures/*`, and
+     `tests/golden/copperhf/*.png` (asset-free test fixtures and goldens)
+   - `timing-test/*.bin` probe programs (each built from its adjacent `.asm`)
+     and `timing-test/golden/*.png`, the blessed golden renders for
      `tests/probe_golden.rs`
 3. Confirm local assets are still ignored:
 
@@ -145,11 +106,13 @@ readers of an older version have a matching manual.
 The root `Cargo.lock` covers the whole root workspace: the emulator and the
 browser, player, and libretro frontends that build on it by path. Any
 unlocked Cargo command at the root rewrites its `copperline` version line
-after a bump. `crates/cputest-runner` and `crates/hostsocket-plugin` are
+after a bump. `crates/cputest-runner`, `crates/hostsocket-plugin`,
+`crates/zz9k-plugin`, and `tools/bezel-preview` are
 standalone workspaces with their own committed `Cargo.lock` files, so a root
 build never refreshes them: the cputest runner independently pins the
-published `m68k` dependency, and the HostSocket workspace pins the dependency
-graph used to build the committed `assets/hostsocket/hostsocket_plugin.wasm`.
+published `m68k` dependency, and the plugin workspaces pin the dependency
+graphs used to build the committed WASM plugins (`assets/hostsocket/hostsocket_plugin.wasm`
+and `assets/zz9k/zz9k_plugin.wasm`).
 If a manifest changes without regenerating its matching lock, every
 `cargo build --locked` in that crate fails at the release tag, and tags are
 immutable so the breakage cannot be fixed after the fact (issue #219: the
@@ -163,10 +126,12 @@ them:
 cargo tree --workspace > /dev/null                       # root version bump
 (cd crates/cputest-runner && cargo update -p m68k)       # m68k requirement change
 (cd crates/hostsocket-plugin && cargo update)            # its manifest/dependencies change
+(cd crates/zz9k-plugin && cargo update)                  # its manifest/dependencies change
+(cd tools/bezel-preview && cargo update)                 # its manifest/dependencies change
 ```
 
 The `Lockfile sync` workflow (`.github/workflows/locks.yml`) runs these
-checks on every pull request, push to `main` or `v1`, and `v*` tag push, so a tag
+checks on every pull request, push to `main`, and `v*` tag push, so a tag
 cut from a commit with a stale lock turns red within about a minute --
 delete and re-cut the tag if that happens. The pre-tag check below is still
 part of the checklist so the drift never reaches the tag at all; the
@@ -190,16 +155,24 @@ Confirm every lockfile is in sync (fails if a version bump missed one; see
 cargo tree --workspace --locked > /dev/null
 (cd crates/cputest-runner && cargo tree --locked > /dev/null)
 (cd crates/hostsocket-plugin && cargo tree --locked > /dev/null)
+(cd crates/zz9k-plugin && cargo tree --locked > /dev/null)
+(cd tools/bezel-preview && cargo tree --locked > /dev/null)
 ```
 
 Build the documentation:
 
 ```sh
 cd docs
-myst build --html --ci --strict --check-links
+python3 ../tools/prepare-docs.py
+myst build --html --ci --strict
 python3 ../tools/build-docs-pdf.py --ci --strict
 test -s _build/exports/copperline.pdf
+myst build --html --ci --strict --check-links
 ```
+
+CI treats the last command (external link checking) as advisory, so a
+release is the point to look at its warnings: re-run it, and fix any link
+that still fails rather than one that only timed out once.
 
 On a `v*` tag the `Docs release PDF` workflow rebuilds the PDF and attaches
 `Copperline-X.Y.Z-manual.pdf` to the GitHub Release automatically (the
@@ -254,6 +227,12 @@ build one by hand on a Linux host:
 ./packaging/appimage/build-appimage.sh
 ```
 
+The AppImage's binaries are built with profile-guided optimisation; see
+[Profile-guided optimisation](#profile-guided-optimisation) below. A hand
+build needs rustc's `llvm-tools` component for it, or
+`COPPERLINE_PGO=0 ./packaging/appimage/build-appimage.sh` for a plain
+release build.
+
 ## Windows
 
 Windows distribution includes an installer and a portable ZIP per
@@ -282,6 +261,12 @@ Windows host (add
 ```pwsh
 packaging/windows/build-zip.ps1
 ```
+
+A release's packages are built with `-Pgo` as well, which makes the build
+profile-guided (see
+[Profile-guided optimisation](#profile-guided-optimisation)). It needs Git
+for Windows, a checkout with LF line endings (`core.autocrlf false`) and
+rustc's `llvm-tools` component.
 
 The installer wraps that exact ZIP payload using Inno Setup 6.3 or newer
 (preinstalled on both GitHub runner images). To build both formats locally:
@@ -416,7 +401,9 @@ The app bundle is a universal binary (the workflow builds both
 `aarch64-apple-darwin` and `x86_64-apple-darwin` and `lipo`-joins them), so one
 download runs natively on Apple Silicon and Intel. The bundled AROS ROM lives in
 `Contents/Resources/aros`, which `romsearch.rs` probes, so it runs out of the
-box. The image is ad-hoc signed (required for the arm64 slice to launch) but is
+box. A release's slices are both built with profile-guided optimisation;
+see [Profile-guided optimisation](#profile-guided-optimisation). The image is
+ad-hoc signed (required for the arm64 slice to launch) but is
 intentionally NOT Developer ID signed or notarized, so first launch trips
 Gatekeeper; the right-click-Open workaround is in the image's `README.txt`. To
 build one by hand on a macOS host:
@@ -424,6 +411,13 @@ build one by hand on a macOS host:
 ```sh
 ./packaging/macos/build-dmg.sh
 ```
+
+A hand build makes both slices plain. To match the release, build each
+slice the way the workflow's build job does
+(`tools/pgo-build.sh --target <target>` with the three `--bin` arguments;
+on Apple Silicon the x86-64 one needs Rosetta), copy each target's three
+binaries from `target/<target>/release/` to `<dir>/<target>/`, and run the
+script with `PREBUILT_DIR=<dir>`.
 
 ## Libretro cores
 
@@ -436,6 +430,71 @@ These cores are loaded manually in RetroArch; see `docs/guide/libretro.md`.
 Before announcing the release, confirm the DMG, AppImage, network helper,
 both Windows installers and ZIPs, PDF manual, and all three libretro ZIPs are
 attached, and that the browser and documentation publishing workflows have passed.
+
+## Profile-guided optimisation
+
+`tools/pgo-build.sh` builds the release binaries twice: an instrumented
+build, training runs of it (`tools/pgo-train.sh`), then the build that ships,
+optimised from the merged profile. The training boots the bundled AROS ROM,
+a set of `timing-test` probes and `guest/osbench`, all files in this
+repository, so it runs on a hosted runner with no Kickstart or disk image.
+The script runs under bash on Linux and macOS and under Git Bash on
+Windows. The measured gain, the reasoning behind the training set and the
+check that the emulated machine is unchanged are in
+`docs/internals/jit-performance.md`, "Profile-guided release builds".
+
+Which packages use it, and when:
+
+| Package | PGO | How |
+|---|---|---|
+| Linux AppImage, net helper and tools tarballs | every run of the `AppImage` workflow | `build-appimage.sh` calls `tools/pgo-build.sh`. This is the run that shows first when a change breaks the training. |
+| macOS disk image, both slices | `v*` tags and manual runs of the `macOS` workflow | The build job calls `tools/pgo-build.sh --target` for each slice. The arm64 one trains natively; the x86-64 one is cross-compiled and trains under Rosetta. Branch and pull request runs build plain. |
+| Windows installer and ZIP, both architectures | `v*` tags and manual runs of the `Windows` workflow | The build job passes `-Pgo` to `build-zip.ps1`, which runs `tools/pgo-build.sh` under Git for Windows' bash. Branch and pull request runs build plain. |
+| Libretro cores | no | The core is a shared library with no command line to train through: it would need its own instrumented build, driven by a libretro frontend. |
+| Homebrew | no | It builds on the user's machine with Homebrew's Rust, which has no `llvm-profdata`. |
+| Browser build | no | The toolchain has no profiling runtime for `wasm32-unknown-unknown`. |
+
+macOS and Windows keep plain builds for branches and pull requests because
+of what the profile-guided build costs there. On the macOS runner, which
+has 7 GB of memory, an uncached slice takes about 50 minutes and a
+profile-guided one about two and a half hours (its instrumented build
+alone took 92 minutes), and nothing a profile-guided build compiles can
+come from the build cache, since every crate is built against a profile
+that is new each run. Expect a release's macOS and Windows packages hours
+after the tag, not minutes.
+The price is that those two workflows take the profile-guided path only at
+a release. Before tagging, run each by hand on `main` (Actions
+tab, "Run workflow"; for `Windows` leave `release_tag` empty and set
+`signing` to `none`) and let it finish: that is the same build the tag
+will make, and its packages are smoke-tested the same way.
+
+What has and has not been run: the script has run end to end on Linux
+x86-64, on Apple Silicon for both macOS targets (the x86-64 one under
+Rosetta) and on an Intel Mac. On the hosted runners the Linux and macOS
+arm64 jobs have each got through the instrumented build and the training,
+and neither has yet finished a profile-guided final build: the first
+attempts ran out of memory on Linux and out of time on macOS, which the
+link limit and the longer timeout are there for. The Windows path (Git
+Bash, both architectures) was written without a Windows machine and has
+not been run at all; the first manual run of the `Windows` workflow is its
+test.
+
+Rules for changing it:
+
+- The training set stays free of anything that cannot be committed. A
+  training run that fails stops the build, so a change that breaks a probe
+  on one of the training machines shows up in the `AppImage` workflow.
+- PGO must not change what the emulated machine does. After changing the
+  script, the training set or the toolchain's major LLVM, repeat the
+  save-state comparison in `docs/internals/jit-performance.md` before a
+  release.
+- Code no training run reaches gets nothing from the profile, and is built
+  as a plain release build builds it (the profile is merged with
+  `--sparse`). When a new subsystem becomes a host-time cost for users,
+  give the training set a run that reaches it.
+- The `AROS performance gate` compares plain release builds and says nothing
+  about the profile. Re-measure with the recipe in that chapter when the
+  training set changes.
 
 ## Crate packaging
 

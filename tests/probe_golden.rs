@@ -10,7 +10,7 @@
 //! compares it pixel-for-pixel against the committed reference under
 //! `timing-test/golden/`.
 //!
-//! Exception: four probes depend on the state the ROM hands to the
+//! Exception: ten probes depend on the state the ROM hands to the
 //! bootblock. The two that render live E-clock-referenced counts
 //! (`timing-test`, `bltprobe-pace`) see the E-clock and DMA-cadence phase
 //! relative to the beam vary with boot duration, shifting the displayed
@@ -18,8 +18,14 @@
 //! E-clock-synchronised CIA accesses, and its ICR samples include CIA-A
 //! timer B, which the probe never programs and the ROM leaves running.
 //! `jit-bus-boundary` draws markers whose position against the beam also
-//! follows the handoff instant. Refreshing the bundled AROS ROM can move any
-//! of these four goldens and requires a re-bless.
+//! follows the handoff instant. Six more measure from wherever they start
+//! against the beam: `bltprobe-post` (blit polls left, against the display
+//! fetch), `posprobe-v8` (frame wraps spanned), `a500-display-boundaries`
+//! (raw beam samples), and `irqprobe-window`, `memprobe-chipmirror` and
+//! `memprobe-chipmirror-ecs` (CPU-painted stripe edges). Refreshing the
+//! bundled AROS ROM can move any of these ten goldens and requires a
+//! re-bless; timing-test/README.md ("CI golden renders") records how each
+//! move was checked.
 //!
 //! The emulator core is deterministic, so any pixel difference is a real
 //! behaviour change. When a change is intentional (a hardware-model fix that
@@ -64,12 +70,26 @@ enum Machine {
     /// Fixed-clock JIT accelerator with local fast RAM.
     Jit,
     Ocs,
+    /// The OCS A500 shape with a 68010 fitted, for probes of that
+    /// processor's own bus timing.
+    Ocs68010,
+    /// ECS Agnus (8372A) beside an OCS Denise, the late-A500 pairing.
     Ecs,
+    /// ECS Agnus beside an ECS Denise (8373), for probes of the Denise
+    /// side of ECS: BPLCON3, KILLEHB, programmable blanking.
+    EcsDenise,
     /// A1200 shape (68EC020, AGA, 2M chip) for probes of AGA-only
     /// behaviour (FMODE wide fetches, extended BPLCON1 scroll).
     Aga,
     /// A1200 profile exercising NTSC field geometry.
     AgaNtsc,
+    /// A1200 profile with the motherboard peripherals and PAL timing: the
+    /// Gayle address decode and the Alice blitter final D write.
+    A1200,
+    A4000,
+    A4000Buster,
+    /// A3000 profile: ECS, 68030, Fat Gary with the A3000's ROM jumpers.
+    A3000,
 }
 
 /// One golden-render probe: name, main-program binary, emulated seconds
@@ -157,28 +177,63 @@ fn build_adf(boot: &[u8], program: &[u8]) -> Vec<u8> {
 // Windows temp path's backslashes are not parsed as escape sequences.
 fn probe_config(adf: &Path, machine: Machine) -> String {
     let chipset = match machine {
-        Machine::Jit => "revision = \"ECS\"\n",
-        Machine::Ocs => "revision = \"OCS\"\n",
+        Machine::Jit | Machine::A3000 => "revision = \"ECS\"\n",
+        Machine::Ocs | Machine::Ocs68010 => "revision = \"OCS\"\n",
         Machine::Ecs => "revision = \"ECS\"\nagnus = \"8372A\"\ndenise = \"OCS\"\n",
-        Machine::Aga | Machine::AgaNtsc => "revision = \"AGA\"\n",
+        Machine::EcsDenise => "revision = \"ECS\"\nagnus = \"8372A\"\ndenise = \"ECS\"\n",
+        Machine::Aga
+        | Machine::AgaNtsc
+        | Machine::A1200
+        | Machine::A4000
+        | Machine::A4000Buster => "revision = \"AGA\"\n",
     };
     let (cpu, memory) = match machine {
+        Machine::A4000 | Machine::A4000Buster => ("68040", "chip = \"2M\"\n"),
+        Machine::A3000 => ("68030", "chip = \"2M\"\n"),
         Machine::Jit => ("68040", "chip = \"2M\"\nfast = \"8M\"\n"),
-        Machine::Ocs | Machine::Ecs => ("68000", "chip = \"512K\"\nslow = \"512K\"\n"),
-        Machine::Aga | Machine::AgaNtsc => ("68EC020", "chip = \"2M\"\n"),
+        Machine::Ocs | Machine::Ecs | Machine::EcsDenise => {
+            ("68000", "chip = \"512K\"\nslow = \"512K\"\n")
+        }
+        Machine::Ocs68010 => ("68010", "chip = \"512K\"\nslow = \"512K\"\n"),
+        Machine::Aga | Machine::AgaNtsc | Machine::A1200 => ("68EC020", "chip = \"2M\"\n"),
     };
     let acceleration = if matches!(machine, Machine::Jit) {
         "jit = true\nclock_mhz = 25\n"
     } else {
         ""
     };
-    let (profile, video) = if matches!(machine, Machine::AgaNtsc) {
+    let (profile, video) = if matches!(
+        machine,
+        Machine::A4000 | Machine::A4000Buster | Machine::A3000
+    ) {
+        let scsi = if matches!(machine, Machine::A4000Buster) {
+            "[scsi]\ncontroller = \"a4091\"\n"
+        } else {
+            ""
+        };
         (
-            "[machine]\nprofile = \"A1200\"\n[floppy]\ndrives = 1\n",
-            "NTSC",
+            format!(
+                "[machine]\nprofile = \"{}\"\nbattmem = '{}'\n{scsi}[rtg]\ncard = \"none\"\n",
+                if matches!(machine, Machine::A3000) {
+                    "A3000"
+                } else {
+                    "A4000"
+                },
+                adf.with_extension("nvram").display()
+            ),
+            "PAL",
+        )
+    } else if matches!(machine, Machine::AgaNtsc | Machine::A1200) {
+        (
+            "[machine]\nprofile = \"A1200\"\n[floppy]\ndrives = 1\n".to_owned(),
+            if matches!(machine, Machine::AgaNtsc) {
+                "NTSC"
+            } else {
+                "PAL"
+            },
         )
     } else {
-        ("", "PAL")
+        (String::new(), "PAL")
     };
     format!(
         "rom = \"<bundled-aros>\"\n\
@@ -309,6 +364,105 @@ fn run_probe(p: &Probe) {
     let shot_path = capture_probe(p, &work);
     let golden_path = golden_dir.join(format!("{name}.png"));
     let actual = load_png(&shot_path).expect("load capture");
+    // The pass/fail probes paint one success colour; the cycle probes draw
+    // their measurements instead.
+    let pass_fail = matches!(p.machine, Machine::A4000 | Machine::A4000Buster)
+        && !matches!(name, "ramsey-cycles" | "fatgary-romcycle");
+    if pass_fail || name == "gary-overlay" {
+        let center =
+            (actual.height as usize / 2 * actual.width as usize + actual.width as usize / 2) * 4;
+        assert_eq!(
+            &actual.data[center..center + 4],
+            &[34, 204, 68, 255],
+            "{name}: the guest must finish its checks and paint the success colour"
+        );
+    }
+    if name == "lisa-scanblank" {
+        assert_eq!((actual.width, actual.height), (1432, 313));
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * actual.width as usize + x) * 4;
+            &actual.data[offset..offset + 3]
+        };
+        // CCK $60 plus 3/8 and 5/8, at native 35 ns sample pitch.
+        for x in 378..=381 {
+            assert_eq!(
+                pixel(x, 0),
+                if (379..381).contains(&x) {
+                    [0, 0, 0]
+                } else {
+                    [0, 0, 255]
+                }
+            );
+        }
+        for row in 0..32 {
+            assert_eq!(
+                pixel(332, 81 + row),
+                if row % 4 < 2 {
+                    [255, 0, 0]
+                } else {
+                    [0, 0, 255]
+                }
+            );
+            assert_eq!(
+                pixel(460, 81 + row),
+                if row % 2 == 0 {
+                    [0, 255, 0]
+                } else {
+                    [0, 0, 255]
+                }
+            );
+        }
+    }
+    if name == "diwhigh-fine" {
+        assert_eq!((actual.width, actual.height), (1432, 313));
+        // First and last yellow column of a row, at the native 35 ns pitch.
+        let edges = |y: usize| {
+            let row = &actual.data[y * 1432 * 4..(y + 1) * 1432 * 4];
+            let lit = |x: usize| row[x * 4..x * 4 + 3] == [255, 255, 0];
+            let left = (0..1432).find(|&x| lit(x)).expect("window opens");
+            let right = (0..1432).rfind(|&x| lit(x)).expect("window closes");
+            (left, right)
+        };
+        // Row of beam line $40 + 16 * band + 8; the frame starts at line 0.
+        let band = |index: usize| edges(0x48 + 16 * index);
+        let (left, right) = band(0);
+        for fine in 0..4 {
+            // Start bits move the left edge only, stop bits the right
+            // edge only, one 35 ns column per count.
+            assert_eq!(band(fine), (left + fine, right), "start fine {fine}");
+            assert_eq!(band(4 + fine), (left, right + fine), "stop fine {fine}");
+            assert_eq!(band(8 + fine), (left + fine, right + fine), "both {fine}");
+        }
+    }
+    if name == "regprobe-longwrite" || name == "regprobe-longwrite-68010" {
+        assert_eq!((actual.width, actual.height), (716, 570));
+        // First and last bar column of a row. A colour clock is four
+        // columns at this pitch.
+        let edges = |y: usize| {
+            let row = &actual.data[y * 716 * 4..(y + 1) * 716 * 4];
+            let lit = |x: usize| row[x * 4..x * 4 + 3] != [0x11, 0x11, 0x33];
+            let left = (0..716).find(|&x| lit(x)).expect("bar starts");
+            let right = (0..716).rfind(|&x| lit(x)).expect("bar ends");
+            (left, right)
+        };
+        // Two rows per beam line and twelve lines per band, from line
+        // $50; row 0 is beam line $1C.
+        let band = |index: usize| edges(2 * (0x50 - 0x1c + 12 * index + 6));
+        let (left, right) = band(0);
+        // The first word of a long lands with the word write: by MOVE.L
+        // to d16(An) and to an absolute address, from a register and from
+        // memory, and by MOVEM.L.
+        for first_word in 1..6 {
+            assert_eq!(band(first_word), (left, right), "band {}", first_word + 1);
+        }
+        // The second word lands two colour clocks later, and the second
+        // of two word writes six.
+        assert_eq!(band(6), (left + 8, right), "second word of a long");
+        assert_eq!(band(7), (left + 24, right), "second word write");
+        // A predecrement long writes its low word first, so its high word
+        // is the one that lands two colour clocks later.
+        assert_eq!(band(8), (left + 8, right), "high word to -(An)");
+    }
     if matches!(p.machine, Machine::AgaNtsc) {
         // Require the source probe's visible 4:4:2:1 sprite staircase even
         // when blessing, so a failed boot cannot become a blank reference.
@@ -404,6 +558,70 @@ fn run_probe(p: &Probe) {
     );
 }
 
+/// Re-run the green probe's continuous DMA from a saved 68040 machine.
+/// A lost ATC entry adds table walks after restore and shifts the A4091's
+/// grant even if the screenshot still matches.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "requires --profile ci or --release")]
+fn a4000_replays_ongoing_z3_dma() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let adf = path("buster.adf");
+    let disk = build_adf(
+        include_bytes!("../timing-test/boot.bin"),
+        include_bytes!("../timing-test/buster-z3-dma.bin"),
+    );
+    fs::write(&adf, disk).unwrap();
+    let cfg = path("a4000.toml");
+    fs::write(&cfg, probe_config(&adf, Machine::A4000Buster)).unwrap();
+    let mid = path("mid.clstate");
+    for (label, resume) in [("continuous", false), ("resumed", true)] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_copperline"));
+        cmd.current_dir(repo_root())
+            .env("COPPERLINE_AROS_DIR", repo_root().join("assets/aros"))
+            .args([
+                "--factory",
+                "--noaudio",
+                "--rtc-time",
+                "2001-01-01 00:00:00",
+                "--config",
+            ])
+            .arg(&cfg);
+        if resume {
+            cmd.arg("--load-state").arg(&mid);
+        } else {
+            // The guest has verified the buffer and entered the continuous DMA loop.
+            cmd.args(["--save-state-after", "7"]).arg(&mid);
+        }
+        cmd.args(["--save-state-after", "8"])
+            .arg(path(&format!("{label}.clstate")))
+            .args(["--screenshot-after", "8"])
+            .arg(path(&format!("{label}.png")));
+        let output = common::output_with_timeout(&mut cmd, Duration::from_secs(120)).unwrap();
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // A boot failure could replay just as deterministically. The green
+    // screen is reached only after the guest verifies every copied word.
+    let shot = load_png(&path("continuous.png")).unwrap();
+    let center = 4 * ((shot.height / 2) * shot.width + shot.width / 2) as usize;
+    assert_eq!(&shot.data[center..center + 4], &[0x22, 0xcc, 0x44, 0xff]);
+    let expected = fs::read(path("continuous.clstate")).unwrap();
+    let resumed = fs::read(path("resumed.clstate")).unwrap();
+    let body = copperline::savestate::machine_body_offset;
+    assert!(
+        expected[body(&expected).unwrap()..] == resumed[body(&resumed).unwrap()..],
+        "the machine state diverged after restore"
+    );
+    assert!(
+        fs::read(path("continuous.png")).unwrap() == fs::read(path("resumed.png")).unwrap(),
+        "the display diverged after restore"
+    );
+}
+
 /// One `#[test]` per probe so the harness parallelises the emulator boots
 /// (the shared work is per-probe; there is no cross-probe state).
 macro_rules! probe_tests {
@@ -420,6 +638,7 @@ macro_rules! probe_tests {
 }
 
 probe_tests! {
+    golden_buster_z3_dma => Probe { name: "buster-z3-dma", program: "buster-z3-dma.bin", seconds: 7.0, machine: Machine::A4000Buster };
     golden_ntsc_aga_sprites => Probe { name: "ntsc-aga-sprites", program: "agashres-sprites.bin", seconds: 16.0, machine: Machine::AgaNtsc };
     golden_jit_bus_boundary => Probe { name: "jit-bus-boundary", program: "jit-bus-boundary.bin", seconds: 16.0, machine: Machine::Jit };
     golden_timing_test => probe("timing-test", "test.bin", 32.0);
@@ -457,11 +676,18 @@ probe_tests! {
     // FS-UAE-verified band by band.
     golden_ddfprobe_agafold => probe_aga("ddfprobe-agafold", "ddfprobe-agafold.bin", 16.0);
     // The fold boundary as a function of the DDFSTRT phase on the 64-bit
-    // fetch: the boundary saturates past the top of the tap range instead
-    // of wrapping (the SANITY Roots II AGA swirl/kaleidoscope regression
+    // fetch: a data arrival exactly one gulp past the grid renders every
+    // tap linearly (the SANITY Roots II AGA swirl/kaleidoscope regression
     // class, issue #371), and an on-grid start folds from the pipeline
     // alone; FS-UAE-verified band by band.
     golden_ddfprobe_agafold2 => probe_aga("ddfprobe-agafold2", "ddfprobe-agafold2.bin", 16.0);
+    // A data arrival more than one gulp past the grid wraps the boundary:
+    // the taps below it wait one cell more and sit one gulp right of the
+    // rest, on 32- and 64-bit lo-res fetches (the Turrican 2 AGA
+    // right-edge scroll glitch class, issue #1024: DDFSTRT $2C, boundary
+    // 8, pointer stepped on the tap 8 -> 6 frame); vAmiga-verified band by
+    // band.
+    golden_ddfprobe_agafold4 => probe_aga("ddfprobe-agafold4", "ddfprobe-agafold4.bin", 16.0);
     // A DDFSTRT below the hardwired $18 start only latches BPHSTART on
     // Alice; the run starts at SHW $18, so the fold phase is the $18 one and
     // every tap renders linearly (the Skeleton Krew CD32 scroll-jump
@@ -478,6 +704,22 @@ probe_tests! {
     // the stop and the 24-word fetch shears the markers (the Pacmania
     // WHDLoad AGA regression class); FS-UAE/WinUAE-core semantics.
     golden_ddfprobe_agahwstop => probe_aga("ddfprobe-agahwstop", "ddfprobe-agahwstop.bin", 16.0);
+    // A DDFSTOP that fires before DDFSTRT finds no run to stop, so a lo-res
+    // BPL64 $38 run ends at the $D8 hard stop: DDFSTOP $D8, $0100 (masked
+    // to $00) and $10 all fetch the same six gulps and a -48 modulo keeps
+    // every band's bars straight. Reading the inverted pair as no window
+    // blanks the lower two bands (the Aladdin AGA intro, issue #1029).
+    golden_ddfprobe_agaearlystop => probe_aga("ddfprobe-agaearlystop", "ddfprobe-agaearlystop.bin", 16.0);
+    // A wide-FMODE run that has stopped stays stopped for the line: a
+    // DDFSTOP rewrite after the stop (to $00, below DDFSTRT) cannot restart
+    // it, so the top band stays straight. An Alice DDFSTRT $10 run starts at
+    // SHW $18 and fetches 28 words to the hard stop, matching its -56
+    // modulo in the bottom band.
+    golden_ddfprobe_agaearlystop2 => probe_aga("ddfprobe-agaearlystop2", "ddfprobe-agaearlystop2.bin", 16.0);
+    // Bitplane DMA only takes sprite 7's slot inside the vertical display
+    // window: an armed $28/$00 DDF pair in vertical blank leaves the line-$19
+    // control-word fetch alone, so the sprite shows.
+    golden_ddfprobe_spr7vblank => probe_aga("ddfprobe-spr7vblank", "ddfprobe-spr7vblank.bin", 16.0);
     // The DDF start flop sets on the single colour clock where the counter
     // equals DDFSTRT: a write that moves the match behind the beam before
     // the old position fired drops the whole line (the blank middle band),
@@ -496,7 +738,58 @@ probe_tests! {
     // HSTART $165 aliases $065 while $080 remains distinct (the DblPAL
     // High Res Laced invisible-pointer regression class, issue #270);
     // FS-UAE-verified exact placement.
-    golden_dblpal_hires_lace => probe_aga("dblpal-hires-lace", "dblpal-hires-lace.bin", 16.0);
+    golden_gary_overlay => probe("gary-overlay", "gary-overlay.bin", 16.0);
+    golden_fatgary_ramsey => Probe { name: "fatgary-ramsey", program: "fatgary-ramsey.bin", seconds: 8.0, machine: Machine::A4000 };
+    // Gary's /VPA range and CIA selects by A12/A13, the register bank
+    // repeating every $200, and the ROM mirrors, as eight green/blue bands.
+    // The same program on the A1200 profile shows Gayle's decode.
+    golden_gary_decode => probe("gary-decode", "gary-decode.bin", 16.0);
+    golden_gayle_decode => Probe { name: "gayle-decode", program: "gary-decode.bin", seconds: 16.0, machine: Machine::A1200 };
+    // Gary's CIA cycles keep CIA-A on D7-D0 and CIA-B on D15-D8, run a
+    // long access as two word cycles, and run the E-clock cycle where
+    // neither chip is selected, as five green bands.
+    golden_gary_lanes => probe("gary-lanes", "gary-lanes.bin", 16.0);
+    // Ramsey's DRAM cycle length in standard, page-hit, page-miss and skip
+    // modes, as band heights.
+    golden_ramsey_cycles => Probe { name: "ramsey-cycles", program: "ramsey-cycles.bin", seconds: 10.0, machine: Machine::A4000 };
+    // Fat Gary's jumper-set ROM cycle against a five-clock Ramsey cycle: six
+    // clocks on the A4000, eight on the 25 MHz A3000, one cycle a longword.
+    golden_fatgary_romcycle => Probe { name: "fatgary-romcycle", program: "fatgary-romcycle.bin", seconds: 10.0, machine: Machine::A4000 };
+    golden_fatgary_romcycle_a3000 => Probe { name: "fatgary-romcycle-a3000", program: "fatgary-romcycle.bin", seconds: 16.0, machine: Machine::A3000 };
+    // The registers are a 16-bit CPU port beside Alice's 32-bit chip RAM
+    // port: a long register access takes two cycles, a long RAM access one.
+    golden_busprobe_reglong => probe_aga("busprobe-reglong", "busprobe-reglong.bin", 16.0);
+    golden_lisa_scanblank => probe_aga("lisa-scanblank", "lisa-scanblank.bin", 16.0);
+    // Lisa's fine DIWHIGH bits move a window edge in 70 ns (H1) and 35 ns
+    // (H0) steps without moving the picture; run_probe checks each step.
+    golden_diwhigh_fine => probe_aga("diwhigh-fine", "diwhigh-fine.bin", 16.0);
+    // Lisa decodes six-plane hold-and-modify in super-hires, where OCS and
+    // ECS Denise have only two planes to decode.
+    golden_hamprobe_shres6 => probe_aga("hamprobe-shres6", "hamprobe-shres6.bin", 16.0);
+    // ECS Denise blanks from Agnus's CSY* pin (HBSTRT..HBSTOP under
+    // BLANKEN) only with BPLCON3.EXTBLKEN and BPLCON0.ECSENA, and latches
+    // EXTBLKEN before ECSENA is set; an OCS Denise beside the same Agnus
+    // keeps its fixed blank.
+    golden_ecsblank_pin => Probe { name: "ecsblank-pin", program: "ecsblank-pin.bin", seconds: 16.0, machine: Machine::EcsDenise };
+    golden_ecsblank_pin_ocs_denise => probe_ecs("ecsblank-pin-ocs-denise", "ecsblank-pin.bin", 16.0);
+    // Denise's display gate is the DIW flip-flop AND the line's first
+    // BPL1DAT load: under BRDRBLNK a plane-less line is black edge to edge
+    // and a late-DDF line is black up to its first data pixel; BRDRBLNK
+    // toggles land at the colour-output position mid-line; sprites are
+    // clipped by the same gate. The OCS-Denise run has no BRDRBLNK, so only
+    // the sprite gate is visible there.
+    golden_gateprobe_brdrblnk => Probe { name: "gateprobe-brdrblnk", program: "gateprobe-brdrblnk.bin", seconds: 16.0, machine: Machine::EcsDenise };
+    golden_gateprobe_brdrblnk_ocs_denise => probe_ecs("gateprobe-brdrblnk-ocs-denise", "gateprobe-brdrblnk.bin", 16.0);
+    // BPLCON2.KILLEHB is a bit of ECS Denise and Lisa: an OCS Denise
+    // ignores it and keeps six planes extra-half-brite.
+    golden_ehbprobe_kill => probe("ehbprobe-kill", "ehbprobe-kill.bin", 16.0);
+    golden_ehbprobe_kill_ecs_denise => Probe { name: "ehbprobe-kill-ecs-denise", program: "ehbprobe-kill.bin", seconds: 16.0, machine: Machine::EcsDenise };
+    // ECS Denise pairs super-hires pixels across each lo-res-wide group
+    // into one colour register and splits its nibbles over the pair; an
+    // OCS Denise beside the same Agnus keeps the per-pixel lookup.
+    golden_shresprobe_pair => Probe { name: "shresprobe-pair", program: "shresprobe-pair.bin", seconds: 16.0, machine: Machine::EcsDenise };
+    golden_shresprobe_pair_ocs_denise => probe_ecs("shresprobe-pair-ocs-denise", "shresprobe-pair.bin", 16.0);
+    golden_dblpal_hires_lace =>probe_aga("dblpal-hires-lace", "dblpal-hires-lace.bin", 16.0);
     // Alice wide-fetch addressing: FMODE 10 duplicates the first word and
     // supplied low address bits alias phases inside 32-bit fetches.
     golden_aga_vamigats_fetch => probe_aga("agafetch-mode", "agafetch-mode.bin", 16.0);
@@ -514,6 +807,10 @@ probe_tests! {
     // out-of-range colour behaviour deliberately diverges from vAmiga).
     // vAmiga-5-verified exact (bijective, 0 differing pixels).
     golden_dpfprobe_aga => probe_aga("dpfprobe-aga", "dpfprobe-aga.bin", 16.0);
+    golden_dpfprobe_bplam => probe_aga("dpfprobe-bplam", "dpfprobe-bplam.bin", 16.0);
+    golden_hamprobe_aga6 => probe_aga("hamprobe-aga6", "hamprobe-aga6.bin", 16.0);
+    golden_bltprobe_final_d => Probe { name: "bltprobe-final-d", program: "bltprobe-final-d.bin", seconds: 16.0, machine: Machine::A1200 };
+    golden_serprobe_zero => probe("serprobe-zero", "serprobe-zero.bin", 16.0);
     // HAM8: the control bits are the two LOWEST planes, a modify replaces
     // the top six bits of a component and holds the low two from the
     // previous pixel, and every non-set pixel depends on the line's full
@@ -533,6 +830,11 @@ probe_tests! {
     // even sprite on unset odd-bank entries). Colours vAmiga-verified
     // bijectively exact per band.
     golden_sprprobe_banks => probe_aga("sprprobe-banks", "sprprobe-banks.bin", 16.0);
+    // Lisa's sub-pixel steps: BPLCON1 H1/H0 delay a lo-res playfield by
+    // 70 and 35 ns, and SPRxCTL bits 4 and 3 move a sprite by the same in
+    // every display mode. No reference emulator models either (see the
+    // probe header).
+    golden_agafine_scroll => probe_aga("agafine-scroll", "agafine-scroll.bin", 16.0);
     // Copper per-band slot budget across the line-end refresh access: the
     // $E2 refresh cycle stalls the CPU/blitter but must not block a Copper
     // fetch, or a saturated per-band MOVE stream loses one fetch per line
@@ -543,12 +845,53 @@ probe_tests! {
     // CPU pacing bars under BLTPRI copy/fill/line blits (the Rampage
     // "present" flicker / BLS fence regression class).
     golden_bltprobe_pace => probe("bltprobe-pace", "bltprobe-pace.bin", 16.0);
+    // Copper-started BBUSY bars: area fill's idle cycle follows IFE/EFE
+    // alone, so ascending and descending fills take the same time and each
+    // is one colour clock per word longer than a copy (the DESC-gated fill
+    // timing regression class).
+    golden_bltprobe_fillasc => probe("bltprobe-fillasc", "bltprobe-fillasc.bin", 16.0);
+    // Line-mode BZERO with a zero texture: the extra evaluation after a
+    // texture-counter wrap follows only a step to a new row, so X-major
+    // lines that never change row keep BZERO set (the vAmigaTS line/zero1
+    // regression class) while a Y-major line clears it.
+    golden_bltprobe_linezero => probe("bltprobe-linezero", "bltprobe-linezero.bin", 16.0);
+    // 68020 chip writes under an all-channel BLTPRI-clear blit: a posted
+    // write gets the blitter's three-miss yield (the write loop must not
+    // stall for the whole blit).
+    golden_bltprobe_post => probe_aga("bltprobe-post", "bltprobe-post.bin", 16.0);
+    // VPOSR's V8 steps with VHPOSR's line byte: a read of both never pairs
+    // the low byte of one line with the V8 of another (the false line 0 at
+    // 255 -> 256 and line 256 at the frame wrap).
+    golden_posprobe_v8 => probe("posprobe-v8", "posprobe-v8.bin", 16.0);
+    // A 68000 long read of a custom register pair returns its first word
+    // from that word's own bus cycle, two colour clocks before the second.
+    golden_posprobe_long => probe("posprobe-long", "posprobe-long.bin", 16.0);
     // DMA sprite vertical reuse + attached pair placement (the sprite
     // register-FSM regression class).
     golden_ddfprobe_sprmulti => probe("ddfprobe-sprmulti", "ddfprobe-sprmulti.bin", 16.0);
     // CPU byte writes to a custom register latch the mirrored word (the
     // COLOR00 byte-write regression class).
     golden_regprobe_bytemirror => probe("regprobe-bytemirror", "regprobe-bytemirror.bin", 16.0);
+    // A 68000 long write to a custom register pair lands each word on its
+    // own bus cycle, two colour clocks apart, whichever instruction makes
+    // it, and low word first to -(An); run_probe checks the edges against
+    // a word write.
+    golden_regprobe_longwrite => probe("regprobe-longwrite", "regprobe-longwrite.bin", 16.0);
+    // The same on a 68010. The band from memory to an absolute address
+    // also holds the Class 2 MOVE order (the write before the second
+    // extension-word prefetch), the predecrement band its prefetch before
+    // the write, and the delay loop the 68010's own DBcc times.
+    golden_regprobe_longwrite_68010 => Probe { name: "regprobe-longwrite-68010", program: "regprobe-longwrite.bin", seconds: 16.0, machine: Machine::Ocs68010 };
+    // A request unmasked in INTENA for two instructions still reaches the
+    // CPU, on the 68000 and on the 68EC020 (the wait-loop class that keeps
+    // a request pending and opens a window for its handler).
+    golden_irqprobe_window => probe("irqprobe-window", "irqprobe-window.bin", 16.0);
+    golden_irqprobe_window_aga => probe_aga("irqprobe-window-aga", "irqprobe-window.bin", 16.0);
+    // The first DRAM bank repeats through the CPU's chip window on a
+    // 512K-chip machine, on OCS and on an 8372A strapped for trapdoor RAM
+    // alike (the class of loaders that size chip RAM by its alias).
+    golden_memprobe_chipmirror => probe("memprobe-chipmirror", "memprobe-chipmirror.bin", 16.0);
+    golden_memprobe_chipmirror_ecs => probe_ecs("memprobe-chipmirror-ecs", "memprobe-chipmirror.bin", 16.0);
     // CLXDAT collision matrix bits rendered as cells (the collision
     // matching/enable regression class).
     golden_clxprobe => probe("clxprobe", "clxprobe.bin", 16.0);
@@ -568,19 +911,48 @@ probe_tests! {
     // SPRxDATA arm redisplays the DMA-written words (the Hamazing
     // scene-switch stale-bar regression class).
     golden_sprprobe_latch => probe("sprprobe-latch", "sprprobe-latch.bin", 16.0);
+    // An armed sprite has no vertical window in Denise: with sprite DMA off
+    // it is serialized on every line whatever VSTART/VSTOP its control
+    // words hold (empty, sixteen lines, inverted).
+    golden_sprprobe_armline => probe("sprprobe-armline", "sprprobe-armline.bin", 16.0);
     // A SPRxCTL write between a DMA fetch slot and that channel's HSTART
     // disarms Denise before the serializer loads, cancelling the fetched
     // line; a write past HSTART cannot recall it (the Hybris panel
     // stray-dash regression class, issue #278). vAmiga-verified.
     golden_sprprobe_disarm => probe("sprprobe-disarm", "sprprobe-disarm.bin", 16.0);
+    // Sprites answer to the horizontal DIW flip-flop, not the DIWSTRT..
+    // DIWSTOP range: under an unreachable DIWSTOP the window carries open
+    // and a sprite left of DIWSTRT shows; once DIWSTOP closes it each line,
+    // the same sprite is border (issue #1037). vAmiga-verified.
+    golden_sprprobe_diwcarry => probe("sprprobe-diwcarry", "sprprobe-diwcarry.bin", 16.0);
+    // The horizontal DIW flip-flop enters the display in the state the
+    // lines above it leave: a stop that matched there and a Copper rewrite
+    // to unreachable edges keep the window closed (playfield and sprites
+    // border) until a DIWSTRT write reopens it mid-screen. vAmiga-verified.
+    golden_sprprobe_diwvblank => probe("sprprobe-diwvblank", "sprprobe-diwvblank.bin", 16.0);
+    // The vertical blank's last line (PAL $19) fetches the first sprite
+    // control words but is still blank for the vertical comparators: a
+    // VSTART naming it, fetched or poked there, never starts the channel,
+    // which then waits for VSTOP; line $1A is the first that displays (the
+    // A.S.S. circles-part full-height bar regression class, issue #1059).
+    golden_sprprobe_vblankline => probe("sprprobe-vblankline", "sprprobe-vblankline.bin", 16.0);
     // The vertical display window is a set/reset flop: DIWSTOP rewrites
     // behind a closed flop never re-open it, a set/reset tie resets, and
-    // an unreachable DIWSTOP holds the window open only to the video
-    // standard's fixed line 312 (PAL), which forces a reset (the Kang Fu
+    // an unreachable DIWSTOP holds the window open only to the frame's
+    // last line, 312 (PAL), which forces a reset (the Kang Fu
     // CD32 screen-split regression class; the carried-across-vblank model
     // this probe caught lit the whole top of the frame).
     // vAmiga-verified byte-for-byte.
     golden_vdiwprobe_flop => probe("vdiwprobe-flop", "vdiwprobe-flop.bin", 16.0);
+    // Under LACE the frame's last line that forces the vertical flop's
+    // reset follows the field: an interlaced short field resets on its own
+    // last line (311), so a window stopping on the long field's last line
+    // (312) opens at DIWSTRT in both fields. A reset on the fixed line 312
+    // alone carried the short field's window into the long field's top
+    // (red rows here) and wove the Video Toaster 4.2 switcher's screen with
+    // its fields swapped. vAmiga is not a valid reference (it models the
+    // fixed line); see the probe header.
+    golden_vdiwprobe_lace => probe("vdiwprobe-lace", "vdiwprobe-lace.bin", 16.0);
     // A whole-frame empty window (DIWSTRT.V == DIWSTOP.V parked below the
     // visible area via DIWHIGH) never opens and fetches nothing, so every
     // row rides the synthesized no-capture render path; the level window
@@ -643,4 +1015,21 @@ probe_tests! {
     // CD32 double-buffer flip regression class). vAmiga-verified: the
     // stripe reads green (read strobed), not red (read inert).
     golden_copprobe_jmpread => probe("copprobe-jmpread", "copprobe-jmpread.bin", 16.0);
+    // The Copper compares eight vertical bits: a WAIT for line $08 that
+    // is evaluated on line 255 ($FF >= $08) releases at once, while the
+    // same WAIT behind WAIT $FFDF is evaluated after the wrap and waits
+    // for line 256+N. vAmiga-verified: red from line 255, green from
+    // line $110.
+    golden_copprobe_wait255 => probe("copprobe-wait255", "copprobe-wait255.bin", 16.0);
+    // The WAIT comparator orders masked values: with HE = $D6 the target
+    // $D6 is reached at h=$D6 on line 255 although the last position $E2
+    // masks below it, so WAIT $FFDF,$FFD6 releases and is not an
+    // end-of-list halt (the A600 dealer demo's black-parts class).
+    // vAmiga-verified: red from the same point of line 255 to the bottom.
+    golden_copprobe_wait255mask => probe("copprobe-wait255mask", "copprobe-wait255mask.bin", 16.0);
+    // CLR.W COPJMP1 strobes on its read and on its write cycle. The Copper
+    // requests the bus for a cycle before fetching, so the second strobe
+    // restarts a list whose first MOVE rewrites COP1LC instead of jumping
+    // through the rewritten value. vAmiga-verified: both stripes green.
+    golden_copprobe_clrjmp => probe("copprobe-clrjmp", "copprobe-clrjmp.bin", 16.0);
 }

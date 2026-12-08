@@ -20,8 +20,7 @@
 //! instruction boundaries and before any data-cache read hit; see cpu.rs.)
 //! Under `[cpu] jit` the core also reads and writes the fastmem window
 //! directly, so neither cache holds lines inside it while the core has it
-//! (`CpuBus::keep_caches_out_of_window`). We do not model burst timing (IBE/DBE
-//! are stored but inert on the 030).
+//! (`CpuBus::keep_caches_out_of_window`). A Level II Buster can fill a line from burst-capable Zorro III RAM.
 //!
 //! A hit serves the access with no bus cycle, which is the real effect that
 //! matters on an Amiga: cached fetches stop competing with DMA for the chip
@@ -45,7 +44,7 @@ pub const LINES_040: usize = 1024;
 /// stays pragmatically direct-mapped like the other parts).
 pub const LINES_060: usize = 2048;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LongwordCache {
     tags: Vec<u32>,
     valid: Vec<bool>,
@@ -137,7 +136,7 @@ impl LongwordCache {
 }
 
 /// One cache (instruction or data) plus its CACR-controlled state.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CpuCache {
     cache: LongwordCache,
     /// CACR enable bit (EI/ED on 020/030, IE/DE on 040).
@@ -145,6 +144,8 @@ pub struct CpuCache {
     /// CACR freeze bit (FI/FD): hits are served, misses do not allocate.
     /// Always false on the 040, which has no freeze bit.
     pub frozen: bool,
+    #[serde(default)]
+    pub(crate) burst: bool,
 }
 
 impl Default for CpuCache {
@@ -161,6 +162,7 @@ impl CpuCache {
             cache: LongwordCache::new(lines),
             enabled: false,
             frozen: false,
+            burst: false,
         }
     }
 

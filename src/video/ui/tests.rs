@@ -413,17 +413,17 @@ fn every_launcher_tab_row_fits_inside_the_panel() {
         LauncherTab::HostFs,
         LauncherTab::Whdload,
         LauncherTab::BootPriority,
-        LauncherTab::BootPriorityMore(2),
         LauncherTab::Lide,
         LauncherTab::AvVideo,
         LauncherTab::AvDisplay,
         LauncherTab::AvEmulation,
         LauncherTab::AvPaths,
+        LauncherTab::AvRecording,
     ];
     for &tab in launcher::TABS.iter().chain(off_strip.iter()) {
         // The row grid always ends above the status line; on tabs with a top
         // nav it starts a nav block lower, leaving it less room -- two nav
-        // rows' worth where the nav wraps (the A/V pages' five chips, the
+        // rows' worth where the nav wraps (the A/V pages' six chips, the
         // Storage links), which is what the draw path reserves too.
         let bound = launcher_status_y(rect);
         let row_offset = if tab.has_top_nav() {
@@ -434,14 +434,11 @@ fn every_launcher_tab_row_fits_inside_the_panel() {
         for &device in &devices {
             for &mode in &modes {
                 let rows = launcher::rows(tab, device, mode, false, false);
-                // The boot order is paged: both of its pages carry the whole
-                // table, and each draws its own share of it under the column
-                // titles. A page never shows more than that many rows, so
-                // that is what has to fit -- see `BOOTPRI_PAGE_ROWS`.
-                let drawn = if matches!(
-                    tab,
-                    LauncherTab::BootPriority | LauncherTab::BootPriorityMore(_)
-                ) {
+                // The boot order scrolls: the page carries the whole table
+                // and draws as much of it as is in view under the column
+                // titles. It never shows more than that many rows, so that
+                // is what has to fit -- see `BOOTPRI_PAGE_ROWS`.
+                let drawn = if tab == LauncherTab::BootPriority {
                     rows.len().min(launcher::BOOTPRI_PAGE_ROWS + 1)
                 } else {
                     rows.len()
@@ -484,6 +481,38 @@ fn every_launcher_tab_row_fits_inside_the_panel() {
                 }
             }
         }
+    }
+}
+
+/// The Recording page's steppers say what a format means as well as its
+/// name, which is only worth it read whole: every choice of every row fits
+/// the value box without `truncate_to_width` cutting it, on either video
+/// standard (automatic names the rate it comes to).
+#[test]
+fn every_recording_value_fits_its_box() {
+    let max = LAUNCH_VALUE_W / font::GLYPH_W;
+    let mut setup = launcher::MachineSetup::default();
+    for _standard in 0..2 {
+        for field in [
+            LauncherField::RecordingClipFormat,
+            LauncherField::RecordingClipSeconds,
+            LauncherField::RecordingClipFps,
+            LauncherField::RecordingVideoFormat,
+        ] {
+            let first = setup.value_label(field);
+            loop {
+                let label = setup.value_label(field);
+                assert!(
+                    label.chars().count() <= max,
+                    "{field:?} reads {label:?}, past the {max} characters its box holds"
+                );
+                setup.cycle(field, true);
+                if setup.value_label(field) == first {
+                    break;
+                }
+            }
+        }
+        setup.cycle(LauncherField::Video, true);
     }
 }
 
@@ -534,6 +563,7 @@ fn every_greyed_reason_fits_the_column() {
             LauncherTab::AvDisplay,
             LauncherTab::AvEmulation,
             LauncherTab::AvPaths,
+            LauncherTab::AvRecording,
         ];
         for &tab in launcher::TABS.iter().chain(off_strip.iter()) {
             for r in launcher::rows(
@@ -2440,6 +2470,45 @@ fn panels_render_into_their_rects() {
     assert_eq!(frame[present_height() * w * 4], 0xFF);
     save(&frame, "drop-hint");
 
+    // Where the host reports the pointer, the hint splits into two zones,
+    // and the one a drop would land in is lit.
+    let view = DropZonesView {
+        insert_note: "then pick the drive".to_string(),
+        reset_note: "boots from DF0:",
+        drive_buttons: true,
+        lit: Some(DropZone::Reset),
+    };
+    // Over a dark backdrop, like a booting machine's display, so the
+    // preview reads as it does in the window.
+    let backdrop = [0x1C, 0x22, 0x30, 0xFF];
+    let mut frame = backdrop.repeat(w * h);
+    draw_drop_zones(&mut frame, scale, &view);
+    let bar = present_height() * w * 4;
+    assert_eq!(
+        frame[bar..bar + 4],
+        backdrop,
+        "the status bar is left alone"
+    );
+    let pixel = |frame: &[u8], zone: DropZone| {
+        let rect = drop_zone_rect(zone);
+        let at = ((rect.y + 4) * scale * w + (rect.x + 4) * scale) * 4;
+        frame[at..at + 4].to_vec()
+    };
+    assert_ne!(
+        pixel(&frame, DropZone::Insert),
+        pixel(&frame, DropZone::Reset),
+        "the lit zone stands out"
+    );
+    save(&frame, "drop-zones");
+    // The zones split the display at its middle; the status bar is neither.
+    let height = present_height() as i32;
+    assert_eq!(drop_zone_at((0, 0)), Some(DropZone::Insert));
+    assert_eq!(drop_zone_at((0, height / 2 - 1)), Some(DropZone::Insert));
+    assert_eq!(drop_zone_at((0, height / 2)), Some(DropZone::Reset));
+    assert_eq!(drop_zone_at((0, height - 1)), Some(DropZone::Reset));
+    assert_eq!(drop_zone_at((0, height)), None);
+    assert_eq!(drop_zone_at((0, -1)), None);
+
     let mut frame = vec![0u8; w * h * 4];
     let session = crate::gamepad::CalibrationSession::new();
     let rows = (0..crate::gamepad::CalibrationSession::step_count())
@@ -2488,6 +2557,32 @@ fn panels_render_into_their_rects() {
     draw(&mut frame, scale, &ui, Some(UiControl::RemapSave), None);
     assert!(panel_has_title_bar(&frame, ui.panel.as_ref().unwrap()));
     save(&frame, "input-mapping");
+
+    // The Amiga Keys tab, with Caps Lock moved onto Ctrl and the Ctrl row
+    // armed for another key.
+    let mut frame = vec![0u8; w * h * 4];
+    let mut map = crate::keymap::KeyMap::default();
+    map.keyboard_mut()
+        .set(winit::keyboard::KeyCode::CapsLock, Some(0x63));
+    let mut map_panel = InputMapPanel::new(map);
+    map_panel.amiga_keys = true;
+    map_panel.capturing_key = Some(0);
+    map_panel.message = INPUT_MAP_KEYS_HINT.to_string();
+    let ui = UiState {
+        menu_open: false,
+        menu_rows: Vec::new(),
+        menu_nav: menu::MenuNav::default(),
+        panel: Some(Panel::InputMap(Box::new(map_panel))),
+    };
+    draw(
+        &mut frame,
+        scale,
+        &ui,
+        Some(UiControl::RemapKeyReset(0)),
+        None,
+    );
+    assert!(panel_has_title_bar(&frame, ui.panel.as_ref().unwrap()));
+    save(&frame, "input-mapping-keys");
     let mut frame = vec![0u8; w * h * 4];
     let mut lines = vec![
         DbgLine::plain("PC 00FC0E44   SR 2700 [S IPL7 xnzvc]"),
@@ -3782,16 +3877,14 @@ fn panels_render_into_their_rects() {
     ] {
         full.set_path(f, std::path::PathBuf::from("disk.hdf"));
     }
-    for (tab, name) in [
-        (LauncherTab::BootPriority, "launcher-boot-priority-full"),
-        (
-            LauncherTab::BootPriorityMore(2),
-            "launcher-boot-priority-page2",
-        ),
+    for (scroll, name) in [
+        (0, "launcher-boot-priority-full"),
+        (isize::MAX, "launcher-boot-priority-scrolled"),
     ] {
         let mut frame = vec![0u8; w * h * 4];
         let mut state = LauncherState::new(full.clone());
-        state.tab = tab;
+        state.tab = LauncherTab::BootPriority;
+        state.setup.scroll_boot_order(scroll);
         let ui = UiState {
             menu_open: false,
             menu_rows: Vec::new(),
@@ -3822,9 +3915,14 @@ fn panels_render_into_their_rects() {
         vsync: true,
         warp: false,
         warp_speed: WarpSpeed::Max,
+        warp_input_yield: true,
         rewind: false,
         recording: false,
+        video_format: crate::config::VideoFormat::Avi,
+        clip_format: crate::gifclip::ClipFormat::Gif,
         input_recording: false,
+        card_outputs: false,
+        card_recording: false,
         autofire_hz: 0,
         clipboard_share: false,
         clipboard_available: false,
@@ -3837,6 +3935,10 @@ fn panels_render_into_their_rects() {
         ],
         pcmcia_slot: false,
         pcmcia_card: None,
+        cd_drive: false,
+        cd_disc: false,
+        cd_host_drive: None,
+        host_cd_drives: &[],
         pixel_aspect: PixelAspect::Tv,
         overscan: crate::config::Overscan::Tv,
         scaling: crate::config::DisplayScaling::Smooth,
@@ -3929,7 +4031,7 @@ fn panels_render_into_their_rects() {
     save(&frame, "launcher-av-video");
 
     // The Display category: the host window's own settings, under the same
-    // nav row (which wraps -- five categories, four to a row).
+    // nav row (which wraps -- six categories, four to a row).
     let mut frame = vec![0u8; w * h * 4];
     let mut state = LauncherState::new(launcher::MachineSetup::default());
     state.tab = LauncherTab::AvDisplay;
@@ -3954,6 +4056,41 @@ fn panels_render_into_their_rects() {
     };
     draw(&mut frame, scale, &ui, None, None);
     save(&frame, "launcher-av-emulation");
+
+    // The Recording category, as it opens (GIF clips, AVI video, so no
+    // ffmpeg row), then with MP4 chosen: the ffmpeg row dimmed while no
+    // ffmpeg is known, and in full once one is chosen.
+    for (name, mp4, ffmpeg) in [
+        ("launcher-av-recording", false, None),
+        ("launcher-av-recording-mp4", true, None),
+        (
+            "launcher-av-recording-ffmpeg",
+            true,
+            Some("/opt/homebrew/bin/ffmpeg"),
+        ),
+    ] {
+        let mut frame = vec![0u8; w * h * 4];
+        let mut state = LauncherState::new(launcher::MachineSetup::default());
+        state.tab = LauncherTab::AvRecording;
+        if mp4 {
+            state.setup.cycle(LauncherField::RecordingVideoFormat, true);
+            state.setup.cycle(LauncherField::RecordingClipFormat, true);
+        }
+        if let Some(path) = ffmpeg {
+            state.setup.set_path(
+                LauncherField::RecordingFfmpeg,
+                std::path::PathBuf::from(path),
+            );
+        }
+        let ui = UiState {
+            menu_open: false,
+            menu_rows: Vec::new(),
+            menu_nav: menu::MenuNav::default(),
+            panel: Some(Panel::Launcher(Box::new(state))),
+        };
+        draw(&mut frame, scale, &ui, None, None);
+        save(&frame, name);
+    }
 
     // The Floppy tab with two drives wired in: each drive is a greyed "DFn:"
     // heading with indented settings; DF2/DF3 are hidden until enabled.
@@ -4770,4 +4907,84 @@ fn check_netplay_controls(internet: bool, player: usize) {
             }
         ));
     }
+}
+
+#[test]
+fn input_map_amiga_keys_tab_hit_tests_only_live_controls() {
+    use crate::keymap::{KeyMap, AMIGA_KEYS};
+    let mut panel = InputMapPanel::new(KeyMap::default());
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        w: INPUT_MAP_W,
+        h: input_map_panel_height(),
+    };
+    let hit = |panel: &InputMapPanel, control: UiControl| {
+        input_map_control_rects(rect, panel)
+            .into_iter()
+            .find(|(c, _)| *c == control)
+            .map(|(c, r)| (input_map_control_live(panel, c), r))
+    };
+
+    // A controller tab shows no page arrows and no keyboard rows.
+    assert!(hit(&panel, UiControl::RemapKeysPage(true)).is_none());
+    assert!(hit(&panel, UiControl::RemapKeyBind(0)).is_none());
+    assert!(hit(&panel, UiControl::RemapBind(0)).is_some());
+
+    panel.amiga_keys = true;
+    assert!(hit(&panel, UiControl::RemapBind(0)).is_none());
+    // First page: back is dead, on is live; Reset is dead until a move
+    // touches the row.
+    assert!(!hit(&panel, UiControl::RemapKeysPage(false)).unwrap().0);
+    assert!(hit(&panel, UiControl::RemapKeysPage(true)).unwrap().0);
+    assert!(hit(&panel, UiControl::RemapKeyBind(0)).unwrap().0);
+    assert!(!hit(&panel, UiControl::RemapKeyReset(0)).unwrap().0);
+    panel.map.keyboard_mut().set(
+        winit::keyboard::KeyCode::CapsLock,
+        Some(AMIGA_KEYS[0].rawkey),
+    );
+    assert!(hit(&panel, UiControl::RemapKeyReset(0)).unwrap().0);
+
+    // The last page holds what is left of the keyboard, and only that.
+    panel.page = input_map_key_pages() - 1;
+    let keys = panel.page_keys();
+    assert_eq!(keys.end, AMIGA_KEYS.len());
+    assert!(!keys.is_empty() && keys.len() <= MAP_KEY_ROWS);
+    assert!(!hit(&panel, UiControl::RemapKeysPage(true)).unwrap().0);
+    assert!(hit(&panel, UiControl::RemapKeyBind(keys.end - 1)).is_some());
+    assert!(hit(&panel, UiControl::RemapKeyBind(keys.start - 1)).is_none());
+
+    // Nothing the tab draws overlaps: the page number and arrows clear the
+    // three tabs.
+    let tabs_end = hit(&panel, UiControl::RemapKeysTab).unwrap().1;
+    let back = hit(&panel, UiControl::RemapKeysPage(false)).unwrap().1;
+    let page = format!("Page {}/{}", input_map_key_pages(), input_map_key_pages());
+    assert!(tabs_end.x + tabs_end.w + 8 <= back.x - 8 - font::text_width(&page, 1));
+}
+
+#[test]
+fn input_map_amiga_key_labels_and_notes_fit_their_columns() {
+    let label_cols = columns_for(MAP_BINDING_X - MAP_MARGIN - 8, MAP_LABEL_PX);
+    for key in crate::keymap::AMIGA_KEYS {
+        assert!(key.label.chars().count() <= label_cols, "{key:?}");
+    }
+    let line_cols = columns_for(INPUT_MAP_W - 2 * MAP_MARGIN, 1);
+    for text in [
+        MAP_NOTE,
+        MAP_KEYS_NOTE,
+        INPUT_MAP_KEYS_HINT,
+        INPUT_MAP_CONTROLLER_HINT,
+    ] {
+        assert!(text.chars().count() <= line_cols, "{text}");
+    }
+    let longest = crate::keymap::AMIGA_KEYS
+        .iter()
+        .map(|key| key.label.len())
+        .max()
+        .unwrap();
+    let armed = format!(
+        "Press the host key that should type {}... (Esc cancels)",
+        "x".repeat(longest)
+    );
+    assert!(armed.chars().count() <= line_cols, "{armed}");
 }

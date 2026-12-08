@@ -99,7 +99,9 @@ impl Bus {
                 self.paula.read_audio_reg(off - 0x0A0)
             }
             // DENISEID: ECS Denise (8373) drives 0xFFFC; software detects ECS
-            // via the low byte (0xFC). OCS Denise (8362) has no such register,
+            // via the low byte (0xFC). Lisa answers 0xF8 in the low byte and
+            // the motherboard supplies the high one (`Bus::denise_id`).
+            // OCS Denise (8362) has no such register,
             // so $07C reads the undriven custom bus, held here at 0xFFFF (low
             // byte 0xFF != 0xFC, so software correctly detects OCS).
             // TODO: the accurate OCS model is the floating-bus residue
@@ -109,7 +111,7 @@ impl Bus {
             // HHPOSR (ECS Agnus): UHRES dual-mode H counter readback. The
             // counter is not emulated, so this reads the HHPOSW latch.
             0x1DA if self.agnus.revision().is_ecs() => self.agnus.hhpos(),
-            0x07C => match self.denise_revision.id() {
+            0x07C => match self.denise_id() {
                 Some(id) => id,
                 // Undriven on OCS: return early so the workaround constant
                 // never contaminates the bus residue below.
@@ -161,12 +163,14 @@ impl Bus {
 
     /// COPJMP1/COPJMP2 strobe: reload the Copper program counter from
     /// COP1LC/COP2LC now. Fired by any bus access to the strobe address,
-    /// read or write, since the decode acts on the address alone.
+    /// read or write, since the decode acts on the address alone. The
+    /// Copper requests the bus for one cycle before its first fetch from
+    /// the new list (`Copper::cpu_strobe`).
     fn copjmp_strobe(&mut self, list: u8) {
         self.invalidate_copper_wake_bound();
         self.pending_copper_frame_start = None;
         self.copper_current_list = list;
-        self.copper.jump(match list {
+        self.copper.cpu_strobe(match list {
             1 => self.agnus.cop1lc,
             _ => self.agnus.cop2lc,
         });
@@ -228,7 +232,13 @@ impl Bus {
             0x1C0 if self.blitter_ecs_registers_enabled() => Some(self.agnus.htotal()),
             0x1DC if self.blitter_ecs_registers_enabled() => Some(self.agnus.beamcon0()),
             0x1C2 if self.blitter_ecs_registers_enabled() => Some(self.agnus.hsstop()),
+            0x1C4 if self.denise_is_lisa() && self.denise.horizontal_blank[0].is_some() => {
+                self.denise.horizontal_blank[0]
+            }
             0x1C4 if self.blitter_ecs_registers_enabled() => Some(self.agnus.hbstrt()),
+            0x1C6 if self.denise_is_lisa() && self.denise.horizontal_blank[1].is_some() => {
+                self.denise.horizontal_blank[1]
+            }
             0x1C6 if self.blitter_ecs_registers_enabled() => Some(self.agnus.hbstop()),
             0x1C8 if self.blitter_ecs_registers_enabled() => Some(self.agnus.vtotal()),
             0x1CA if self.blitter_ecs_registers_enabled() => Some(self.agnus.vsstop()),
@@ -315,8 +325,7 @@ impl Bus {
             cartridge.note_custom_write(off, val);
         }
         // Debugger-window register watch: record the first watched write
-        // until the debugger polls it. The CpuCopperIrq attribution is a
-        // render-pipeline nuance; the writer is the CPU.
+        // until the debugger polls it.
         if !self.ui_reg_watches.is_empty()
             && self.ui_reg_hit.is_none()
             && self.ui_reg_watches.contains(&(off & 0x1FE))
@@ -326,7 +335,7 @@ impl Bus {
                 value: val,
                 source: match source {
                     BeamWriteSource::Copper => "copper",
-                    BeamWriteSource::Cpu | BeamWriteSource::CpuCopperIrq => "cpu",
+                    BeamWriteSource::Cpu => "cpu",
                 },
                 vpos: self.agnus.vpos as u16,
                 hpos: self.agnus.hpos as u16,
@@ -353,7 +362,7 @@ impl Bus {
             // grant, as render recording does, rather than that later beam.
             let write_slot = match source {
                 BeamWriteSource::Copper => (self.agnus.vpos, self.agnus.hpos),
-                BeamWriteSource::Cpu | BeamWriteSource::CpuCopperIrq => self
+                BeamWriteSource::Cpu => self
                     .cpu_custom_access_slot
                     .unwrap_or((self.agnus.vpos, self.agnus.hpos)),
             };
@@ -363,6 +372,9 @@ impl Bus {
                 return false;
             }
         }
+        // From here on the write is what the fitted Denise latches: bits
+        // the chip has no flip-flop for never reach it or the render replay.
+        let val = self.denise_control_latch_value(off, val);
         if is_render_relevant_custom_write(off)
             && !matches!(off, 0x180..=0x1BE)
             && (off != 0x1E4 || self.denise_ecs_registers())
@@ -554,6 +566,7 @@ impl Bus {
                 }
                 let previous = self.denise.ddfstop;
                 self.denise.ddfstop = val;
+                self.record_ddfstop_write_after_run_end(previous);
                 self.ddf_seq_record_ddf_write(
                     super::ddf_line::DdfSeqWriteKind::Ddfstop(val),
                     previous,
@@ -802,8 +815,11 @@ impl Bus {
                 } else {
                     0
                 };
-                self.blitter
-                    .start_scheduled_delayed(val, &self.mem.chip_ram, strobe_clocks);
+                self.blitter.start_scheduled_delayed(
+                    val,
+                    &self.mem.dma_ram(self.dma_second_bank, self.data_bus),
+                    strobe_clocks,
+                );
                 if diag_blt_slots() {
                     eprintln!(
                         "BLTP {} {} {} START con0={:04x} con1={:04x} size={:04x} dmacon={:04x}",
@@ -867,8 +883,11 @@ impl Bus {
                 } else {
                     0
                 };
-                self.blitter
-                    .start_scheduled_ecs_delayed(val, &self.mem.chip_ram, strobe_clocks);
+                self.blitter.start_scheduled_ecs_delayed(
+                    val,
+                    &self.mem.dma_ram(self.dma_second_bank, self.data_bus),
+                    strobe_clocks,
+                );
                 self.record_blit_accounting();
                 self.slice_preempted = true;
                 false
@@ -976,7 +995,6 @@ impl Bus {
                     && val & INT_COPER != 0
                     && !coper_was_pending;
                 if copper_asserted {
-                    self.pending_copper_irq_beam = Some((self.agnus.vpos, self.agnus.hpos));
                     self.coper_cpu_irq_delay_cck = COPER_CPU_IRQ_DELAY_CCK;
                 }
                 if matches!(source, BeamWriteSource::Copper) && asserted {
@@ -989,11 +1007,7 @@ impl Bus {
                     self.note_irq_latches_changed();
                 }
                 if val & 0x8000 == 0 && val & INT_COPER != 0 {
-                    self.pending_copper_irq_beam = None;
                     self.coper_cpu_irq_delay_cck = 0;
-                }
-                if matches!(source, BeamWriteSource::Cpu) {
-                    self.note_intreq_palette_target(val);
                 }
                 asserted
             }
@@ -1028,7 +1042,8 @@ impl Bus {
                 false
             }
             // ECS Agnus programmable sync/blank latches + UHRES SPRHDAT.
-            // Stored only; no scan-rate geometry derived yet (TODO section 9).
+            // Agnus derives the programmable line and frame geometry from
+            // these (see `Agnus::write_hsstop` and its neighbours).
             0x1C2 => {
                 if self.blitter_ecs_registers_enabled() {
                     self.agnus.write_hsstop(val);
@@ -1039,11 +1054,17 @@ impl Bus {
                 if self.blitter_ecs_registers_enabled() {
                     self.agnus.write_hbstrt(val);
                 }
+                if self.denise_is_lisa() {
+                    self.denise.horizontal_blank[0] = Some(val & 0x7ff);
+                }
                 false
             }
             0x1C6 => {
                 if self.blitter_ecs_registers_enabled() {
                     self.agnus.write_hbstop(val);
+                }
+                if self.denise_is_lisa() {
+                    self.denise.horizontal_blank[1] = Some(val & 0x7ff);
                 }
                 false
             }
@@ -1185,19 +1206,15 @@ impl Bus {
                         self.bplcon3_write_enabled(),
                     );
                 }
-                // ECS Denise only latches BPLCON3 while BPLCON0 bit 0
-                // (ENBPLCN3/ECSENA) is set; OCS Denise has no BPLCON3.
+                // ECS Denise and Lisa latch every BPLCON3 write; ECSENA
+                // gates the border, genlock and blank features where they
+                // are used. OCS Denise has no BPLCON3.
                 if self.bplcon3_write_enabled() {
                     self.denise.bplcon3 = val;
                 } else if !self.bplcon3_drop_warned && val != 0 {
                     self.bplcon3_drop_warned = true;
                     log::info!(
-                        "BPLCON3 write {val:#06X} dropped ({}); further drops not logged",
-                        if self.denise_ecs_registers() {
-                            "ENBPLCN3 clear"
-                        } else {
-                            "OCS Denise"
-                        }
+                        "BPLCON3 write {val:#06X} dropped (OCS Denise); further drops not logged"
                     );
                 }
                 false
@@ -1351,13 +1368,7 @@ impl Bus {
                     // last-written latch, so software that rewrites only
                     // BPLxPTL keeps the DMA-advanced high half (a common
                     // Copper-bandwidth trick on 8-bitplane AGA screens).
-                    self.denise.bplpt[idx] = self.display_dma_bplpt[idx];
-                    if off & 2 == 0 {
-                        self.denise.set_bplpt_high(idx, val);
-                    } else {
-                        self.denise.set_bplpt_low(idx, val);
-                    }
-                    self.display_dma_bplpt[idx] = self.denise.bplpt[idx];
+                    self.merge_display_dma_bplpt_write(off & 0x01FE, val);
                     if off & 2 != 0 && crate::envcfg::flag("COPPERLINE_DIAG_BPLPT") {
                         log::info!(
                             "bplpt f={} v={} h={} src={} BPL{}PT={:#08X} cop1lc={:#08X} coppc={:#08X}",
@@ -1384,14 +1395,7 @@ impl Bus {
                         return false;
                     }
                     let color = color_register_value(val);
-                    let render_source = if matches!(source, BeamWriteSource::Cpu)
-                        && matches!(self.cpu_palette_target, CpuPaletteTarget::Bottom)
-                    {
-                        BeamWriteSource::CpuCopperIrq
-                    } else {
-                        source
-                    };
-                    self.record_render_write(off, val, render_source);
+                    self.record_render_write(off, val, source);
                     if crate::envcfg::flag("COPPERLINE_DIAG_PALSTORE") {
                         let bank =
                             crate::chipset::denise::Palette::bank_from_bplcon3(self.denise.bplcon3);
@@ -1423,9 +1427,6 @@ impl Bus {
                         );
                     } else {
                         self.denise.palette.write_ocs(idx, color);
-                    }
-                    if matches!(source, BeamWriteSource::Cpu) {
-                        self.write_cpu_palette_snapshot(idx, color);
                     }
                 }
                 false

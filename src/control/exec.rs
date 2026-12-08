@@ -285,6 +285,26 @@ pub enum CoreOp {
         overlays: Vec<CaptureOverlay>,
         native: bool,
     },
+    /// The video-slot card's state (`toaster.status`).
+    ToasterStatus,
+    /// Save the card's Program and/or Preview picture as PNG
+    /// (`toaster.capture`).
+    ToasterCapture {
+        outputs: Vec<String>,
+        path: Option<PathBuf>,
+    },
+    /// Start or stop recording a card output (`toaster.record`).
+    ToasterRecord {
+        output: String,
+        action: String,
+        path: Option<PathBuf>,
+    },
+    /// Hold a card input to a host file, or back to its folder
+    /// (`toaster.input`).
+    ToasterInput {
+        input: u64,
+        file: Option<String>,
+    },
     ReverseStep {
         n: u64,
     },
@@ -295,7 +315,63 @@ pub enum CoreOp {
     ReverseAnchor,
 }
 
+/// When serving a request makes the client a holder of the reverse-debug
+/// capture -- the snapshot ring the reverse methods replay and the PC
+/// history behind `pc_history` -- arming whichever of the two is not
+/// already recording (one that is keeps its settings and history). Both
+/// servers arm at the first such request rather than on connect, so a
+/// client that only inspects, injects input or captures the display never
+/// pays for either on the frames it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureArming {
+    /// The request arms nothing.
+    No,
+    /// Arm before serving it, the ring taking its first snapshot at the
+    /// current position: the methods that read the history (the reverse
+    /// methods, `last_writer`, `pc_history`) and the step verbs, whose
+    /// steps can then be reversed.
+    Before,
+    /// Arm before serving it without that first snapshot:
+    /// `reverse_anchor` takes its own, at the same position.
+    BeforeUnanchored,
+    /// Arm once it has succeeded: a `break.add` the machine refuses
+    /// (already set, or the install failed) arms nothing.
+    OnSuccess,
+}
+
+impl CaptureArming {
+    /// `Some(anchor)` when the capture is armed before the request is
+    /// served, `anchor` saying whether the ring's first snapshot is taken
+    /// then.
+    pub fn before(self) -> Option<bool> {
+        match self {
+            CaptureArming::Before => Some(true),
+            CaptureArming::BeforeUnanchored => Some(false),
+            CaptureArming::No | CaptureArming::OnSuccess => None,
+        }
+    }
+
+    /// Whether the capture is armed once the request has succeeded.
+    pub fn on_success(self) -> bool {
+        self == CaptureArming::OnSuccess
+    }
+}
+
 impl CoreOp {
+    /// When serving this op arms the client's reverse-debug capture.
+    pub fn capture_arming(&self) -> CaptureArming {
+        match self {
+            CoreOp::ReverseStep { .. }
+            | CoreOp::ReverseFrame
+            | CoreOp::ReverseContinue
+            | CoreOp::LastWriter { .. }
+            | CoreOp::PcHistory => CaptureArming::Before,
+            CoreOp::ReverseAnchor => CaptureArming::BeforeUnanchored,
+            CoreOp::BreakAdd(_) => CaptureArming::OnSuccess,
+            _ => CaptureArming::No,
+        }
+    }
+
     /// Whether this op may be serviced at a quantum boundary while a
     /// resume is pending. Repositioning ops (reverse, last-writer) must
     /// not race an in-flight run.
@@ -356,7 +432,121 @@ impl CoreOp {
                 | CoreOp::RegionDigest { .. }
                 | CoreOp::Screenshot { .. }
                 | CoreOp::StateInfo { .. }
+                | CoreOp::ToasterStatus
+                | CoreOp::ToasterCapture { .. }
         )
+    }
+}
+
+const NO_CARD: &str = "no video-slot card is fitted ([video_slot] card = \"toaster\")";
+
+/// A card output by its lower-case name, showing the last field the
+/// machine finished: the card's compose thread is waited for, so a capture
+/// or a recording boundary on a paused machine is that of its emulated
+/// instant whatever the thread's progress.
+fn card_output(
+    emu: &mut Emulator,
+    name: &str,
+) -> Result<std::sync::Arc<crate::videoslot::CardOutput>, CtlError> {
+    if emu.bus().video_slot().is_none() {
+        return Err(CtlError::unsupported(NO_CARD));
+    }
+    emu.bus_mut().settle_video_slot_outputs();
+    emu.bus()
+        .video_slot_outputs()
+        .into_iter()
+        .find(|o| o.name().eq_ignore_ascii_case(name))
+        .ok_or_else(|| CtlError::not_found(format!("the card has no {name} output")))
+}
+
+/// A card frame resampled to square pixels at its display aspect
+/// (752 x 480 Toaster samples become 640 x 480), opaque.
+fn square_pixels(width: usize, height: usize, pixels: &[u32], aspect: f32) -> (Vec<u32>, usize) {
+    let out_w = ((height as f32 * aspect).round() as usize).max(1);
+    let mut out = Vec::with_capacity(out_w * height);
+    for y in 0..height {
+        let row = &pixels[y * width..(y + 1) * width];
+        for x in 0..out_w {
+            let fx = (x as f32 + 0.5) * width as f32 / out_w as f32 - 0.5;
+            let x0 = (fx.floor().max(0.0) as usize).min(width - 1);
+            let x1 = (x0 + 1).min(width - 1);
+            let t = (fx - x0 as f32).clamp(0.0, 1.0);
+            let a = row[x0].to_le_bytes();
+            let b = row[x1].to_le_bytes();
+            let mix = |i: usize| (f32::from(a[i]) * (1.0 - t) + f32::from(b[i]) * t).round() as u8;
+            out.push(u32::from_le_bytes([mix(0), mix(1), mix(2), 0xFF]));
+        }
+    }
+    (out, out_w)
+}
+
+/// `toaster.capture`: the named outputs as PNGs. With one output `path`
+/// is the file; with both, `-program`/`-preview` go before its extension.
+fn toaster_capture(
+    emu: &mut Emulator,
+    outputs: &[String],
+    path: Option<&std::path::Path>,
+) -> Result<Value, CtlError> {
+    let base = path
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(crate::screenshot::auto_filename);
+    let mut shots = Vec::new();
+    for name in outputs {
+        let output = card_output(emu, name)?;
+        let (w, h, pixels) = output.snapshot().ok_or_else(|| {
+            CtlError::invalid_state(format!(
+                "the {name} output has no picture yet (the switcher has not started)"
+            ))
+        })?;
+        let (square, sw) = square_pixels(w, h, &pixels, output.aspect());
+        let target = if outputs.len() == 1 {
+            base.clone()
+        } else {
+            let stem = base
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("toaster");
+            base.with_file_name(format!("{stem}-{name}.png"))
+        };
+        crate::screenshot::save(&target, &square, sw as u32, h as u32)
+            .map_err(|e| CtlError::io(format!("saving {name}: {e:#}")))?;
+        shots.push(json!({
+            "output": name,
+            "path": target.display().to_string(),
+            "width": sw,
+            "height": h,
+        }));
+    }
+    Ok(json!({"captures": shots}))
+}
+
+/// `toaster.record`.
+fn toaster_record(
+    emu: &mut Emulator,
+    name: &str,
+    action: &str,
+    path: Option<&std::path::Path>,
+) -> Result<Value, CtlError> {
+    let output = card_output(emu, name)?;
+    match action {
+        "start" => {
+            let file = match path {
+                Some(p) => output.start_recording(p).map(|()| p.to_path_buf()),
+                None => output.start_recording_auto(),
+            }
+            .map_err(|e| CtlError::invalid_state(format!("{e:#}")))?;
+            Ok(json!({"output": name, "recording": file.display().to_string()}))
+        }
+        "stop" => {
+            let file = output
+                .stop_recording()
+                .map_err(|e| CtlError::io(format!("{e:#}")))?;
+            Ok(json!({"output": name, "saved": file.map(|f| f.display().to_string())}))
+        }
+        _ => Ok(json!({
+            "output": name,
+            "recording": output.recording_path().map(|f| f.display().to_string()),
+        })),
     }
 }
 
@@ -829,6 +1019,32 @@ pub enum UiWindow {
 pub struct ResumeVerb {
     pub kind: ResumeKind,
     pub collect: Vec<CoreOp>,
+}
+
+impl ResumeVerb {
+    /// When this verb arms the client's reverse-debug capture: before it
+    /// runs for the step family, and for any verb whose `collect` list
+    /// reads the history (`pc_history`), so that the history covers the
+    /// run it reports.
+    pub fn capture_arming(&self) -> CaptureArming {
+        let steps = matches!(
+            self.kind,
+            ResumeKind::Step { .. }
+                | ResumeKind::StepOver
+                | ResumeKind::StepOut
+                | ResumeKind::StepCopper
+                | ResumeKind::StepFrame { .. }
+        );
+        let reads_history = self
+            .collect
+            .iter()
+            .any(|op| op.capture_arming() != CaptureArming::No);
+        if steps || reads_history {
+            CaptureArming::Before
+        } else {
+            CaptureArming::No
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1928,6 +2144,53 @@ pub fn parse_method(method: &str, params: &Value) -> Result<Request, CtlError> {
                 native,
             })
         }
+        "toaster.status" => core(CoreOp::ToasterStatus),
+        "toaster.capture" => {
+            let outputs = match p.str_opt("output")?.as_deref() {
+                None | Some("both") => vec!["program".to_string(), "preview".to_string()],
+                Some(o @ ("program" | "preview")) => vec![o.to_string()],
+                Some(other) => {
+                    return Err(CtlError::invalid_params(format!(
+                        "output must be program|preview|both, got {other}"
+                    )))
+                }
+            };
+            core(CoreOp::ToasterCapture {
+                outputs,
+                path: p.str_opt("path")?.map(PathBuf::from),
+            })
+        }
+        "toaster.record" => {
+            let action = p.str_opt("action")?.unwrap_or_else(|| "status".into());
+            if !matches!(action.as_str(), "start" | "stop" | "status") {
+                return Err(CtlError::invalid_params(format!(
+                    "action must be start|stop|status, got {action}"
+                )));
+            }
+            let output = p.str_opt("output")?.unwrap_or_else(|| "program".into());
+            if !matches!(output.as_str(), "program" | "preview") {
+                return Err(CtlError::invalid_params(format!(
+                    "output must be program|preview, got {output}"
+                )));
+            }
+            core(CoreOp::ToasterRecord {
+                output,
+                action,
+                path: p.str_opt("path")?.map(PathBuf::from),
+            })
+        }
+        "toaster.input" => {
+            let input = p
+                .u64_opt("input")?
+                .ok_or_else(|| CtlError::invalid_params("missing input"))?;
+            if !(1..=4).contains(&input) {
+                return Err(CtlError::invalid_params("input must be 1-4"));
+            }
+            core(CoreOp::ToasterInput {
+                input,
+                file: p.str_opt("file")?,
+            })
+        }
         "capture.digest" => core(CoreOp::Digest),
         "capture.region_digest" => core(CoreOp::RegionDigest {
             rect: parse_frame_rect(&p)?,
@@ -2281,6 +2544,12 @@ fn parse_break_cond(cond: &Value) -> Result<BreakCond, CtlError> {
 }
 
 fn parse_cond_operand(v: &Value) -> Result<CondOperand, CtlError> {
+    // A register name is tried before a number: `d0`-`d7` and `a0`-`a7` are
+    // valid hex strings too, and read as numbers they would be the
+    // constants $D0-$D7 and $A0-$A7 instead of the registers.
+    if let Some(reg) = v.as_str().and_then(cond_register) {
+        return Ok(reg);
+    }
     if let Some(imm) = value_as_u32(v) {
         return Ok(CondOperand::Imm(imm));
     }
@@ -2294,19 +2563,21 @@ fn parse_cond_operand(v: &Value) -> Result<CondOperand, CtlError> {
             "cond operand must be a register name, a number, or {mem: addr}",
         ));
     };
-    let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        "pc" => Ok(CondOperand::Pc),
-        "sr" => Ok(CondOperand::Sr),
-        _ => {
-            let reg = parse_reg_name(&lower)?;
-            Ok(match reg {
-                0..=7 => CondOperand::Data(reg),
-                8..=15 => CondOperand::Addr(reg - 8),
-                _ => unreachable!("parse_reg_name yields 0..=17"),
-            })
-        }
-    }
+    // Not a register and not a number: report it as the register it is not.
+    Err(parse_reg_name(name).err().unwrap_or_else(|| {
+        CtlError::invalid_params("cond operand must be a register name, a number, or {mem: addr}")
+    }))
+}
+
+/// A breakpoint-condition register operand by name (`d0`-`d7`, `a0`-`a7`,
+/// `fp`, `sp`, `sr`, `pc`, in any case), or `None` when `name` is not one.
+fn cond_register(name: &str) -> Option<CondOperand> {
+    Some(match parse_reg_name(name.trim()).ok()? {
+        reg @ 0..=7 => CondOperand::Data(reg),
+        reg @ 8..=15 => CondOperand::Addr(reg - 8),
+        16 => CondOperand::Sr,
+        _ => CondOperand::Pc,
+    })
 }
 
 /// Parse a register selector into the GDB-style register number
@@ -3014,7 +3285,7 @@ pub fn exec_core(emu: &mut Emulator, ctx: &mut SessionCtx, op: &CoreOp) -> Resul
                 })
                 .flatten();
             let entries: Vec<Value> =
-                crate::disasm::dump_copper_list(|a| bus.peek_word_any(a), start, *max)
+                crate::disasm::dump_copper_list(|a| bus.peek_copper_word(a), start, *max)
                     .into_iter()
                     .map(|(addr, text)| {
                         let beam = traced.and_then(|(frame, cols, records)| {
@@ -3611,6 +3882,27 @@ pub fn exec_core(emu: &mut Emulator, ctx: &mut SessionCtx, op: &CoreOp) -> Resul
                 })),
             }))
         }
+        CoreOp::ToasterStatus => {
+            let card = emu
+                .bus_mut()
+                .video_slot_mut()
+                .ok_or_else(|| CtlError::unsupported(NO_CARD))?;
+            Ok(json!({"card": card.name(), "state": card.control_status()}))
+        }
+        CoreOp::ToasterCapture { outputs, path } => toaster_capture(emu, outputs, path.as_deref()),
+        CoreOp::ToasterRecord {
+            output,
+            action,
+            path,
+        } => toaster_record(emu, output, action, path.as_deref()),
+        CoreOp::ToasterInput { input, file } => {
+            let card = emu
+                .bus_mut()
+                .video_slot_mut()
+                .ok_or_else(|| CtlError::unsupported(NO_CARD))?;
+            card.control("input", &json!({"input": input, "file": file}))
+                .map_err(CtlError::invalid_params)
+        }
         CoreOp::ReverseStep { n } => {
             require_time_travel(emu)?;
             let outcome = emu
@@ -3681,8 +3973,22 @@ pub fn stop_snapshot(emu: &Emulator, reason: &str, detail: &str) -> StopEvent {
             .then(|| emu.machine.ui_last_mmio_stop())
             .flatten()
             .map(|access| mmio_access_value(&access)),
+        exception: (reason == "catch")
+            .then(|| emu.machine.ui_last_exception_stop())
+            .flatten()
+            .map(|caught| caught_exception_value(&caught)),
         collect: None,
     }
+}
+
+/// The exception behind a `catch` stop, as the stop report carries it.
+pub fn caught_exception_value(caught: &crate::debugger::CaughtException) -> Value {
+    json!({
+        "vector": caught.vector,
+        "name": crate::debugger::exception_vector_name(caught.vector),
+        "handler": caught.handler,
+        "fault_pc": caught.fault_pc,
+    })
 }
 
 /// One CPU access an MMIO watch saw, as the stop report and `event.mmio`
@@ -3840,7 +4146,7 @@ fn reverse_result(emu: &Emulator, outcome: ReverseOutcome<String>) -> Result<Val
 }
 
 const UAELIB_DISABLED: &str = "uaelib trap not fitted ([emulation] uaelib = false)";
-const NO_CARTRIDGE: &str = "no freezer cartridge fitted ([cartridge] model = \"hrtmon\")";
+const NO_CARTRIDGE: &str = "no freezer cartridge fitted";
 
 /// The `cartridge.get` / `cartridge.freeze` reply body.
 fn cartridge_value(cartridge: &crate::cartridge::Cartridge) -> Value {
@@ -4014,8 +4320,12 @@ fn regs_value(emu: &Emulator) -> Value {
         "a": a,
         "pc": machine.pc(),
         "sr": machine.sr(),
+        "usp": machine.usp(),
         "stopped": machine.stopped(),
     });
+    if let Some(msp) = machine.msp() {
+        value["msp"] = json!(msp);
+    }
     if let Some((fp, fpcr, fpsr, fpiar)) = machine.debug_fpu_registers() {
         value["fpu"] = json!({
             "fp": fp.map(|(sign_exp, mantissa)| {
@@ -4625,6 +4935,55 @@ mod tests {
             Request::Core(op) => op,
             other => panic!("expected core op, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cond_operands_read_register_names_before_hex() {
+        // "d0".."d7" and "a0".."a7" are also valid hex strings; a condition
+        // names the register, not the constants $D0..$A7.
+        for n in 0..8usize {
+            assert_eq!(
+                parse_cond_operand(&json!(format!("d{n}"))).unwrap(),
+                CondOperand::Data(n)
+            );
+            assert_eq!(
+                parse_cond_operand(&json!(format!("A{n}"))).unwrap(),
+                CondOperand::Addr(n)
+            );
+        }
+        assert_eq!(
+            parse_cond_operand(&json!("sp")).unwrap(),
+            CondOperand::Addr(7)
+        );
+        assert_eq!(
+            parse_cond_operand(&json!("fp")).unwrap(),
+            CondOperand::Addr(6)
+        );
+        assert_eq!(parse_cond_operand(&json!("pc")).unwrap(), CondOperand::Pc);
+        assert_eq!(parse_cond_operand(&json!("SR")).unwrap(), CondOperand::Sr);
+        // Numbers and prefixed or non-register hex strings stay immediates.
+        assert_eq!(parse_cond_operand(&json!(5)).unwrap(), CondOperand::Imm(5));
+        assert_eq!(
+            parse_cond_operand(&json!("$D0")).unwrap(),
+            CondOperand::Imm(0xD0)
+        );
+        assert_eq!(
+            parse_cond_operand(&json!("0xA7")).unwrap(),
+            CondOperand::Imm(0xA7)
+        );
+        assert_eq!(
+            parse_cond_operand(&json!("d8")).unwrap(),
+            CondOperand::Imm(0xD8)
+        );
+        assert_eq!(
+            parse_cond_operand(&json!({"mem": "0xC00002"})).unwrap(),
+            CondOperand::Mem(0xC00002)
+        );
+        assert!(parse_cond_operand(&json!("bogus")).is_err());
+        // The whole condition, as the DAP adapter sends it.
+        let cond = parse_break_cond(&json!({"lhs": "d0", "op": "eq", "rhs": 5})).unwrap();
+        assert_eq!(cond.lhs, CondOperand::Data(0));
+        assert_eq!(cond.rhs, CondOperand::Imm(5));
     }
 
     #[test]

@@ -5,10 +5,11 @@ The documentation under this directory is written in
 
 ## Dependencies
 
-- [Node.js](https://nodejs.org/) (CI uses Node 24) and the MyST CLI:
+- [Node.js](https://nodejs.org/) (CI uses Node 24) and the MyST CLI (CI pins
+  `mystmd@1.12.0`):
 
   ```sh
-  npm install -g mystmd
+  npm install -g mystmd@1.12.0
   ```
 
 - [Python 3.11 or later](https://www.python.org/) for version metadata and the
@@ -71,7 +72,7 @@ The helper runs `myst build --pdf` (passing on its own arguments, such as
 tables, and compiles them with `typst`. This avoids the legacy `tablex`
 helper's layout-convergence failures and incorrect page counts in long
 manuals. It also corrects menu arrows emitted as literal `arrow.r` text by
-MyST 1.10. Markdown sources and the downloaded templates are left unchanged.
+MyST 1.10+. Markdown sources and the downloaded templates are left unchanged.
 New tablex features fail the build until an equivalent native mapping is added.
 A slash directly before emphasis (such as `menu/**Open with**`) also fails
 the build: MyST emits it unescaped as `/*`, which Typst reads as a block
@@ -84,10 +85,17 @@ Run the same checks as CI before submitting documentation changes:
 ```sh
 cd docs
 python3 ../tools/prepare-docs.py
-myst build --html --ci --strict --check-links
+myst build --html --ci --strict
 python3 ../tools/build-docs-pdf.py --ci --strict
 test -s _build/exports/copperline.pdf
+myst build --html --ci --strict --check-links
 ```
+
+The last command also checks that every external link resolves. CI runs it
+as an advisory step: an unresolved link shows as a warning on the run (and
+on the PR diff) without failing the job, because rate limiting and
+third-party outages make most of those failures transient. Check a reported
+link by hand before changing it.
 
 The custom-register pages also feed generated Rust data. When editing them,
 run `cargo test --profile ci --locked --lib custom` from the repository root
