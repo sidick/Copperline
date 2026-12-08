@@ -783,6 +783,26 @@ impl RollingCapture {
     }
 }
 
+impl Drop for RollingCapture {
+    /// Like [`TraceCapture`]'s: quitting a session with a boot-time
+    /// `trace_enabled` + `trace_rolling_bytes` capture still leaves the
+    /// buffered tail of the session on disk, with no `c3d.trace_stop` ever
+    /// in the picture (a headless run has no control client). An explicit
+    /// stop/snapshot has already written the same records, so this just
+    /// rewrites that file.
+    fn drop(&mut self) {
+        if self.records.is_empty() {
+            return;
+        }
+        if let Err(e) = self.write_to(&self.path) {
+            log::warn!(
+                "c3d: rolling trace capture {} failed to write on drop: {e}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 /// A `c3d.trace_start`-with-`trigger_texture`-armed-but-not-yet-running
 /// capture: nothing is buffered or written until texture `texture_id` is
 /// bound (`TEX_BIND`) on any context, at which point
@@ -1527,7 +1547,16 @@ impl C3dBoard {
                 };
                 let errors = renderer.execute(&ops, &mut mem);
                 for e in &errors {
-                    if let RenderError::GlError(gl_err) = e {
+                    if matches!(e, RenderError::LimitExceeded(_)) {
+                        // A device resource limit (buffer storage, draw
+                        // size...): GL_OUT_OF_MEMORY, as a real driver
+                        // would say, not silence.
+                        self.contexts[n]
+                            .ctx
+                            .state
+                            .raise_gl_error(state::GlError::OutOfMemory);
+                        log::warn!("c3d: context {n}: {e}");
+                    } else if let RenderError::GlError(gl_err) = e {
                         // Not a render failure -- a GL-semantic error the
                         // op only had the GPU-side state to detect (see
                         // `RenderError::GlError`'s doc comment). Applied
@@ -1775,6 +1804,10 @@ impl C3dBoard {
         path: Option<PathBuf>,
         rolling_bytes: Option<u64>,
     ) {
+        // Arming replaces whatever was capturing (or already armed), as
+        // `trace_start` does: leaving a running capture to be silently
+        // overwritten when the trigger fires would truncate its file.
+        let _ = self.trace_stop();
         self.pending_trigger = Some(PendingTrigger {
             texture_id,
             path,
@@ -4312,6 +4345,67 @@ mod tests {
         assert!(b.trace_trigger_pending().is_some());
         assert!(b.trace_stop().is_none(), "nothing was capturing");
         assert!(b.trace_trigger_pending().is_none(), "stop cancels the trigger");
+    }
+
+    /// A device resource limit tripped in the renderer surfaces to the guest
+    /// as GL_OUT_OF_MEMORY rather than silence.
+    #[test]
+    fn a_renderer_resource_limit_raises_gl_out_of_memory() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context_n(&mut b, &mut h, 0, 0);
+        let opcode_len = |op: u16, words: u32| ((op as u32) << 16) | words;
+        let cmds = [
+            opcode_len(proto::OP_BUFFER_CREATE, 2),
+            1,
+            // id, size (far above the per-buffer cap), null ref
+            opcode_len(proto::OP_BUFFER_DATA, 6),
+            1,
+            0x7FFF_0000,
+            0,
+            0,
+        ];
+        let mut tail = 0u32;
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &cmds);
+        if b.renderer.is_none() {
+            eprintln!("skipping: no wgpu adapter available");
+            return;
+        }
+        assert_eq!(
+            b.read(context_page(0) + creg::GL_ERROR, 4, &mut h),
+            state::GlError::OutOfMemory.to_gl()
+        );
+    }
+
+    /// A rolling capture left running at exit still writes its file, and
+    /// arming a trigger replaces (stops) a capture that was running.
+    #[test]
+    fn a_rolling_capture_is_written_when_dropped_and_arming_a_trigger_stops_a_capture() {
+        let path = std::env::temp_dir().join(format!(
+            "copperline-c3d-rolling-drop-{}.c3dtrace",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut roll = RollingCapture::new(CAPS0, path.clone(), 1 << 20);
+            roll.push(0, 4, vec![0, 0, 0, 0], Vec::new());
+        }
+        assert!(path.exists(), "the buffered capture is written on drop");
+        let _ = std::fs::remove_file(&path);
+
+        let mut b = board();
+        let first = std::env::temp_dir().join(format!(
+            "copperline-c3d-arm-stops-{}.c3dtrace",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&first);
+        b.trace_start(Some(first.clone()), None).expect("arm capture");
+        assert!(b.trace_status().is_some());
+        b.trace_arm_on_texture_bind(9, None, None);
+        assert!(b.trace_status().is_none(), "arming replaced the running capture");
+        assert!(b.trace_trigger_pending().is_some());
+        let _ = std::fs::remove_file(&first);
     }
 
     /// A programmable board's raised limits (8 texture units) survive a

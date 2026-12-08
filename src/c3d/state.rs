@@ -2410,9 +2410,10 @@ impl State {
     /// never touched again (not GL state; see the field's doc comment).
     /// `pub(crate)`: only `board.rs` -- the only layer that knows "which
     /// slot is this" -- ever calls this.
-    // Called only by the board, which a core-only build leaves out.
+    // Called by the board and the trace runner, which a core-only build
+    // leaves out.
     #[cfg_attr(not(feature = "c3d"), allow(dead_code))]
-    pub(crate) fn set_context_index(&mut self, index: u32) {
+    pub fn set_context_index(&mut self, index: u32) {
         self.context_index = index;
     }
 

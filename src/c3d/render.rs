@@ -2121,10 +2121,23 @@ const MAX_ARRAY_DRAW_VERTICES: u32 = 1_000_000;
 /// multi-gigabyte `Vec` allocation, which aborts the whole process.
 const MAX_PROG_DRAW_VERTICES: u64 = 4 * 1024 * 1024;
 
-/// Largest uniform array a linked program (or a `PROGRAM_BINARY` blob) may declare; far above
+/// Most uniform array elements a linked program (or a `PROGRAM_BINARY` blob) may declare in total; far above
 /// any GLES2 `MAX_*_UNIFORM_VECTORS`, it only bounds the default blob
 /// allocated per entry.
 const MAX_PROGRAM_BINARY_ARRAY_SIZE: u32 = 1 << 16;
+
+/// Whether the uniform arrays an interface declares stay within
+/// [`MAX_PROGRAM_BINARY_ARRAY_SIZE`] elements *in total*: each gets a
+/// default value allocated at link, so many large arrays are as bad as one.
+fn uniform_interface_is_bounded(interface: &[InterfaceEntry]) -> bool {
+    interface
+        .iter()
+        .try_fold(0u64, |total, e| {
+            let total = total + u64::from(e.array_size.max(1));
+            (total <= u64::from(MAX_PROGRAM_BINARY_ARRAY_SIZE)).then_some(total)
+        })
+        .is_some()
+}
 
 /// Ceiling for all buffer storage together: each call passing the
 /// per-allocation cap would otherwise still let many buffers exhaust the
@@ -11799,10 +11812,10 @@ impl Renderer {
         // A guest-declared uniform array is sized by the guest: refuse an
         // absurd one here rather than allocate `stride * array_size` bytes
         // of default value for it (the GLSL limits are builtins only).
-        if link_status && interface.iter().any(|e| e.array_size > MAX_PROGRAM_BINARY_ARRAY_SIZE) {
+        if link_status && !uniform_interface_is_bounded(&interface) {
             link_status = false;
             info_log = format!(
-                "a uniform array has more than {MAX_PROGRAM_BINARY_ARRAY_SIZE} elements"
+                "uniform arrays declare more than {MAX_PROGRAM_BINARY_ARRAY_SIZE} elements"
             );
             interface.clear();
             attrib_count = 0;
@@ -11959,10 +11972,11 @@ impl Renderer {
         // and sized by the later UNIFORM/draw paths, so a self-inconsistent
         // one is rejected here, like any other undeserializable blob.
         let interface_is_sound = blob.attrib_count as usize <= blob.interface.len()
-            && blob.interface.iter().all(|e| {
-                e.array_size <= MAX_PROGRAM_BINARY_ARRAY_SIZE
-                    && e.location.checked_add(e.array_size.max(1)).is_some()
-            });
+            && uniform_interface_is_bounded(&blob.interface)
+            && blob
+                .interface
+                .iter()
+                .all(|e| e.location.checked_add(e.array_size.max(1)).is_some());
         if !interface_is_sound {
             fail(
                 slot,
@@ -24617,6 +24631,19 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             0,
             "a format-matching but undeserializable blob should fail like a bad link, not succeed or panic"
         );
+    }
+
+    #[test]
+    fn many_moderate_uniform_arrays_are_bounded_in_total() {
+        let entry = |array_size| InterfaceEntry {
+            location: 0,
+            gl_type: 0,
+            array_size,
+            name: String::new(),
+        };
+        assert!(uniform_interface_is_bounded(&[entry(1), entry(256), entry(0)]));
+        assert!(!uniform_interface_is_bounded(&[entry(40_000), entry(40_000)]));
+        assert!(!uniform_interface_is_bounded(&[entry(u32::MAX), entry(u32::MAX)]));
     }
 
     /// A uniform array's size is the guest's: linking `uniform vec4 u[100000000]`

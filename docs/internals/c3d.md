@@ -421,10 +421,17 @@ project's spec-first loop exists to surface.
   above, fixed in `d494119e`): a format the render path already handles
   correctly, but the capability bitmask never advertised.
 - **Snapshots.** The board serialises in the `ZORR` chunk like every
-  other board: GL state, texture images and surface definitions as
-  plain data; `wgpu` objects are rebuilt on restore (the renderer field
-  itself is `#[serde(skip)]` and recreated lazily on the next doorbell
-  that needs it). No GPU handle is ever in a state.
+  other board: the registers, each context's GL state, and the *shape* of
+  its objects (texture level sizes and formats, which shader/program/
+  buffer ids exist, surface definitions). **Not** the GPU-side contents:
+  texture pixels, shader source and link results, buffer data and
+  renderbuffers live only in the renderer (`#[serde(skip)]`, recreated
+  lazily on the next doorbell), so after a restore the guest's state says
+  an object exists while the renderer holds nothing for it, and draws
+  using it render nothing until the guest re-uploads. A save state is
+  therefore only meaningful at a point where the guest will rebuild its
+  GPU resources (a new frame's setup, a fresh context). No GPU handle is
+  ever in a state.
 - **Trace capture.** `C3dBoard` (`trace_start`/`trace_stop`/`trace_status`,
   `src/c3d/board.rs`) writes a live session to the same `super::trace`
   container (`C3DT`/`RING`/`BLOB` sections) the M1 trace runner and

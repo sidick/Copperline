@@ -380,9 +380,15 @@ fn replay_watching(
                         "trace names more than {MAX_REPLAY_CONTEXTS} distinct ring contexts"
                     ));
                 }
-                let entry = contexts.entry(r.context).or_insert_with(|| ReplayContext {
-                    ctx: Context::new(limits),
-                    ring: Vec::new(),
+                let entry = contexts.entry(r.context).or_insert_with(|| {
+                    let mut ctx = Context::new(limits);
+                    // Each context keeps its own private namespace, as on the
+                    // board: two contexts creating id 1 must not collide.
+                    ctx.state.set_context_index(r.context);
+                    ReplayContext {
+                        ctx,
+                        ring: Vec::new(),
+                    }
                 });
                 // The bytes this RING section carries are exactly what the
                 // guest appended before writing `ring_tail`; place them at
