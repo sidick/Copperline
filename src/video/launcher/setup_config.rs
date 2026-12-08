@@ -29,6 +29,13 @@ pub(super) fn carry_unowned_keys(src: &RawConfig, dst: &mut RawConfig) {
     // `[recording]` has rows on the Recording page (`write_recording_config`);
     // `native_screenshot_button` is retired: read and ignored, never saved.
     dst.zz9k = src.zz9k.clone();
+    // `[c3d]`: only `enabled` has a launcher row; the conformance mask and
+    // the trace-capture keys ride along.
+    dst.c3d.mask_caps = src.c3d.mask_caps.clone();
+    dst.c3d.trace = src.c3d.trace.clone();
+    dst.c3d.trace_enabled = src.c3d.trace_enabled;
+    dst.c3d.trace_rolling_bytes = src.c3d.trace_rolling_bytes;
+    dst.c3d.trace_trigger_texture = src.c3d.trace_trigger_texture;
     dst.display.tv_h_centre = src.display.tv_h_centre;
     dst.display.tv_v_centre = src.display.tv_v_centre;
     dst.display.hidpi_texture = src.display.hidpi_texture;

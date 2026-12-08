@@ -689,6 +689,11 @@ impl MachineSetup {
                     self.z3_ram = 0;
                     self.mb_ram = 0;
                     self.accel_ram = 0;
+                    // The C3D board is a Zorro III card as well.
+                    #[cfg(feature = "c3d")]
+                    {
+                        self.c3d = false;
+                    }
                     if matches!(self.rtg, RtgCard::Z3660 | RtgCard::GraffityZ3) {
                         self.rtg = RtgCard::None;
                     }

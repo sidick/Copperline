@@ -1504,6 +1504,9 @@ impl MachineSetup {
             F::Z3Ram => reason(cpu_is_32bit(self.cpu), "needs 32-bit CPU"),
             // The CPU-slot space at $08000000 is beyond a 24-bit bus too.
             F::AccelRam => reason(cpu_is_32bit(self.cpu), "needs 32-bit CPU"),
+            // The C3D board is a Zorro III card.
+            #[cfg(feature = "c3d")]
+            F::C3d => reason(cpu_is_32bit(self.cpu), "needs 32-bit CPU"),
             // The Zorro II cards (Picasso II/II+, Graffity [Zorro II]) remain
             // available on a 24-bit CPU. The stepper's choice list omits the
             // Zorro III-only cards (Graffity [Zorro III], Z3660) in that case.

@@ -5319,6 +5319,43 @@ fn c3d_board_toggles_and_round_trips() {
     assert_eq!(s.to_raw().c3d.enabled, None);
 }
 
+#[cfg(feature = "c3d")]
+#[test]
+fn the_c3d_row_is_greyed_on_a_24_bit_cpu_and_cycling_to_one_unfits_it() {
+    let mut s = MachineSetup::default();
+    assert_eq!(s.disabled_reason(LauncherField::C3d), Some("needs 32-bit CPU"));
+    s.cpu = CpuModel::M68030;
+    assert_eq!(s.disabled_reason(LauncherField::C3d), None);
+    s.cycle(LauncherField::C3d, true);
+    assert!(s.toggle_value(LauncherField::C3d));
+    for _ in 0..16 {
+        if !s.cpu.has_32bit_bus() {
+            break;
+        }
+        s.cycle(LauncherField::Cpu, true);
+    }
+    assert!(!s.cpu.has_32bit_bus());
+    assert!(!s.toggle_value(LauncherField::C3d), "unfitted with the CPU change");
+}
+
+#[test]
+fn c3d_keys_without_a_launcher_row_survive_a_launcher_save() {
+    let mut raw = RawConfig::default();
+    raw.cpu.model = Some("68030".to_string());
+    raw.c3d.enabled = Some(true);
+    raw.c3d.mask_caps = Some(vec!["transform".to_string()]);
+    raw.c3d.trace = Some("session.c3dtrace".to_string());
+    raw.c3d.trace_enabled = Some(true);
+    raw.c3d.trace_rolling_bytes = Some(1 << 20);
+    raw.c3d.trace_trigger_texture = Some(7);
+    let saved = MachineSetup::from_raw(&raw).unwrap().to_raw();
+    assert_eq!(saved.c3d.mask_caps, raw.c3d.mask_caps);
+    assert_eq!(saved.c3d.trace, raw.c3d.trace);
+    assert_eq!(saved.c3d.trace_enabled, Some(true));
+    assert_eq!(saved.c3d.trace_rolling_bytes, Some(1 << 20));
+    assert_eq!(saved.c3d.trace_trigger_texture, Some(7));
+}
+
 #[test]
 fn hostsocket_keeps_uneditable_keys_across_a_launcher_save() {
     // dns_server/hostname/address/gateway/resolver have no launcher
