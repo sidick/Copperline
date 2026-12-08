@@ -289,6 +289,17 @@ struct ContextSlot {
     alloc: bool,
     enable: bool,
     fence_irq_target: u32,
+    /// Whether the fence interrupt for the current `fence_irq_target` has
+    /// already been raised: the interrupt is an event ("reached or
+    /// passed"), not a level, so clearing its `IRQ_STATUS` bit must not
+    /// have the next register write raise it again. Writing the target
+    /// re-arms it.
+    #[serde(default)]
+    fence_irq_fired: bool,
+    /// Same edge rule for the error bit: raised once per latched error,
+    /// re-armed when `ERROR_CODE` returns to zero.
+    #[serde(default)]
+    error_irq_fired: bool,
 
     /// A fence this context reached whose completion is held back because
     /// a `CAP_SURFACE_GUESTADDR` readback in the same doorbell queued
@@ -434,6 +445,8 @@ impl ContextSlot {
             alloc: false,
             enable: false,
             fence_irq_target: 0,
+            fence_irq_fired: false,
+            error_irq_fired: false,
             deferred_fence: None,
             deferred_fence_ready: None,
             decoded: false,
@@ -799,21 +812,21 @@ fn logical_tail_after(old: u32, appended: usize) -> io::Result<u32> {
         })
 }
 
-/// The `[old_head, new_tail)` span of `ring` the guest appended this
-/// doorbell, unwrapped into one flat byte vector -- wrapping once if the
+/// The `[old_head, new_head)` span of `ring` this doorbell's decode
+/// consumed, unwrapped into one flat byte vector -- wrapping once if the
 /// span crosses the circular buffer's physical end, matching
 /// `RingCursor`'s own `occupied` computation (`ring.rs`) for the same
 /// head/tail pair. `% len` defends against a guest-supplied
 /// `old_head`/`new_tail` that strayed outside `[0, len)` before decode
 /// had a chance to reject it -- a diagnostic capture must never panic on
 /// input the board itself merely logs and moves on from.
-fn appended_ring_bytes(ring: &[u8], old_head: u32, new_tail: u32) -> Vec<u8> {
+fn appended_ring_bytes(ring: &[u8], old_head: u32, end: u32) -> Vec<u8> {
     let len = ring.len();
     if len == 0 {
         return Vec::new();
     }
     let head = old_head as usize % len;
-    let tail = new_tail as usize % len;
+    let tail = end as usize % len;
     if tail >= head {
         ring[head..tail].to_vec()
     } else {
@@ -1267,7 +1280,11 @@ impl C3dBoard {
             GL_ERROR_ACK => {
                 self.contexts[n].ctx.state.ack_gl_error();
             }
-            FENCE_IRQ_TARGET => self.contexts[n].fence_irq_target = value,
+            FENCE_IRQ_TARGET => {
+                let slot = &mut self.contexts[n];
+                slot.fence_irq_target = value;
+                slot.fence_irq_fired = false;
+            }
             // `CAP_SHARED_CONTEXTS`-gated (ignored, stays private, without
             // it -- per the spec's CAPS0 bit-8 row) and "written only
             // while this context has decoded no command since its last
@@ -1462,7 +1479,13 @@ impl C3dBoard {
             // value before the final one supersedes it. Otherwise (the
             // common case: aperture-backed surfaces only) complete every
             // fence immediately, exactly as before this milestone.
-            let deferred = self.pending_dma.len() > queued_before;
+            // A fence behind an earlier submission's still-queued write
+            // (`deferred_fence` not yet taken by the bus) must wait for it
+            // too: fences complete in order, and `FENCE_COMPLETED >= id`
+            // would otherwise also satisfy the earlier, deferred one
+            // before its bytes reached guest RAM.
+            let deferred = self.pending_dma.len() > queued_before
+                || self.contexts[n].deferred_fence.is_some();
             let last_fence = ops.iter().rev().find_map(|op| match op {
                 RenderOp::Fence { id } => Some(*id),
                 _ => None,
@@ -1480,7 +1503,13 @@ impl C3dBoard {
             }
         }
         if capturing {
-            self.record_doorbell(n, old_head, new_tail, &ring_bytes, captured_blobs);
+            // Record what decode actually consumed, `[old_head, new_head)`,
+            // not up to `new_tail`: a context stalled at WAIT_SYNC or
+            // halted on an error leaves the head behind, and the same
+            // bytes would otherwise be recorded again by every retry
+            // doorbell (and replay as duplicate commands).
+            let new_head = self.contexts[n].ctx.ring_head;
+            self.record_doorbell(n, old_head, new_head, &ring_bytes, captured_blobs);
         }
         self.update_irq_status(n);
     }
@@ -1730,11 +1759,11 @@ impl C3dBoard {
         &mut self,
         n: usize,
         old_head: u32,
-        new_tail: u32,
+        new_head: u32,
         ring_bytes: &[u8],
         blobs: Vec<(u32, u32, Vec<u8>)>,
     ) {
-        if let Err(e) = self.try_record_doorbell(n, old_head, new_tail, ring_bytes, blobs) {
+        if let Err(e) = self.try_record_doorbell(n, old_head, new_head, ring_bytes, blobs) {
             log::warn!("c3d: trace capture write failed, stopping capture: {e}");
             self.capture = None;
         }
@@ -1744,7 +1773,7 @@ impl C3dBoard {
         &mut self,
         n: usize,
         old_head: u32,
-        new_tail: u32,
+        new_head: u32,
         ring_bytes: &[u8],
         blobs: Vec<(u32, u32, Vec<u8>)>,
     ) -> io::Result<()> {
@@ -1759,7 +1788,7 @@ impl C3dBoard {
         // (circular) span into that flat numbering -- the bytes
         // themselves are identical either way, only the offsets they are
         // addressed by differ.
-        let appended = appended_ring_bytes(ring_bytes, old_head, new_tail);
+        let appended = appended_ring_bytes(ring_bytes, old_head, new_head);
         match mode {
             CaptureMode::Direct(cap) => {
                 for (space, address, data) in &blobs {
@@ -1806,15 +1835,25 @@ impl C3dBoard {
         if n >= self.contexts.len() {
             return;
         }
-        let slot = &self.contexts[n];
-        let fence_pending = slot.fence_irq_target != 0
-            && slot.ctx.fence_completed.wrapping_sub(slot.fence_irq_target) as i32 >= 0;
-        let error_pending = slot.ctx.error_code != 0;
+        // Without CAP_IRQ (masked off by `[c3d] mask_caps`) nothing is
+        // ever raised, so IRQ_ENABLE can never assert INT2.
+        if self.caps0 & proto::CAP_IRQ == 0 {
+            return;
+        }
+        let slot = &mut self.contexts[n];
         let bit = 1u32 << n;
-        if fence_pending {
+        // Unsigned compare, per FENCE_IRQ_TARGET's spec row.
+        if slot.fence_irq_target != 0
+            && !slot.fence_irq_fired
+            && slot.ctx.fence_completed >= slot.fence_irq_target
+        {
+            slot.fence_irq_fired = true;
             self.irq_status |= bit;
         }
-        if error_pending {
+        if slot.ctx.error_code == 0 {
+            slot.error_irq_fired = false;
+        } else if !slot.error_irq_fired {
+            slot.error_irq_fired = true;
             self.irq_status |= bit << 16;
         }
     }
@@ -3607,6 +3646,33 @@ mod tests {
         out
     }
 
+    /// A halted context leaves RING_HEAD at the offending command, so
+    /// later doorbells must not record that same span again: a replay would
+    /// see the duplicated bytes as extra commands.
+    #[test]
+    fn a_halted_context_does_not_re_record_its_stalled_bytes() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context_n(&mut b, &mut h, 0, 0);
+        let path = std::env::temp_dir().join(format!(
+            "copperline-c3d-trace-halt-test-{}.c3dtrace",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        b.trace_start(Some(path.clone()), None).expect("arm capture");
+        // A zero-length command is E_BAD_LENGTH, which halts the context.
+        let bad_opcode = (proto::OP_FENCE as u32) << 16;
+        let fence = [((proto::OP_FENCE as u32) << 16) | 2, 1];
+        let mut tail = 0u32;
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &[bad_opcode]);
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &fence);
+        assert_ne!(b.read(context_page(0) + creg::ERROR_CODE, 4, &mut h), 0);
+        let status = b.trace_stop().expect("capture was armed");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(status.bytes, 0, "nothing was consumed, so nothing is recorded");
+    }
+
     #[test]
     fn rolling_capture_evicts_the_oldest_doorbell_once_the_byte_budget_is_exceeded() {
         let mut b = board();
@@ -4078,6 +4144,68 @@ mod tests {
         assert!(!b.int2_line());
         b.take_pending_dma_writes();
         assert!(b.int2_line(), "completing the fence must raise its interrupt");
+    }
+
+    /// The fence interrupt is an event, compared unsigned, and only
+    /// exists with CAP_IRQ: clearing the `IRQ_STATUS` bit must stick across
+    /// later register writes, a target of `0xFFFF_FFFF` must not fire at
+    /// `FENCE_COMPLETED == 0`, and a masked CAP_IRQ never asserts INT2.
+    #[test]
+    fn the_fence_interrupt_is_edge_triggered_unsigned_and_gated_on_cap_irq() {
+        let fence1 = [((proto::OP_FENCE as u32) << 16) | 2, 1];
+        let run = |mask_caps: u32, target: u32| {
+            let mut b = C3dBoard::with_masked_caps(0x0200_0000, mask_caps);
+            let mut mem = dummy_mem();
+            let mut h = host(&mut mem);
+            setup_ring_context_n(&mut b, &mut h, 0, 0);
+            b.write(context_page(0) + creg::FENCE_IRQ_TARGET, 4, target, &mut h);
+            b.write(greg::IRQ_ENABLE, 4, 1, &mut h);
+            let mut tail = 0u32;
+            submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &fence1);
+            let raised = b.int2_line();
+            // The guest's ISR clears the bit; an unrelated write follows.
+            b.write(greg::IRQ_STATUS, 4, 1, &mut h);
+            b.write(context_page(0) + creg::GL_ERROR_ACK, 4, 0, &mut h);
+            (raised, b.int2_line())
+        };
+        assert_eq!(run(0, 1), (true, false), "raised once, stays cleared");
+        assert_eq!(run(0, 0xFFFF_FFFF), (false, false), "unsigned compare");
+        assert_eq!(run(proto::CAP_IRQ, 1), (false, false), "no CAP_IRQ, no INT2");
+    }
+
+    /// A fence submitted after one that is still held back for a queued
+    /// guest-address write must wait for it as well: completing it at once
+    /// would also satisfy the earlier fence (`FENCE_COMPLETED >= id`)
+    /// before the readback bytes reached guest RAM.
+    #[test]
+    fn a_fence_behind_a_deferred_fence_is_deferred_too() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context_n(&mut b, &mut h, 0, 0);
+        let opcode_len = |op: u16, words: u32| ((op as u32) << 16) | words;
+        let first = [
+            opcode_len(proto::OP_QUERY, 4),
+            0x0B00,
+            0x0000_0200,
+            0x8000_0000 | 16,
+            opcode_len(proto::OP_FENCE, 2),
+            1,
+        ];
+        let mut tail = 0u32;
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &first);
+        if b.renderer.is_none() {
+            eprintln!("skipping: no wgpu adapter available");
+            return;
+        }
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &[opcode_len(proto::OP_FENCE, 2), 2]);
+        let completed = |b: &mut C3dBoard, h: &mut DeviceHost| {
+            b.read(context_page(0) + creg::FENCE_COMPLETED, 4, h)
+        };
+        assert_eq!(completed(&mut b, &mut h), 0, "both fences wait for the write");
+        b.take_pending_dma_writes();
+        b.take_pending_dma_writes();
+        assert_eq!(completed(&mut b, &mut h), 2);
     }
 
     /// `WAIT_SYNC`'s device-side wait, the real substance of this
