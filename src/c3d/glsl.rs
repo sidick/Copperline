@@ -2990,7 +2990,10 @@ fn eval_if(
                         }
                         // Splice the body's tokens in, as C does: a body need
                         // not be balanced on its own (`((4)`).
-                        if self.depth > 256 || body.is_empty() {
+                        if self.depth > 256 {
+                            return Err("macro expansion in '#if' is too deep".into());
+                        }
+                        if body.is_empty() {
                             return Ok(0);
                         }
                         let body_toks = lex(body);
@@ -3937,6 +3940,104 @@ fn max_nesting(source: &str) -> usize {
     deepest.max(longest_run)
 }
 
+/// Cheap structural bounds on (macro-expanded) shader text, for the axes
+/// the bracket/unary nesting measure misses: a left-deep chain of binary
+/// operators or `else if`s recurses once per element, and nested structs
+/// with several members each multiply the work per level (`struct S2 {
+/// S1 a; S1 b; }` ...). Real shaders are nowhere near these.
+fn complexity_exceeded(source: &str) -> Option<String> {
+    const MAX_OPERATORS: usize = 20_000;
+    const MAX_ELSE: usize = 4_096;
+    const MAX_STRUCT_FLATTENED_MEMBERS: u64 = 65_536;
+
+    let operators = source
+        .chars()
+        .filter(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '=' | '!' | '?'))
+        .count();
+    if operators > MAX_OPERATORS {
+        return Some(format!("shader has more than {MAX_OPERATORS} operators"));
+    }
+    if source.matches("else").count() > MAX_ELSE {
+        return Some(format!("shader has more than {MAX_ELSE} `else` branches"));
+    }
+
+    // A declared array size is guest text too: `float a[100000000]` costs
+    // memory at pipeline creation however little source it takes.
+    const MAX_ARRAY_LEN: u64 = 65_536;
+    for part in source.split('[').skip(1) {
+        let digits: String = part.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        if digits.parse::<u64>().map_or(digits.len() > 10, |n| n > MAX_ARRAY_LEN) {
+            return Some(format!("an array is declared with more than {MAX_ARRAY_LEN} elements"));
+        }
+    }
+
+    // `struct NAME { type member[N]; ... }`: flattened member count per
+    // struct, with an unknown type counting 1.
+    let mut structs: std::collections::HashMap<String, Vec<(String, u64)>> =
+        std::collections::HashMap::new();
+    let mut rest = source;
+    while let Some(at) = find_word(rest, "struct") {
+        let after = &rest[at + "struct".len()..];
+        rest = after;
+        let Some(open) = after.find('{') else { break };
+        let name = after[..open].trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let Some(close) = after[open..].find('}') else { break };
+        let body = &after[open + 1..open + close];
+        let members = body
+            .split(';')
+            .filter_map(|decl| {
+                let mut words = decl
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '['))
+                    .filter(|w| !w.is_empty() && !matches!(*w, "highp" | "mediump" | "lowp"));
+                let ty = words.next()?.to_string();
+                let count = decl
+                    .split('[')
+                    .skip(1)
+                    .filter_map(|part| part.split(']').next()?.trim().parse::<u64>().ok())
+                    .product::<u64>()
+                    .max(1);
+                // `float a, b;` declares several members of one type.
+                let declarators = decl.matches(',').count() as u64 + 1;
+                Some((ty, count.saturating_mul(declarators)))
+            })
+            .collect::<Vec<_>>();
+        structs.insert(name.to_string(), members);
+    }
+    fn flattened(
+        name: &str,
+        structs: &std::collections::HashMap<String, Vec<(String, u64)>>,
+        memo: &mut std::collections::HashMap<String, u64>,
+        depth: u32,
+    ) -> u64 {
+        if let Some(&n) = memo.get(name) {
+            return n;
+        }
+        let Some(members) = structs.get(name) else {
+            return 1;
+        };
+        if depth > 64 {
+            return u64::MAX;
+        }
+        let total = members.iter().fold(0u64, |acc, (ty, count)| {
+            acc.saturating_add(flattened(ty, structs, memo, depth + 1).saturating_mul(*count))
+        });
+        memo.insert(name.to_string(), total);
+        total
+    }
+    let mut memo = std::collections::HashMap::new();
+    for name in structs.keys() {
+        if flattened(name, &structs, &mut memo, 0) > MAX_STRUCT_FLATTENED_MEMBERS {
+            return Some(format!(
+                "struct '{name}' flattens to more than {MAX_STRUCT_FLATTENED_MEMBERS} members"
+            ));
+        }
+    }
+    None
+}
+
 fn compile_cube_unbounded(
     source: &str,
     stage: ShaderStage,
@@ -3960,6 +4061,9 @@ fn compile_cube_unbounded(
         Ok(text) => text,
         Err(e) => return CompileResult::Err(e),
     };
+    if let Some(why) = complexity_exceeded(&expanded) {
+        return CompileResult::Err(why);
+    }
     if max_nesting(&expanded) > nesting_limit {
         return CompileResult::Err(format!(
             "shader is nested more than {nesting_limit} levels deep after macro expansion"
@@ -5603,6 +5707,49 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
     }
 
+    /// The `##` path copies an argument per use too, and rescanning a long
+    /// run of object-like macro references must not be quadratic.
+    #[test]
+    fn token_pasting_repeats_are_charged_and_object_macro_rescans_are_linear() {
+        let mut src = String::from("precision mediump float;\n#define A0 ab\n");
+        for i in 1..=14 {
+            src.push_str(&format!("#define A{i} A{} A{}\n", i - 1, i - 1));
+        }
+        src.push_str(&format!("#define D(x) {}\n", "x##q ".repeat(1500)));
+        src.push_str("void main() { gl_FragColor = vec4(D(A14)); }\n");
+        let start = std::time::Instant::now();
+        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "paste took {:?}", start.elapsed());
+
+        let mut src = String::from("precision mediump float;\n#define P0 1.0\n");
+        src.push_str(&format!("#define P1 {}\n", "P0 ".repeat(20_000)));
+        src.push_str("void main() { gl_FragColor = vec4(0.0); }\n");
+        let start = std::time::Instant::now();
+        let _ = compile(&src, ShaderStage::Fragment);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "rescan took {:?}", start.elapsed());
+    }
+
+    /// Nested structs with two members each double the compile work per
+    /// level (28 levels took minutes): refused by size, in microseconds.
+    #[test]
+    fn exponentially_nested_structs_and_operator_chains_are_refused_up_front() {
+        let mut src = String::from("precision mediump float;\nstruct S0 { float a; float b; };\n");
+        for i in 1..=28 {
+            src.push_str(&format!("struct S{i} {{ S{} a; S{} b; }};\n", i - 1, i - 1));
+        }
+        src.push_str("void main() { S28 v; gl_FragColor = vec4(0.0); }\n");
+        let start = std::time::Instant::now();
+        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+        let chain = format!("precision mediump float;\nvoid main() {{ gl_FragColor = vec4(1.0{}); }}\n", "+1.0".repeat(25_000));
+        assert!(matches!(compile(&chain, ShaderStage::Fragment), CompileResult::Err(_)));
+        let big_array = "precision mediump float;\nvoid main() { float a[100000000]; gl_FragColor = vec4(a[1]); }\n";
+        assert!(matches!(compile(big_array, ShaderStage::Fragment), CompileResult::Err(_)));
+        // Ordinary shaders with structs are unaffected.
+        let ok = "precision mediump float;\nstruct L { vec3 dir; float k[4]; };\nuniform L light;\nvoid main() { gl_FragColor = vec4(light.dir, light.k[1]); }\n";
+        assert!(compile(ok, ShaderStage::Fragment).is_ok());
+    }
+
     #[test]
     fn nesting_is_measured_by_brackets_and_operator_runs() {
         assert_eq!(max_nesting("a(b(c))"), 2);
@@ -5619,7 +5766,7 @@ mod tests {
         for expr in [
             format!("{}1.0{}", "(".repeat(2000), ")".repeat(2000)),
             format!("{}1.0", "-".repeat(50_000)),
-            format!("1.0{}", "+1.0".repeat(20_000)),
+            format!("1.0{}", "+1.0".repeat(25_000)),
         ] {
             let _ = compile(&wrap(expr), ShaderStage::Fragment);
         }

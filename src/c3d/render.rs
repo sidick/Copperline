@@ -14314,13 +14314,9 @@ impl Renderer {
     /// `SurfaceReadback` writes through `Memory` in the surface's own wire
     /// format instead -- this is the convenience path a runner uses
     /// directly against the renderer.
-    /// Always resolves against `Namespace::Private(0)` -- every caller
-    /// (every test in this module, and `c3d-trace`'s runner) only ever
-    /// drives a single context, context index `0`, so this is exactly
-    /// the surface that context's own `SET_DRAW_SURFACE`/`SURFACE_DEFINE`
-    /// calls populated. A multi-context test or tool reading a surface
-    /// back would need its own context-aware accessor; none exists yet
-    /// because nothing has needed one.
+    /// Resolves against context `0`'s surfaces (the single-context case the
+    /// tests in this module drive); a multi-context caller, like
+    /// `c3d-trace`'s runner, uses [`Self::read_context_surface_rgba8`].
     pub fn read_surface_rgba8(&self, id: u32) -> Result<(u32, u32, Vec<u8>), RenderError> {
         self.read_context_surface_rgba8(0, id)
     }
@@ -24656,8 +24652,9 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         assert!(!uniform_interface_is_bounded(&[entry(u32::MAX), entry(u32::MAX)]));
     }
 
-    /// A uniform array's size is the guest's: linking `uniform vec4 u[100000000]`
-    /// must fail rather than allocate its default value (1.6 GB).
+    /// Uniform array sizes are the guest's: arrays that are each within bounds
+    /// but together far past them must fail to link rather than allocate
+    /// their default values.
     #[test]
     fn linking_a_program_with_an_absurd_uniform_array_fails() {
         let mut renderer = match Renderer::new() {
@@ -24670,7 +24667,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         };
         let ns = Namespace::Private(0);
         let vs = b"attribute vec4 p;\nvoid main() { gl_Position = p; }\n";
-        let fs = b"precision mediump float;\nuniform vec4 u[100000000];\nvoid main() { gl_FragColor = u[3]; }\n";
+        let fs = b"precision mediump float;\nuniform vec4 u[40000];\nuniform vec4 v[40000];\nvoid main() { gl_FragColor = u[3] + v[7]; }\n";
         let mut mem = TestMemory::new(16384);
         for (id, kind, src, at) in [
             (1, state::ShaderKind::Vertex, &vs[..], 0x1000u32),

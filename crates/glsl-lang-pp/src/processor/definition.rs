@@ -176,7 +176,12 @@ impl Definition {
                         // unwrap: try_as_str after into_unescaped
                         args.get(input_text.try_as_str().unwrap())
                     }) {
-                        current_arg = Some(value.iter());
+                        // A `##` body that repeats a parameter copies its
+                        // whole argument each time: charged like the plain
+                        // substitution path.
+                        if charge_expansion(value.len()) {
+                            current_arg = Some(value.iter());
+                        }
                         continue;
                     }
                 }
@@ -789,6 +794,23 @@ impl<'d> MacroInvocation<'d> {
                     })
                     .and_then(|ident| current_state.definitions.get(ident.as_ref()))
                     {
+                        // Copperline: an object-like macro takes no arguments,
+                        // so there is nothing to parse -- and cloning the rest
+                        // of the token list for it made rescanning an
+                        // N-token expansion O(N^2).
+                        if definition.object_like() {
+                            let invocation = MacroInvocation {
+                                definition,
+                                tokens: MacroCall::Object,
+                                range: range.unwrap_or_else(|| token.text_range()),
+                            };
+                            result.extend(invocation.substitute_inner(
+                                current_state,
+                                location,
+                                subs_stack,
+                            ));
+                            continue;
+                        }
                         match MacroInvocation::parse_nested(
                             definition,
                             token.clone(),

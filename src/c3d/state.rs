@@ -2288,6 +2288,10 @@ pub struct Rekey {
     pub new: u32,
 }
 
+/// Most texels (width x height, summed over every defined level of every
+/// texture in a namespace) a guest may define: 128 Mi, 512 MiB of RGBA8.
+const MAX_TOTAL_TEXELS: u64 = 128 * 1024 * 1024;
+
 /// Renderbuffer ids at or above this are objects deleted while still attached
 /// to a framebuffer; see [`State::renderbuffer_destroy`]. The wire limit
 /// (`MAX_RENDERBUFFERS`) is far below it.
@@ -3408,6 +3412,24 @@ impl State {
             return Err(GlError::InvalidOperation);
         }
         let mut textures = self.textures.borrow_mut();
+        // Total texel budget over every texture in the namespace: each is
+        // within its own size limit, but thousands of them together would
+        // exhaust the host's GPU/host memory (and abort on allocation
+        // failure). Counted at the widest texel format.
+        let others: u64 = textures
+            .iter()
+            .flat_map(|(tid, t)| {
+                t.levels
+                    .iter()
+                    .filter(move |((f, l), _)| !(*tid == id && *f == face && *l == level))
+                    .map(|(_, lv)| u64::from(lv.width) * u64::from(lv.height))
+            })
+            .sum();
+        if others.saturating_add(u64::from(width) * u64::from(height)) > MAX_TOTAL_TEXELS {
+            drop(textures);
+            self.raise_gl_error(GlError::OutOfMemory);
+            return Err(GlError::OutOfMemory);
+        }
         let tex = textures
             .get_mut(&id)
             .expect("just checked contains_key above");
@@ -6981,6 +7003,27 @@ mod tests {
     /// A retired texture sits in the shared map but is attached only by its
     /// owner's framebuffers: another context in the group, whose own
     /// framebuffers never reference it, must not collect it.
+    #[test]
+    fn defining_levels_past_the_total_texel_budget_is_out_of_memory() {
+        let mut s = state();
+        for id in 1..=33 {
+            s.tex_create(id);
+        }
+        // 32 x 4 Mi texels = the whole 128 Mi budget...
+        for id in 1..=32 {
+            s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+        }
+        // ...so one more texel's worth is refused, replacing a level is not.
+        assert_eq!(
+            s.define_tex_level(33, 0, TexFormat::Rgba8, 1, 1),
+            Err(GlError::OutOfMemory)
+        );
+        assert_eq!(s.gl_error(), GlError::OutOfMemory.to_gl());
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 4, 4).unwrap();
+        s.define_tex_level(33, 0, TexFormat::Rgba8, 1, 1).unwrap();
+    }
+
     #[test]
     fn another_contexts_retired_texture_is_not_collected_by_a_share_group_member() {
         let mut a = state();
