@@ -133,7 +133,7 @@ use super::proto;
 use super::render::{
     probe_bc_compression_supported, MemLoc, Memory, RenderError, Renderer,
 };
-use super::ring::DeviceConfig;
+use super::ring::{self, DeviceConfig};
 use super::state;
 use super::trace::TraceWriter;
 use crate::zorro_device::{DeviceHost, ZorroDevice};
@@ -305,6 +305,12 @@ struct ContextSlot {
     deferred_fence: Option<u32>,
     #[serde(skip)]
     deferred_fence_ready: Option<u32>,
+    /// Whether this context has decoded any ring bytes since its last
+    /// `ALLOC` transition: what `SHARE_GROUP`'s "written only before the first
+    /// decoded command" rule asks, which `ring_head == 0` cannot answer (a
+    /// `RING_SIZE` write rewinds the head, and so does the ring's wrap).
+    #[serde(default)]
+    decoded: bool,
 }
 
 /// One share group's live storage, as `board.rs` sees it: `Weak` handles
@@ -430,6 +436,7 @@ impl ContextSlot {
             fence_irq_target: 0,
             deferred_fence: None,
             deferred_fence_ready: None,
+            decoded: false,
         }
     }
 }
@@ -777,6 +784,19 @@ struct PendingTrigger {
     texture_id: u32,
     path: Option<PathBuf>,
     rolling_bytes: Option<u64>,
+}
+
+/// A capture's monotonic per-context ring offset after `appended` more
+/// bytes. The trace container addresses a ring by a `u32`, so a capture
+/// past 4 GiB for one context cannot be represented: an error here stops
+/// the capture (see `record_doorbell`) instead of wrapping the offsets.
+fn logical_tail_after(old: u32, appended: usize) -> io::Result<u32> {
+    u32::try_from(appended)
+        .ok()
+        .and_then(|n| old.checked_add(n))
+        .ok_or_else(|| {
+            io::Error::other("trace capture exceeds the container's 4 GiB ring offset for one context")
+        })
 }
 
 /// The `[old_head, new_tail)` span of `ring` the guest appended this
@@ -1229,7 +1249,9 @@ impl C3dBoard {
             RING_SIZE => {
                 // "Written only while ENABLE is clear; writing it also
                 // resets RING_HEAD and RING_TAIL to 0."
-                if !self.contexts[n].enable {
+                // A length above `MAX_RING_SIZE` is not a legal ring; the
+                // write is discarded rather than sizing a host buffer by it.
+                if !self.contexts[n].enable && value & 0x7FFF_FFFF <= RING_SIZE_LIMIT {
                     self.contexts[n].ctx.ring_size = value;
                     self.contexts[n].ctx.ring_head = 0;
                     self.contexts[n].ctx.ring_tail = 0;
@@ -1250,13 +1272,13 @@ impl C3dBoard {
             // it -- per the spec's CAPS0 bit-8 row) and "written only
             // while this context has decoded no command since its last
             // ALLOC transition" -- the same immutability shape `RING_SIZE`
-            // already enforces above, just against `ring_head == 0`
-            // (nothing consumed yet) rather than `!enable`. Falling through
+            // already enforces above, just against `decoded` (nothing
+            // consumed yet) rather than `!enable`. Falling through
             // to the `_` arm's no-op when the guard fails is exactly a
             // discarded write, the same as every other gated case here.
             SHARE_GROUP
                 if self.caps0 & proto::CAP_SHARED_CONTEXTS != 0
-                    && self.contexts[n].ctx.ring_head == 0 =>
+                    && !self.contexts[n].decoded =>
             {
                 if value == 0 {
                     self.contexts[n].ctx.state.set_private();
@@ -1368,6 +1390,9 @@ impl C3dBoard {
                     }
                 }
                 proto::RefSpace::Guest => {
+                    if r.length > ring::MAX_GUEST_REF_BYTES {
+                        return None;
+                    }
                     let mut buf = vec![0u8; r.length as usize];
                     host.dma_read(r.address, &mut buf);
                     buf
@@ -1391,6 +1416,12 @@ impl C3dBoard {
             &mut call_storage,
             &mut fetch_call_buffer,
         );
+        {
+            let slot = &mut self.contexts[n];
+            slot.decoded |= slot.ctx.ring_head != old_head
+                || slot.ctx.error_code != 0
+                || slot.ctx.halted;
+        }
         self.check_trace_trigger(n);
 
         if !ops.is_empty() {
@@ -1737,7 +1768,7 @@ impl C3dBoard {
                     cap.bytes += data.len() as u64;
                 }
                 let old_logical = *cap.logical_tail.get(&n).unwrap_or(&0);
-                let new_logical = old_logical + appended.len() as u32;
+                let new_logical = logical_tail_after(old_logical, appended.len())?;
                 cap.writer.ring(n as u32, new_logical, &appended)?;
                 cap.logical_tail.insert(n, new_logical);
                 cap.rings += 1;
@@ -1745,7 +1776,7 @@ impl C3dBoard {
             }
             CaptureMode::Rolling(roll) => {
                 let old_logical = *roll.logical_tail.get(&n).unwrap_or(&0);
-                let new_logical = old_logical + appended.len() as u32;
+                let new_logical = logical_tail_after(old_logical, appended.len())?;
                 roll.push(n as u32, new_logical, appended, blobs);
                 roll.logical_tail.insert(n, new_logical);
             }
@@ -1864,6 +1895,9 @@ impl Memory for ApertureMemory<'_, '_> {
             // ring.rs's own note that reachability of a space-1 address
             // is a higher layer's concern it cannot itself validate.
             MemLoc::Guest(addr) => {
+                if len > ring::MAX_GUEST_REF_BYTES as usize {
+                    return None;
+                }
                 self.guest_scratch.resize(len, 0);
                 self.host.dma_read(addr, &mut self.guest_scratch);
                 if let Some(cap) = self.capture.as_deref_mut() {
@@ -1988,9 +2022,13 @@ impl ZorroDevice for C3dBoard {
         // batch this returns, so "ready" entries left over from the
         // *previous* call are now safe to complete, and this call's own
         // newly-queued writes become "ready" for the *next* call.
-        for slot in &mut self.contexts {
-            if let Some(id) = slot.deferred_fence_ready.take() {
-                slot.ctx.complete_fence(id);
+        for n in 0..self.contexts.len() {
+            if let Some(id) = self.contexts[n].deferred_fence_ready.take() {
+                self.contexts[n].ctx.complete_fence(id);
+                // The completion may reach `FENCE_IRQ_TARGET`: nothing else
+                // runs between this tick and the guest's next register
+                // access to recompute the interrupt bits.
+                self.update_irq_status(n);
             }
         }
         for slot in &mut self.contexts {
@@ -3949,6 +3987,97 @@ mod tests {
             "context 0 stayed private (its late join was ignored), so context \
              1's real group-5 membership still cannot see context 0's sync id"
         );
+    }
+
+    #[test]
+    fn a_capture_offset_that_would_pass_4_gib_is_an_error_not_a_wrap() {
+        assert_eq!(logical_tail_after(10, 20).unwrap(), 30);
+        assert_eq!(logical_tail_after(u32::MAX - 4, 4).unwrap(), u32::MAX);
+        assert!(logical_tail_after(u32::MAX - 3, 4).is_err());
+        assert!(logical_tail_after(0, usize::MAX).is_err());
+    }
+
+    /// `SHARE_GROUP` is writable only before a context's first decoded
+    /// command. A `RING_SIZE` write while disabled rewinds `ring_head` to 0,
+    /// which must not re-open the window.
+    #[test]
+    fn ctx_share_group_stays_locked_after_a_ring_size_write_rewinds_the_head() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context_n(&mut b, &mut h, 0, 0);
+        let mut tail = 0u32;
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &fence_sync_create_cmd(1));
+        // Disable the ring, resize it (head and tail go back to 0), and
+        // try to join a group.
+        b.write(context_page(0) + creg::CONTROL, 4, CTX_CONTROL_ALLOC, &mut h);
+        b.write(context_page(0) + creg::RING_SIZE, 4, 0x1000, &mut h);
+        assert_eq!(b.read(context_page(0) + creg::RING_HEAD, 4, &mut h), 0);
+        b.write(context_page(0) + creg::SHARE_GROUP, 4, 5, &mut h);
+        assert_eq!(
+            b.read(context_page(0) + creg::SHARE_GROUP, 4, &mut h),
+            0,
+            "a context that has decoded commands cannot change share group"
+        );
+    }
+
+    /// A `RING_SIZE` above `MAX_RING_SIZE` sizes a host buffer at every
+    /// doorbell, so it is discarded instead of stored.
+    #[test]
+    fn a_ring_size_above_max_ring_size_is_discarded() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        b.write(context_page(0) + creg::CONTROL, 4, CTX_CONTROL_ALLOC, &mut h);
+        b.write(context_page(0) + creg::RING_SIZE, 4, 0x1000, &mut h);
+        for bad in [RING_SIZE_LIMIT + 4, 0x7FFF_FFFF, 0xFFFF_FFFF] {
+            b.write(context_page(0) + creg::RING_SIZE, 4, bad, &mut h);
+            assert_eq!(
+                b.read(context_page(0) + creg::RING_SIZE, 4, &mut h),
+                0x1000,
+                "RING_SIZE {bad:#x} must leave the previous size in place"
+            );
+        }
+        b.write(context_page(0) + creg::RING_SIZE, 4, RING_SIZE_LIMIT, &mut h);
+        assert_eq!(
+            b.read(context_page(0) + creg::RING_SIZE, 4, &mut h),
+            RING_SIZE_LIMIT
+        );
+    }
+
+    /// A fence held back for a guest-address readback completes in a bus
+    /// tick; if it reaches `FENCE_IRQ_TARGET` the interrupt must rise then,
+    /// not at the next unrelated register write.
+    #[test]
+    fn a_deferred_fence_raises_its_interrupt_when_it_completes() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context_n(&mut b, &mut h, 0, 0);
+        b.write(context_page(0) + creg::FENCE_IRQ_TARGET, 4, 1, &mut h);
+        b.write(greg::IRQ_ENABLE, 4, 1, &mut h);
+        let opcode_len = |op: u16, words: u32| ((op as u32) << 16) | words;
+        let cmds = [
+            opcode_len(proto::OP_QUERY, 4),
+            0x0B00, // GL_CURRENT_COLOR
+            0x0000_0200,
+            0x8000_0000 | 16, // guest-space destination
+            opcode_len(proto::OP_FENCE, 2),
+            1,
+        ];
+        let mut tail = 0u32;
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &cmds);
+        if b.renderer.is_none() {
+            eprintln!("skipping: no wgpu adapter available");
+            return;
+        }
+        assert!(!b.int2_line(), "the fence is held back until the write lands");
+        // Two drains: the queued write becomes ready, then the fence completes.
+        let writes = b.take_pending_dma_writes();
+        assert_eq!(writes.len(), 1);
+        assert!(!b.int2_line());
+        b.take_pending_dma_writes();
+        assert!(b.int2_line(), "completing the fence must raise its interrupt");
     }
 
     /// `WAIT_SYNC`'s device-side wait, the real substance of this

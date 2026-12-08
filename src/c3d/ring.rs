@@ -297,6 +297,12 @@ pub enum Step<'a> {
 /// Word count of a ref (`word A` + `word B`).
 const REF_WORDS: u32 = 2;
 
+/// The most bytes a guest-space reference may name. A guest-supplied length
+/// sizes a host buffer, so it is bounded: this is above the largest texture
+/// the device accepts (a 2048 x 2048 RGBA32F level is 64 MiB) and well below
+/// anything that could exhaust the host.
+pub const MAX_GUEST_REF_BYTES: u32 = 0x0800_0000;
+
 /// Decodes commands from `ring[head..]` up to `tail`, advancing `head` as
 /// it goes. `ring` must be exactly `RING_SIZE` bytes (a context's whole
 /// ring, whichever address space it lives in -- the caller resolves
@@ -2319,7 +2325,7 @@ impl<'a> RingCursor<'a> {
         }
         match r.space {
             RefSpace::Guest => {
-                if !self.config.guestmem {
+                if !self.config.guestmem || r.length > MAX_GUEST_REF_BYTES {
                     return Err(self.raise(ErrorCode::BadRef, start));
                 }
             }
@@ -4485,6 +4491,21 @@ mod tests {
         let ring = ring_with(4096, 0, &words);
         let (mut steps, _) = decode_all(&ring, 0, 16, config(false));
         assert_eq!(steps.remove(0), err(ErrorCode::BadRef, 0, false));
+    }
+
+    #[test]
+    fn a_guest_space_ref_longer_than_the_device_limit_is_e_bad_ref() {
+        // The length sizes a host buffer, so it is bounded.
+        for (len, ok) in [(MAX_GUEST_REF_BYTES, true), (MAX_GUEST_REF_BYTES + 4, false), (0x7FFF_FFFC, false)] {
+            let words = [header(OP_QUERY, 4), 0x2000, 0x0020_0000, 0x8000_0000 | len];
+            let ring = ring_with(4096, 0, &words);
+            let (mut steps, _) = decode_all(&ring, 0, 16, config(true));
+            match (steps.remove(0), ok) {
+                (Step::Command(Command::Query { dest, .. }), true) => assert_eq!(dest.length, len),
+                (step, false) => assert_eq!(step, err(ErrorCode::BadRef, 0, false)),
+                (other, _) => panic!("length {len:#x}: unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]
