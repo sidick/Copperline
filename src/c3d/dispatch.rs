@@ -1732,11 +1732,15 @@ impl Context {
                     return;
                 }
                 if self.state.texture(id).is_some() {
-                    self.state.tex_generate_mip_shapes(id);
-                    out.push(RenderOp::TexGenerateMips {
-                        id,
-                        namespace: self.state.namespace(),
-                    });
+                    // A chain refused for exceeding the storage budget leaves
+                    // no shapes (and GL_OUT_OF_MEMORY): the GPU must not
+                    // allocate it either.
+                    if self.state.tex_generate_mip_shapes(id) {
+                        out.push(RenderOp::TexGenerateMips {
+                            id,
+                            namespace: self.state.namespace(),
+                        });
+                    }
                 } else {
                     self.state.raise_gl_error(GlError::InvalidOperation);
                 }
@@ -3756,6 +3760,29 @@ mod tests {
         assert_eq!(ctx.error_code, ErrorCode::NoSurface as u32);
         assert!(!ctx.halted, "E_NO_SURFACE skips, it does not halt");
         assert!(out.is_empty(), "no render op for a rejected copy");
+    }
+
+    /// A mip chain the state refuses (over the storage budget) must not
+    /// reach the renderer either.
+    #[test]
+    fn a_mip_chain_refused_by_the_storage_budget_emits_no_render_op() {
+        let mut ctx = context();
+        for id in 1..=32 {
+            ctx.state.tex_create(id);
+            ctx.state
+                .define_tex_level(id, 0, state::TexFormat::Rgba8, 2048, 2048)
+                .unwrap();
+        }
+        let commands = [cmd(OP_TEX_GENERATE_MIPS, &[1])];
+        let total: u32 = commands.iter().map(|c| c.len() as u32).sum();
+        let ring = ring_of(&commands);
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &config(), &mut out);
+        assert!(
+            out.iter().all(|op| !matches!(op, RenderOp::TexGenerateMips { .. })),
+            "no GPU chain for a refused one: {out:?}"
+        );
+        assert_eq!(ctx.state.gl_error(), GlError::OutOfMemory.to_gl());
     }
 
     /// A colour framebuffer source cannot become depth storage for a cube

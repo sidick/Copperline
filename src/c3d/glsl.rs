@@ -3873,11 +3873,16 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
     // When that stack cannot be had (see below): small and shallow only.
     const INLINE_MAX_SOURCE_BYTES: usize = 8 * 1024;
     const INLINE_MAX_NESTING: usize = 128;
+    // A left-deep operator chain recurses on the caller's own small stack
+    // there: about a thousand terms is safe, and an 8 KiB shader (the
+    // inline size cap) can hold no more than that.
+    const INLINE_MAX_OPERATORS: usize = 1024;
     // With the big stack: well past anything real, far below what the
     // stack can take (a few KiB of frames per level). Measured on the
     // *expanded* text, since macros can multiply a short source into
     // hundreds of thousands of nested operators.
     const THREAD_MAX_NESTING: usize = 16 * 1024;
+    const THREAD_MAX_OPERATORS: usize = 20_000;
     if source.len() > MAX_SOURCE_BYTES {
         return CompileResult::Err(format!(
             "shader source is {} bytes, over the {MAX_SOURCE_BYTES}-byte limit",
@@ -3894,7 +3899,7 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
             .name("c3d-glsl-compile".into())
             .stack_size(COMPILE_STACK_BYTES)
             .spawn_scoped(scope, || {
-                compile_cube_unbounded(source, stage, cube_as_array, THREAD_MAX_NESTING)
+                compile_cube_unbounded(source, stage, cube_as_array, THREAD_MAX_NESTING, THREAD_MAX_OPERATORS)
             });
         match spawned {
             Ok(handle) => handle
@@ -3908,7 +3913,13 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
                 if source.len() > INLINE_MAX_SOURCE_BYTES {
                     CompileResult::Err("shader too large to compile on this host".into())
                 } else {
-                    compile_cube_unbounded(source, stage, cube_as_array, INLINE_MAX_NESTING)
+                    compile_cube_unbounded(
+                        source,
+                        stage,
+                        cube_as_array,
+                        INLINE_MAX_NESTING,
+                        INLINE_MAX_OPERATORS,
+                    )
                 }
             }
         }
@@ -3966,10 +3977,7 @@ fn array_len_literal(after_bracket: &str) -> Option<u64> {
     Some(product)
 }
 
-fn complexity_exceeded(source: &str, nesting_limit: usize) -> Option<String> {
-    // Without the big compile stack (the small nesting limit) a left-deep
-    // operator chain recurses on the emulator's own thread: allow far fewer.
-    let max_operators: usize = if nesting_limit <= 128 { 256 } else { 20_000 };
+fn complexity_exceeded(source: &str, max_operators: usize) -> Option<String> {
     const MAX_ELSE: usize = 4_096;
     const MAX_STRUCT_FLATTENED_MEMBERS: u64 = 65_536;
 
@@ -4006,7 +4014,14 @@ fn complexity_exceeded(source: &str, nesting_limit: usize) -> Option<String> {
     let mut rest = source;
     while let Some(at) = find_word(rest, "struct") {
         let after = &rest[at + "struct".len()..];
-        let Some(open) = after.find('{') else { break };
+        // `struct S s;` (a use) ends at `;` before any `{`: not a definition,
+        // and the next definition must not be mistaken for its body.
+        let Some(stop) = after.find(['{', ';']) else { break };
+        if after.as_bytes()[stop] == b';' {
+            rest = &after[stop + 1..];
+            continue;
+        }
+        let open = stop;
         // Always move past the `{` examined, so the scan stays linear however
         // many `struct` words precede it.
         rest = &after[open + 1..];
@@ -4045,7 +4060,6 @@ fn complexity_exceeded(source: &str, nesting_limit: usize) -> Option<String> {
         name: &str,
         structs: &std::collections::HashMap<String, Vec<(String, u64)>>,
         memo: &mut std::collections::HashMap<String, u64>,
-        depth: u32,
     ) -> u64 {
         if let Some(&n) = memo.get(name) {
             return n;
@@ -4053,18 +4067,19 @@ fn complexity_exceeded(source: &str, nesting_limit: usize) -> Option<String> {
         let Some(members) = structs.get(name) else {
             return 1;
         };
-        if depth > 64 {
-            return u64::MAX;
-        }
+        // Marked unbounded while it is being computed: a struct that
+        // contains itself (invalid GLSL, but scanned before the parser sees
+        // it) would otherwise recurse exponentially.
+        memo.insert(name.to_string(), u64::MAX);
         let total = members.iter().fold(0u64, |acc, (ty, count)| {
-            acc.saturating_add(flattened(ty, structs, memo, depth + 1).saturating_mul(*count))
+            acc.saturating_add(flattened(ty, structs, memo).saturating_mul(*count))
         });
         memo.insert(name.to_string(), total);
         total
     }
     let mut memo = std::collections::HashMap::new();
     for name in structs.keys() {
-        if flattened(name, &structs, &mut memo, 0) > MAX_STRUCT_FLATTENED_MEMBERS {
+        if flattened(name, &structs, &mut memo) > MAX_STRUCT_FLATTENED_MEMBERS {
             return Some(format!(
                 "struct '{name}' flattens to more than {MAX_STRUCT_FLATTENED_MEMBERS} members"
             ));
@@ -4078,6 +4093,7 @@ fn compile_cube_unbounded(
     stage: ShaderStage,
     cube_as_array: bool,
     nesting_limit: usize,
+    operator_limit: usize,
 ) -> CompileResult {
     use glsl_lang::ast::TranslationUnit;
     use glsl_lang::parse::{DefaultParse, ParseOptions};
@@ -4096,7 +4112,7 @@ fn compile_cube_unbounded(
         Ok(text) => text,
         Err(e) => return CompileResult::Err(e),
     };
-    if let Some(why) = complexity_exceeded(&expanded, nesting_limit) {
+    if let Some(why) = complexity_exceeded(&expanded, operator_limit) {
         return CompileResult::Err(why);
     }
     if max_nesting(&expanded) > nesting_limit {
@@ -5798,8 +5814,27 @@ mod tests {
         assert!(compile(two, ShaderStage::Fragment).is_ok());
         let many = format!("{}{{", "struct ".repeat(500_000));
         let start = std::time::Instant::now();
-        assert!(complexity_exceeded(&many, 16 * 1024).is_none());
+        assert!(complexity_exceeded(&many, 20_000).is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
+        // A struct that contains itself (or a cycle) is refused, not a hang.
+        for cyc in [
+            "struct S { S a; S b; };",
+            "struct A { B x; B y; }; struct B { A x; A y; };",
+        ] {
+            let src = format!("precision mediump float;\n{cyc}\nvoid main() {{ gl_FragColor = vec4(0.0); }}\n");
+            let start = std::time::Instant::now();
+            let _ = compile(&src, ShaderStage::Fragment);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "{cyc}");
+        }
+        // A `struct T x;` use ahead of the definitions does not hide them.
+        let mut hidden = String::from("precision mediump float;\nstruct Q q;\nstruct S0 { float a; float b; };\n");
+        for i in 1..=28 {
+            hidden.push_str(&format!("struct S{i} {{ S{} a; S{} b; }};\n", i - 1, i - 1));
+        }
+        hidden.push_str("void main() { gl_FragColor = vec4(0.0); }\n");
+        let start = std::time::Instant::now();
+        assert!(matches!(compile(&hidden, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
         // Ordinary shaders with structs are unaffected.
         let ok = "precision mediump float;\nstruct L { vec3 dir; float k[4]; };\nuniform L light;\nvoid main() { gl_FragColor = vec4(light.dir, light.k[1]); }\n";
         assert!(compile(ok, ShaderStage::Fragment).is_ok());

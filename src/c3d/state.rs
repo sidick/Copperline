@@ -2293,6 +2293,9 @@ pub struct Rekey {
 /// float formats), without the GPU's own padding.
 const MAX_TOTAL_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Levels smaller than this skip the (whole-namespace) budget sum.
+const TEXTURE_BUDGET_CHECK_MIN_BYTES: u64 = 256 * 1024;
+
 fn texel_bytes(format: TexFormat) -> u64 {
     if format.is_float() {
         16
@@ -3287,32 +3290,45 @@ impl State {
     /// is about to generate, for each face whose level 0 is defined (the
     /// halved sizes, down to 1x1, in level 0's format), so completeness
     /// sees the chain.
-    pub fn tex_generate_mip_shapes(&mut self, id: u32) {
+    pub fn tex_generate_mip_shapes(&mut self, id: u32) -> bool {
         // The chain adds about a third again to each face; refuse it (as
         // GL_OUT_OF_MEMORY) if that would pass the storage budget.
         let over_budget = {
             let textures = self.textures.borrow();
             textures.get(&id).is_some_and(|tex| {
-                let mut extra = 0u64;
+                // The levels >= 1 being regenerated are replaced, not added
+                // to: count everything else, then the chain's own size.
+                let others = textures
+                    .iter()
+                    .filter(|(tid, _)| **tid != id)
+                    .map(|(_, t)| t)
+                    .flat_map(|t| t.levels.values())
+                    .map(|lv| u64::from(lv.width) * u64::from(lv.height) * texel_bytes(lv.format))
+                    .fold(0u64, u64::saturating_add);
+                let mut own = 0u64;
                 for ((_, level), lv) in &tex.levels {
                     if *level == 0 && lv.width != 0 && lv.height != 0 {
-                        extra = extra.saturating_add(
-                            u64::from(lv.width) * u64::from(lv.height) * texel_bytes(lv.format) / 3
-                                + 1,
-                        );
+                        let (mut w, mut h) = (u64::from(lv.width), u64::from(lv.height));
+                        let bytes = texel_bytes(lv.format);
+                        loop {
+                            own = own.saturating_add(w * h * bytes);
+                            if w == 1 && h == 1 {
+                                break;
+                            }
+                            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+                        }
                     }
                 }
-                texture_storage_bytes(&textures, None).saturating_add(extra)
-                    > MAX_TOTAL_TEXTURE_BYTES
+                others.saturating_add(own) > MAX_TOTAL_TEXTURE_BYTES
             })
         };
         if over_budget {
             self.raise_gl_error(GlError::OutOfMemory);
-            return;
+            return false;
         }
         let mut textures = self.textures.borrow_mut();
         let Some(tex) = textures.get_mut(&id) else {
-            return;
+            return true;
         };
         let faces: &[u32] = match tex.kind {
             TextureKind::Flat => &[0],
@@ -3342,6 +3358,7 @@ impl State {
                 level += 1;
             }
         }
+        true
     }
 
     /// Returns a clone, not a reference: `textures` is shareable
@@ -3466,8 +3483,16 @@ impl State {
         // within its own size limit, but thousands of them together would
         // exhaust the host's GPU/host memory (and abort on allocation
         // failure).
-        let others = texture_storage_bytes(&textures, Some((id, face, level)));
+        // The full sum walks every level of every texture, so it is only
+        // taken for levels big enough to matter: the namespace holds at most
+        // `max_textures` objects, and levels under this size cannot add up to
+        // more than a small multiple of the budget between them.
         let this = u64::from(width) * u64::from(height) * texel_bytes(format);
+        let others = if this >= TEXTURE_BUDGET_CHECK_MIN_BYTES {
+            texture_storage_bytes(&textures, Some((id, face, level)))
+        } else {
+            0
+        };
         if others.saturating_add(this) > MAX_TOTAL_TEXTURE_BYTES {
             drop(textures);
             self.raise_gl_error(GlError::OutOfMemory);
@@ -7060,17 +7085,34 @@ mod tests {
         // and neither is growing a chain past it.
         s.tex_create(34);
         s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
-        s.tex_generate_mip_shapes(1);
-        assert_eq!(s.gl_error(), GlError::OutOfMemory.to_gl(), "mip chain over budget");
+        assert!(!s.tex_generate_mip_shapes(1), "mip chain over budget");
+        assert_eq!(s.gl_error(), GlError::OutOfMemory.to_gl());
         s.ack_gl_error();
+        // (A level too small to matter skips the whole-namespace sum.)
         assert_eq!(
-            s.define_tex_level(33, 0, TexFormat::Rgba8, 1, 1),
+            s.define_tex_level(33, 0, TexFormat::Rgba8, 512, 512),
             Err(GlError::OutOfMemory)
         );
         assert_eq!(s.gl_error(), GlError::OutOfMemory.to_gl());
         s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
         s.define_tex_level(1, 0, TexFormat::Rgba8, 4, 4).unwrap();
-        s.define_tex_level(33, 0, TexFormat::Rgba8, 1, 1).unwrap();
+        s.define_tex_level(33, 0, TexFormat::Rgba8, 512, 512).unwrap();
+    }
+
+    /// Regenerating a mip chain replaces the old levels rather than adding to
+    /// them, and succeeds near the budget as long as the new chain fits.
+    #[test]
+    fn regenerating_a_mip_chain_near_the_budget_is_not_double_counted() {
+        let mut s = state();
+        for id in 1..=30 {
+            s.tex_create(id);
+            s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+        }
+        s.tex_create(31);
+        s.define_tex_level(31, 0, TexFormat::Rgba8, 1024, 1024).unwrap();
+        assert!(s.tex_generate_mip_shapes(31));
+        assert!(s.tex_generate_mip_shapes(31), "again, over its own old chain");
+        assert_eq!(s.gl_error(), 0);
     }
 
     /// A retired texture sits in the shared map but is attached only by its
