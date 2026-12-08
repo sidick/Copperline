@@ -5296,6 +5296,8 @@ fn toccata_and_mhi_boards_toggle_and_round_trip() {
 #[test]
 fn c3d_board_toggles_and_round_trips() {
     let mut s = MachineSetup::default();
+    // A Zorro III board: needs a 32-bit-bus CPU to build a valid config.
+    s.cpu = CpuModel::M68030;
     // Off is the baseline, so nothing is written until fitted.
     assert!(!s.toggle_value(LauncherField::C3d));
     assert_eq!(s.to_raw().c3d.enabled, None);

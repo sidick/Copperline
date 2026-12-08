@@ -33,7 +33,7 @@ use copperline::c3d::dispatch::{Context, RenderOp};
 use copperline::c3d::proto;
 use copperline::c3d::render::{MemLoc, Memory, Renderer};
 use copperline::c3d::ring::DeviceConfig;
-use copperline::c3d::state::{self, Limits};
+use copperline::c3d::state::{self};
 use copperline::c3d::trace::{Section, TraceReader, TraceWriter};
 use std::collections::HashMap;
 use std::io::Write;

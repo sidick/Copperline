@@ -5336,6 +5336,16 @@ fn rtg_card_selects_the_board() -> Result<()> {
 }
 
 #[test]
+fn the_c3d_board_is_zorro_iii_and_needs_a_32_bit_cpu() -> Result<()> {
+    // Like every other Zorro III board: refused on a 24-bit machine rather
+    // than fitted where the guest can never see it.
+    let err = parse_config("[c3d]\nenabled = true\n").unwrap_err();
+    assert!(err.to_string().contains("[c3d] enabled needs a Zorro III board"), "{err:#}");
+    assert!(parse_config("[cpu]\nmodel = \"68030\"\n[c3d]\nenabled = true\n")?.c3d.enabled);
+    Ok(())
+}
+
+#[test]
 fn picasso2_rejects_non_hardware_vram_sizes() {
     let err = parse_config("[rtg]\ncard = \"picasso2\"\nvram = \"3M\"\n").unwrap_err();
     assert!(

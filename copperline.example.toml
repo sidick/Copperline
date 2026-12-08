@@ -459,15 +459,18 @@ slow = "512K"
 # [mhi]
 # enabled = true
 
-# C3D: a virtual fixed-function 3D accelerator board, targeted by a guest
-# OpenGL 1.x library. Needs a build with the c3d feature (off by
-# default -- the only board that creates a GPU device of its own). No
-# other options exist yet; see docs/internals/c3d.md.
+# C3D: a virtual 3D accelerator board (fixed-function and programmable),
+# targeted by a guest OpenGL 1.x / GLES2 library. Needs a Zorro III machine
+# (a 68020 or later with a 32-bit bus) and a build with the c3d feature (on
+# by default; the board is off until enabled here). It is the only board
+# that creates a GPU device of its own, lazily, on the first render. See
+# docs/internals/c3d.md.
 # [c3d]
 # enabled = true
 # mask_caps = ["transform"]  # conformance testing: force CAPS0 bits clear
 #                            # (guestmem, irq, transform, multitexture,
-#                            #  surface-guestaddr, ref-sync)
+#                            #  surface-guestaddr, ref-sync, programmable,
+#                            #  shared-contexts)
 
 
 # zz9k: a ZZ9000 SDK v2 crypto accelerator (the MNT ZZ9000's CORE + MEMORY

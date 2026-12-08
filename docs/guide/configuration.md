@@ -3933,8 +3933,9 @@ enabled = true
 # trace_trigger_texture = 42                   # defer the boot-time capture until this texture binds
 ```
 
-Fits a virtual fixed-function 3D accelerator board on the Zorro chain,
-targeted by a guest OpenGL 1.x library. Omit the section (or `enabled =
+Fits a virtual 3D accelerator board on the Zorro chain, targeted by a guest
+OpenGL 1.x or GLES2 library. It is a Zorro III board, so it needs a 68020 or
+later with a 32-bit bus (a configuration without one is rejected). Omit the section (or `enabled =
 false`) for no board. Needs a build with the `c3d` feature (**on by
 default**, like `mhi`; a build without it warns and fits no board). The
 GPU device is created lazily on the first render, so a default build that
@@ -3945,7 +3946,8 @@ doorbell's rendering work is silently dropped (a warning is logged once).
 
 `mask_caps` is the specification's conformance switch: it forces the
 named `CAPS0` capability bits clear (`"guestmem"`, `"irq"`,
-`"transform"`, `"multitexture"`, `"surface-guestaddr"`, `"ref-sync"`),
+`"transform"`, `"multitexture"`, `"surface-guestaddr"`, `"ref-sync"`,
+`"programmable"`, `"shared-contexts"`),
 so a guest library can be exercised against the baseline (every bit
 masked), each bit cleared singly, and the full set (no mask) on the same
 build. A masked bit behaves exactly like a device built without it: it

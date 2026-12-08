@@ -66,12 +66,13 @@ impl C3dConfig {
                 "multitexture" => 1 << 3,
                 "surface-guestaddr" => 1 << 4,
                 "ref-sync" => 1 << 6,
+                "programmable" => crate::c3d::proto::CAP_PROGRAMMABLE,
                 "shared-contexts" => crate::c3d::proto::CAP_SHARED_CONTEXTS,
                 other => {
                     return Err(anyhow!(
                         "[c3d] mask_caps: unknown capability \"{other}\" (expected \
                          guestmem, irq, transform, multitexture, surface-guestaddr, \
-                         ref-sync or shared-contexts)"
+                         ref-sync, programmable or shared-contexts)"
                     ))
                 }
             };

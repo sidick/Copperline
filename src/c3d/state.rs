@@ -2410,6 +2410,8 @@ impl State {
     /// never touched again (not GL state; see the field's doc comment).
     /// `pub(crate)`: only `board.rs` -- the only layer that knows "which
     /// slot is this" -- ever calls this.
+    // Called only by the board, which a core-only build leaves out.
+    #[cfg_attr(not(feature = "c3d"), allow(dead_code))]
     pub(crate) fn set_context_index(&mut self, index: u32) {
         self.context_index = index;
     }
@@ -2431,6 +2433,8 @@ impl State {
     /// SHARE_GROUP` written back to `0` within the same pre-first-
     /// command window [`State::set_share_group`] requires. Safe for the
     /// same reason that method is: nothing could have been created yet.
+    // Called only by the board, which a core-only build leaves out.
+    #[cfg_attr(not(feature = "c3d"), allow(dead_code))]
     pub(crate) fn set_private(&mut self) {
         self.share_group = 0;
         self.textures = Rc::new(RefCell::new(BTreeMap::new()));
@@ -2454,6 +2458,8 @@ impl State {
     /// created ones for a new group) -- not constructed here, since only
     /// board.rs has the cross-context visibility to resolve them.
     #[allow(clippy::too_many_arguments)]
+    // Called only by the board, which a core-only build leaves out.
+    #[cfg_attr(not(feature = "c3d"), allow(dead_code))]
     pub(crate) fn set_share_group(
         &mut self,
         group: u32,

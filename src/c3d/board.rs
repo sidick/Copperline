@@ -848,7 +848,7 @@ pub fn device_config_for_caps(caps0: u32, aperture_size: u32, bc_supported: bool
         surface_guestaddr: caps0 & proto::CAP_SURFACE_GUESTADDR != 0,
         programmable,
         shared_contexts: caps0 & proto::CAP_SHARED_CONTEXTS != 0,
-        aperture_size: aperture_size,
+        aperture_size,
         // `CAP_PROGRAMMABLE` requires `MAX_TEXTURE_UNITS >= 8` (spec
         // commit 1ec7e4a, matching GLES2's own `MAX_TEXTURE_IMAGE_
         // UNITS`/`MAX_COMBINED_TEXTURE_IMAGE_UNITS` minimum); this is

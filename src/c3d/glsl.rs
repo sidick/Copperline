@@ -824,7 +824,7 @@ fn demote_const_initializers(source: &str) -> (String, String) {
         out.push_str(&source[cursor..at]);
         let after = &source[at + "const".len()..];
         let head_len = after
-            .find(|c: char| matches!(c, '=' | ';' | ',' | '(' | ')' | '{' | '}' | '['))
+            .find(['=', ';', ',', '(', ')', '{', '}', '['])
             .unwrap_or(after.len());
         let simple = after[head_len..].starts_with('=');
         let end = after.find(';');
@@ -1592,9 +1592,7 @@ fn inject_packed_uniform_bindings(source: &str, stage: ShaderStage) -> Option<St
         };
         out.push_str(&rest[..at]);
         let after_uniform = &rest[at + "uniform".len()..];
-        let Some((ty, name, array, tail)) = parse_plain_uniform(after_uniform) else {
-            return None;
-        };
+        let (ty, name, array, tail) = parse_plain_uniform(after_uniform)?;
         if matches!(ty.as_str(), "sampler2D" | "samplerCube") {
             let texture_type = if ty == "sampler2D" { "texture2D" } else { "textureCube" };
             // One binding each for the texture and sampler halves, for the
@@ -3268,6 +3266,9 @@ fn replace_access_path(source: &str, access: &str, leaf: &str) -> String {
     out
 }
 
+/// One function's name and its parameters `(index, type, array size)`.
+type ProtoParams = (String, Vec<(usize, String, Option<usize>)>);
+
 /// A function parameter of struct type with sampler members passes those
 /// samplers as extra trailing sampler parameters named like the uniform
 /// leaves (`c3d_s__<param>__<member>`), so a use of `p.member` in the body
@@ -3314,7 +3315,7 @@ fn expand_sampler_struct_params(
     };
     // Definitions and prototypes at brace depth 0.
     let mut out = String::with_capacity(source.len() + 128);
-    let mut funcs: Vec<(String, Vec<(usize, String, Option<usize>)>)> = Vec::new();
+    let mut funcs: Vec<ProtoParams> = Vec::new();
     let b = source.as_bytes();
     let mut i = 0;
     let mut depth = 0i32;
@@ -3836,6 +3837,36 @@ pub fn compile(source: &str, stage: ShaderStage) -> CompileResult {
 /// `cube_as_array` (see [`rewrite_to_core_profile_cube`]): the non-seamless
 /// variant a draw with `TEXTURE_CUBE_MAP_SEAMLESS` disabled runs.
 pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> CompileResult {
+    // The source is guest text and the parser, checker and rewriter recurse
+    // over its structure (`((((...`, `1.0+1.0+...`): bound its size and give
+    // the work a stack of its own, so a hostile shader is a compile error or
+    // at worst a slow compile, never a stack overflow that aborts the whole
+    // emulator. Real shaders are a few KiB; dEQP's largest are far below
+    // the cap.
+    const MAX_SOURCE_BYTES: usize = 256 * 1024;
+    const COMPILE_STACK_BYTES: usize = 512 * 1024 * 1024;
+    if source.len() > MAX_SOURCE_BYTES {
+        return CompileResult::Err(format!(
+            "shader source is {} bytes, over the {MAX_SOURCE_BYTES}-byte limit",
+            source.len()
+        ));
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("c3d-glsl-compile".into())
+            .stack_size(COMPILE_STACK_BYTES)
+            .spawn_scoped(scope, || compile_cube_unbounded(source, stage, cube_as_array))
+            .map_err(|e| format!("could not start the shader compiler thread: {e}"))
+            .and_then(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "the shader compiler failed internally".to_string())
+            })
+    })
+    .unwrap_or_else(CompileResult::Err)
+}
+
+fn compile_cube_unbounded(source: &str, stage: ShaderStage, cube_as_array: bool) -> CompileResult {
     use glsl_lang::ast::TranslationUnit;
     use glsl_lang::parse::{DefaultParse, ParseOptions};
 
@@ -5433,6 +5464,25 @@ mod tests {
     /// `#if` text is guest-supplied: unbounded unary/paren/ternary nesting
     /// must be a compile error, not a stack overflow that takes the
     /// emulator down.
+    /// Ordinary shader text recurses too: deep parentheses, long unary or
+    /// operator chains must compile (or fail) without overflowing the
+    /// emulator's stack.
+    #[test]
+    fn hostile_nesting_in_shader_code_cannot_overflow_the_stack() {
+        let wrap = |expr: String| {
+            format!("precision mediump float;\nvoid main() {{ gl_FragColor = vec4({expr}); }}\n")
+        };
+        for expr in [
+            format!("{}1.0{}", "(".repeat(2000), ")".repeat(2000)),
+            format!("{}1.0", "-".repeat(50_000)),
+            format!("1.0{}", "+1.0".repeat(20_000)),
+        ] {
+            let _ = compile(&wrap(expr), ShaderStage::Fragment);
+        }
+        let huge = wrap("1.0".to_string()) + &" ".repeat(300 * 1024);
+        assert!(matches!(compile(&huge, ShaderStage::Fragment), CompileResult::Err(_)));
+    }
+
     #[test]
     fn a_deeply_nested_if_expression_is_an_error_not_a_stack_overflow() {
         let bang = format!("#if {}1\n#endif\n", "!".repeat(200_000));
@@ -5531,7 +5581,7 @@ mod tests {
             .global_variables
             .iter()
             .filter(|(_, gv)| gv.space == naga::AddressSpace::Uniform)
-            .map(|(_, gv)| (gv.name.clone(), gv.binding.clone().map(|b| (b.group, b.binding))))
+            .map(|(_, gv)| (gv.name.clone(), gv.binding.map(|b| (b.group, b.binding))))
             .collect();
         // The mat2 keeps a buffer of its own; everything else shares the block.
         assert_eq!(

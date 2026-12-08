@@ -12361,7 +12361,6 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn op_draw_elements_prog(
         &mut self,
         prim: PrimitiveType,
@@ -15810,7 +15809,7 @@ mod tests {
                 cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
             ];
             for e in &entries {
-                let loc = e.location as u32;
+                let loc = e.location;
                 match (e.gl_type, e.name.as_str()) {
                     (GL_INT, "i1") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 1])),
                     (GL_INT, _) => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
@@ -15818,8 +15817,8 @@ mod tests {
                         draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_FLOAT, 1, (loc as f32 / 32.0).to_bits()]))
                     }
                     (GL_FLOAT_VEC2, _) => {
-                        let mut args = vec![1, loc, GL_FLOAT_VEC2, e.array_size as u32];
-                        for j in 0..e.array_size as u32 {
+                        let mut args = vec![1, loc, GL_FLOAT_VEC2, e.array_size];
+                        for j in 0..e.array_size {
                             args.push(((loc + j) as f32 / 32.0).to_bits());
                             args.push(((loc + j) as f32 / 32.0 + 0.5 / 32.0).to_bits());
                         }
@@ -15905,7 +15904,7 @@ mod tests {
             let mut leaf = std::collections::HashMap::<String, (f32, f32)>::new();
             let val = |loc: u32| 0.25 + loc as f32 / 80.0;
             for e in &entries {
-                let loc = e.location as u32;
+                let loc = e.location;
                 match (e.gl_type, e.name.as_str()) {
                     (GL_INT, "ui_zero") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
                     (GL_INT, "ui_one") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 1])),
@@ -15917,8 +15916,8 @@ mod tests {
                     }
                     (GL_FLOAT_VEC2, name) => {
                         let base = name.strip_suffix("[0]").unwrap();
-                        let mut args = vec![1, loc, GL_FLOAT_VEC2, e.array_size as u32];
-                        for j in 0..e.array_size as u32 {
+                        let mut args = vec![1, loc, GL_FLOAT_VEC2, e.array_size];
+                        for j in 0..e.array_size {
                             let (x, y) = (val(loc + j), val(loc + j) + 0.01);
                             leaf.insert(format!("{base}[{j}]"), (x, y));
                             args.push(x.to_bits());

@@ -457,11 +457,10 @@ impl Checker {
                 format!("<anonymous {}>", self.anon)
             }
         };
-        if spec.name.is_some() {
-            if self.funcs.contains_key(&name) || self.scopes.last().is_some_and(|s| s.contains_key(&name)) {
+        if spec.name.is_some()
+            && (self.funcs.contains_key(&name) || self.scopes.last().is_some_and(|s| s.contains_key(&name))) {
                 self.fail(format!("'{name}' redeclared as a structure"));
             }
-        }
         let mut fields = Vec::new();
         for f in &spec.fields {
             let base = self.ty_of_spec(&f.ty);
@@ -745,8 +744,8 @@ impl Checker {
             return;
         }
         let ret = {
-            let base = self.ty_of_spec(&f.prototype.ty.ty);
-            base
+            
+            self.ty_of_spec(&f.prototype.ty.ty)
         };
         self.push();
         self.in_function = true;

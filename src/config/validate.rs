@@ -1426,6 +1426,14 @@ impl TryFrom<RawConfig> for Config {
                 ));
             }
         }
+        // The C3D board is a Zorro III card added outside `zorro_boards`.
+        if c3d.enabled && !cpu.has_32bit_bus() {
+            errors.push(anyhow!(
+                "[c3d] enabled needs a Zorro III board, which needs a 32-bit CPU \
+                 (68020/68030/68040/68060); {:?} has a 24-bit address bus",
+                cpu
+            ));
+        }
         let cd_insert_delay_secs = match raw.cd.insert_delay {
             Some(secs) if secs.is_finite() && secs >= 0.0 => secs,
             Some(_) => {
@@ -1751,7 +1759,8 @@ impl Config {
             && (a4091
                 || self.z3_ram_bytes != 0
                 || matches!(self.rtg, RtgCard::Z3660 | RtgCard::GraffityZ3)
-                || boards.clone().any(|b| b.version == ZorroVersion::III))
+                || boards.clone().any(|b| b.version == ZorroVersion::III)
+                || self.c3d.enabled)
         {
             bail!("the A2000 backplane accepts Zorro II cards only; select an A3000 or A4000 for Zorro III RAM, RTG or expansion boards");
         }
