@@ -6968,7 +6968,13 @@ impl Renderer {
     /// its private objects without a destroy command for each. Shared
     /// (share-group) objects are left alone -- another member may use them.
     pub fn release_private(&mut self, context: u32) {
-        let gone = |k: &PartKey| k.0 == Namespace::Private(context);
+        self.release_namespace(Namespace::Private(context));
+    }
+
+    /// Releases everything held under `namespace`: a context's private
+    /// objects, or a share group once its last member has gone.
+    pub fn release_namespace(&mut self, namespace: Namespace) {
+        let gone = |k: &PartKey| k.0 == namespace;
         self.surfaces.retain(|k, _| !gone(k));
         self.textures.retain(|k, _| !gone(k));
         self.palettes.retain(|k, _| !gone(k));
@@ -14869,6 +14875,9 @@ mod tests {
         renderer.release_private(2);
         assert!(!renderer.buffers.contains_key(&(private, 1)));
         assert!(renderer.buffers.contains_key(&(shared, 1)), "share-group objects stay");
+        // The last member of a share group leaving releases the group's.
+        renderer.release_namespace(shared);
+        assert!(renderer.buffers.is_empty());
     }
 
     /// Same guard, `DRAW_ELEMENTS_WIN` side: even though its own `count`

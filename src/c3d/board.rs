@@ -1239,6 +1239,7 @@ impl C3dBoard {
                 slot.alloc = value & CTX_CONTROL_ALLOC != 0;
                 slot.enable = value & CTX_CONTROL_ENABLE != 0;
                 if was_alloc && !slot.alloc {
+                    let group = slot.ctx.state.share_group();
                     // Freed: every PRIVATE object this context held is
                     // gone (wholesale-replacing its `State` drops its
                     // `Rc` handles to the five shareable kinds and to
@@ -1253,6 +1254,16 @@ impl C3dBoard {
                         ContextSlot::new(n as u32, self.caps0 & proto::CAP_PROGRAMMABLE != 0);
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.release_private(n as u32);
+                        // The group's objects live as long as any member
+                        // holds them; the last one out takes the renderer's
+                        // copies with it.
+                        let group_alive = self
+                            .share_groups
+                            .get(&group)
+                            .is_some_and(|g| g.textures.upgrade().is_some());
+                        if group != 0 && !group_alive {
+                            renderer.release_namespace(state::Namespace::Shared(group));
+                        }
                     }
                 } else if value & CTX_CONTROL_RESET != 0 {
                     if let Some(renderer) = self.renderer.as_mut() {
