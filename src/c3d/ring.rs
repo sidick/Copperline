@@ -353,7 +353,13 @@ impl<'a> RingCursor<'a> {
             pending_overrun: false,
             linear: false,
         };
-        if head > ring_size || tail > ring_size {
+        // Offsets are `< ring_size` (a head or tail *at* the end wraps to 0 in
+        // a real ring): a tail exactly at the end would make a command that
+        // wraps `head` to 0 chase it forever, re-decoding stale bytes.
+        if head > ring_size
+            || tail > ring_size
+            || (ring_size > 0 && (head == ring_size || tail == ring_size))
+        {
             // RING_BASE/RING_SIZE can be rewritten (or the aperture
             // clips the ring) so the saved offsets lie outside the ring
             // now backing them: nothing sensible can be decoded, and
@@ -2848,6 +2854,11 @@ mod tests {
         assert!(cursor.step().is_none());
         let mut cursor = RingCursor::new(&ring, 0, 0x40, config(true));
         assert_eq!(cursor.step(), Some(err(ErrorCode::RingOverrun, 0, true)));
+        // A tail exactly at the end of the ring is out of range too: with
+        // head 8 it would otherwise spin forever on a command ending at 16.
+        let mut cursor = RingCursor::new(&ring, 8, 16, config(true));
+        assert_eq!(cursor.step(), Some(err(ErrorCode::RingOverrun, 8, true)));
+        assert!(cursor.step().is_none());
     }
 
     #[test]

@@ -2990,10 +2990,9 @@ fn eval_if(
                         }
                         // Splice the body's tokens in, as C does: a body need
                         // not be balanced on its own (`((4)`).
-                        if self.depth > 256 {
-                            return Err("macro expansion in '#if' is too deep".into());
-                        }
-                        if body.is_empty() {
+                        // A self-referential macro (`#define FOO FOO`) is, in C, a
+                        // name that stays an identifier and evaluates to 0.
+                        if self.depth > 256 || body.is_empty() {
                             return Ok(0);
                         }
                         let body_toks = lex(body);
@@ -3945,8 +3944,32 @@ fn max_nesting(source: &str) -> usize {
 /// operators or `else if`s recurses once per element, and nested structs
 /// with several members each multiply the work per level (`struct S2 {
 /// S1 a; S1 b; }` ...). Real shaders are nowhere near these.
-fn complexity_exceeded(source: &str) -> Option<String> {
-    const MAX_OPERATORS: usize = 20_000;
+/// The value of an array length written as a product of integer literals
+/// (decimal or hex, optionally parenthesised) at the start of `after_bracket`,
+/// up to the closing `]`; `None` when it is anything else (a name, a sum...).
+/// Saturates rather than overflowing.
+fn array_len_literal(after_bracket: &str) -> Option<u64> {
+    let inside = after_bracket.split(']').next()?;
+    let mut product = 1u64;
+    for factor in inside.split('*') {
+        let factor = factor.trim().trim_matches(|c| c == '(' || c == ')').trim();
+        let factor = factor.trim_end_matches(['u', 'U']);
+        let value = match factor.strip_prefix("0x").or_else(|| factor.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16).ok().or(Some(u64::MAX))?,
+            None if !factor.is_empty() && factor.bytes().all(|b| b.is_ascii_digit()) => {
+                factor.parse::<u64>().unwrap_or(u64::MAX)
+            }
+            None => return None,
+        };
+        product = product.saturating_mul(value);
+    }
+    Some(product)
+}
+
+fn complexity_exceeded(source: &str, nesting_limit: usize) -> Option<String> {
+    // Without the big compile stack (the small nesting limit) a left-deep
+    // operator chain recurses on the emulator's own thread: allow far fewer.
+    let max_operators: usize = if nesting_limit <= 128 { 256 } else { 20_000 };
     const MAX_ELSE: usize = 4_096;
     const MAX_STRUCT_FLATTENED_MEMBERS: u64 = 65_536;
 
@@ -3954,10 +3977,16 @@ fn complexity_exceeded(source: &str) -> Option<String> {
         .chars()
         .filter(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '=' | '!' | '?'))
         .count();
-    if operators > MAX_OPERATORS {
-        return Some(format!("shader has more than {MAX_OPERATORS} operators"));
+    if operators > max_operators {
+        return Some(format!("shader has more than {max_operators} operators"));
     }
-    if source.matches("else").count() > MAX_ELSE {
+    let mut elses = 0usize;
+    let mut scan = source;
+    while let Some(at) = find_word(scan, "else") {
+        elses += 1;
+        scan = &scan[at + "else".len()..];
+    }
+    if elses > MAX_ELSE {
         return Some(format!("shader has more than {MAX_ELSE} `else` branches"));
     }
 
@@ -3965,8 +3994,7 @@ fn complexity_exceeded(source: &str) -> Option<String> {
     // memory at pipeline creation however little source it takes.
     const MAX_ARRAY_LEN: u64 = 65_536;
     for part in source.split('[').skip(1) {
-        let digits: String = part.trim_start().chars().take_while(char::is_ascii_digit).collect();
-        if digits.parse::<u64>().map_or(digits.len() > 10, |n| n > MAX_ARRAY_LEN) {
+        if array_len_literal(part).is_some_and(|n| n > MAX_ARRAY_LEN) {
             return Some(format!("an array is declared with more than {MAX_ARRAY_LEN} elements"));
         }
     }
@@ -3978,13 +4006,16 @@ fn complexity_exceeded(source: &str) -> Option<String> {
     let mut rest = source;
     while let Some(at) = find_word(rest, "struct") {
         let after = &rest[at + "struct".len()..];
-        rest = after;
         let Some(open) = after.find('{') else { break };
+        // Always move past the `{` examined, so the scan stays linear however
+        // many `struct` words precede it.
+        rest = &after[open + 1..];
         let name = after[..open].trim();
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
         let Some(close) = after[open..].find('}') else { break };
+        rest = &after[open + close + 1..];
         let body = &after[open + 1..open + close];
         let members = body
             .split(';')
@@ -3993,15 +4024,19 @@ fn complexity_exceeded(source: &str) -> Option<String> {
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '['))
                     .filter(|w| !w.is_empty() && !matches!(*w, "highp" | "mediump" | "lowp"));
                 let ty = words.next()?.to_string();
+                // `float a[4], b;`: each declarator has its own array size.
                 let count = decl
-                    .split('[')
-                    .skip(1)
-                    .filter_map(|part| part.split(']').next()?.trim().parse::<u64>().ok())
-                    .product::<u64>()
-                    .max(1);
-                // `float a, b;` declares several members of one type.
-                let declarators = decl.matches(',').count() as u64 + 1;
-                Some((ty, count.saturating_mul(declarators)))
+                    .split(',')
+                    .map(|declarator| {
+                        declarator
+                            .split('[')
+                            .skip(1)
+                            .filter_map(array_len_literal)
+                            .product::<u64>()
+                            .max(1)
+                    })
+                    .fold(0u64, u64::saturating_add);
+                Some((ty, count))
             })
             .collect::<Vec<_>>();
         structs.insert(name.to_string(), members);
@@ -4061,7 +4096,7 @@ fn compile_cube_unbounded(
         Ok(text) => text,
         Err(e) => return CompileResult::Err(e),
     };
-    if let Some(why) = complexity_exceeded(&expanded) {
+    if let Some(why) = complexity_exceeded(&expanded, nesting_limit) {
         return CompileResult::Err(why);
     }
     if max_nesting(&expanded) > nesting_limit {
@@ -5723,10 +5758,18 @@ mod tests {
 
         let mut src = String::from("precision mediump float;\n#define P0 1.0\n");
         src.push_str(&format!("#define P1 {}\n", "P0 ".repeat(20_000)));
-        src.push_str("void main() { gl_FragColor = vec4(0.0); }\n");
+        src.push_str("void main() { gl_FragColor = vec4(P1); }\n");
         let start = std::time::Instant::now();
         let _ = compile(&src, ShaderStage::Fragment);
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "rescan took {:?}", start.elapsed());
+
+        // Function-like macro names clone the lookahead iterator too.
+        let mut src = String::from("precision mediump float;\n#define F(x) x\n");
+        src.push_str(&format!("#define BIG {}\n", "F(1) ".repeat(25_000)));
+        src.push_str("void main() { gl_FragColor = vec4(BIG); }\n");
+        let start = std::time::Instant::now();
+        let _ = compile(&src, ShaderStage::Fragment);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "F rescan took {:?}", start.elapsed());
     }
 
     /// Nested structs with two members each double the compile work per
@@ -5745,6 +5788,18 @@ mod tests {
         assert!(matches!(compile(&chain, ShaderStage::Fragment), CompileResult::Err(_)));
         let big_array = "precision mediump float;\nvoid main() { float a[100000000]; gl_FragColor = vec4(a[1]); }\n";
         assert!(matches!(compile(big_array, ShaderStage::Fragment), CompileResult::Err(_)));
+        for size in ["0x7FFFFFFF", "(100000000)", "100000*1000"] {
+            let src = format!("precision mediump float;\nvoid main() {{ float a[{size}]; gl_FragColor = vec4(a[1]); }}\n");
+            assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)), "{size}");
+        }
+        // Several declarators each count their own array size, and a pile of
+        // `struct` words must not make the scan quadratic.
+        let two = "precision mediump float;\nstruct S { vec4 a[512], b[512]; };\nuniform S s;\nvoid main() { gl_FragColor = s.a[1] + s.b[2]; }\n";
+        assert!(compile(two, ShaderStage::Fragment).is_ok());
+        let many = format!("{}{{", "struct ".repeat(500_000));
+        let start = std::time::Instant::now();
+        assert!(complexity_exceeded(&many, 16 * 1024).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
         // Ordinary shaders with structs are unaffected.
         let ok = "precision mediump float;\nstruct L { vec3 dir; float k[4]; };\nuniform L light;\nvoid main() { gl_FragColor = vec4(light.dir, light.k[1]); }\n";
         assert!(compile(ok, ShaderStage::Fragment).is_ok());

@@ -23,6 +23,44 @@ use super::{
     ProcessorState,
 };
 
+/// An owning token iterator that is cheap to clone (a shared buffer and a
+/// position), unlike `vec::IntoIter`, whose clone copies the remainder.
+/// Rescanning an expansion clones the iterator at every function-like macro
+/// name to look ahead for its arguments; with `vec::IntoIter` that made a
+/// rescan quadratic in the expansion's length.
+struct SharedTokens<T> {
+    data: Rc<Vec<T>>,
+    pos: usize,
+}
+
+impl<T> SharedTokens<T> {
+    fn new(tokens: Vec<T>) -> Self {
+        Self {
+            data: Rc::new(tokens),
+            pos: 0,
+        }
+    }
+}
+
+impl<T> Clone for SharedTokens<T> {
+    fn clone(&self) -> Self {
+        Self {
+            data: Rc::clone(&self.data),
+            pos: self.pos,
+        }
+    }
+}
+
+impl<T: Clone> Iterator for SharedTokens<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let token = self.data.get(self.pos)?.clone();
+        self.pos += 1;
+        Some(token)
+    }
+}
+
 thread_local! {
     /// Copperline: macro-expansion budget, in output events, shared by every
     /// expansion on this thread. Macros can double per level, so a few
@@ -770,7 +808,7 @@ impl<'d> MacroInvocation<'d> {
     ) -> Vec<Event> {
         // Macros are recursive, so we need to scan again for further substitutions
         let mut result = Vec::with_capacity(tokens.len());
-        let mut iterator = tokens.into_iter().map(NodeOrToken::Token);
+        let mut iterator = SharedTokens::new(tokens).map(NodeOrToken::Token);
         let mut seen_defined_recently = false;
 
         while let Some(node_or_token) = iterator.next() {

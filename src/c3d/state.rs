@@ -2288,9 +2288,37 @@ pub struct Rekey {
     pub new: u32,
 }
 
-/// Most texels (width x height, summed over every defined level of every
-/// texture in a namespace) a guest may define: 128 Mi, 512 MiB of RGBA8.
-const MAX_TOTAL_TEXELS: u64 = 128 * 1024 * 1024;
+/// Most texture storage, in bytes, a guest may define over every level of
+/// every texture in a namespace. Counted at 4 bytes a texel (16 for the
+/// float formats), without the GPU's own padding.
+const MAX_TOTAL_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn texel_bytes(format: TexFormat) -> u64 {
+    if format.is_float() {
+        16
+    } else {
+        4
+    }
+}
+
+/// Bytes of level storage across `textures`, optionally leaving out one
+/// `(id, face, level)` that is about to be replaced.
+fn texture_storage_bytes(
+    textures: &BTreeMap<u32, TextureObject>,
+    skip: Option<(u32, u32, u32)>,
+) -> u64 {
+    textures
+        .iter()
+        .flat_map(|(tid, t)| {
+            t.levels
+                .iter()
+                .filter(move |((f, l), _)| skip != Some((*tid, *f, *l)))
+                .map(|(_, lv)| {
+                    u64::from(lv.width) * u64::from(lv.height) * texel_bytes(lv.format)
+                })
+        })
+        .fold(0u64, u64::saturating_add)
+}
 
 /// Renderbuffer ids at or above this are objects deleted while still attached
 /// to a framebuffer; see [`State::renderbuffer_destroy`]. The wire limit
@@ -3260,6 +3288,28 @@ impl State {
     /// halved sizes, down to 1x1, in level 0's format), so completeness
     /// sees the chain.
     pub fn tex_generate_mip_shapes(&mut self, id: u32) {
+        // The chain adds about a third again to each face; refuse it (as
+        // GL_OUT_OF_MEMORY) if that would pass the storage budget.
+        let over_budget = {
+            let textures = self.textures.borrow();
+            textures.get(&id).is_some_and(|tex| {
+                let mut extra = 0u64;
+                for ((_, level), lv) in &tex.levels {
+                    if *level == 0 && lv.width != 0 && lv.height != 0 {
+                        extra = extra.saturating_add(
+                            u64::from(lv.width) * u64::from(lv.height) * texel_bytes(lv.format) / 3
+                                + 1,
+                        );
+                    }
+                }
+                texture_storage_bytes(&textures, None).saturating_add(extra)
+                    > MAX_TOTAL_TEXTURE_BYTES
+            })
+        };
+        if over_budget {
+            self.raise_gl_error(GlError::OutOfMemory);
+            return;
+        }
         let mut textures = self.textures.borrow_mut();
         let Some(tex) = textures.get_mut(&id) else {
             return;
@@ -3412,20 +3462,13 @@ impl State {
             return Err(GlError::InvalidOperation);
         }
         let mut textures = self.textures.borrow_mut();
-        // Total texel budget over every texture in the namespace: each is
+        // Total storage budget over every texture in the namespace: each is
         // within its own size limit, but thousands of them together would
         // exhaust the host's GPU/host memory (and abort on allocation
-        // failure). Counted at the widest texel format.
-        let others: u64 = textures
-            .iter()
-            .flat_map(|(tid, t)| {
-                t.levels
-                    .iter()
-                    .filter(move |((f, l), _)| !(*tid == id && *f == face && *l == level))
-                    .map(|(_, lv)| u64::from(lv.width) * u64::from(lv.height))
-            })
-            .sum();
-        if others.saturating_add(u64::from(width) * u64::from(height)) > MAX_TOTAL_TEXELS {
+        // failure).
+        let others = texture_storage_bytes(&textures, Some((id, face, level)));
+        let this = u64::from(width) * u64::from(height) * texel_bytes(format);
+        if others.saturating_add(this) > MAX_TOTAL_TEXTURE_BYTES {
             drop(textures);
             self.raise_gl_error(GlError::OutOfMemory);
             return Err(GlError::OutOfMemory);
@@ -7000,20 +7043,26 @@ mod tests {
         assert_eq!(s.framebuffer(1).unwrap().colors[0], None);
     }
 
-    /// A retired texture sits in the shared map but is attached only by its
-    /// owner's framebuffers: another context in the group, whose own
-    /// framebuffers never reference it, must not collect it.
+    /// Defining levels (or growing a mip chain) past the namespace's total
+    /// texture storage budget is GL_OUT_OF_MEMORY, not an unbounded
+    /// allocation.
     #[test]
     fn defining_levels_past_the_total_texel_budget_is_out_of_memory() {
         let mut s = state();
         for id in 1..=33 {
             s.tex_create(id);
         }
-        // 32 x 4 Mi texels = the whole 128 Mi budget...
+        // 32 x 16 MiB = the whole 512 MiB budget...
         for id in 1..=32 {
             s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
         }
-        // ...so one more texel's worth is refused, replacing a level is not.
+        // ...so one more texel's worth is refused, replacing a level is not,
+        // and neither is growing a chain past it.
+        s.tex_create(34);
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+        s.tex_generate_mip_shapes(1);
+        assert_eq!(s.gl_error(), GlError::OutOfMemory.to_gl(), "mip chain over budget");
+        s.ack_gl_error();
         assert_eq!(
             s.define_tex_level(33, 0, TexFormat::Rgba8, 1, 1),
             Err(GlError::OutOfMemory)
@@ -7024,6 +7073,9 @@ mod tests {
         s.define_tex_level(33, 0, TexFormat::Rgba8, 1, 1).unwrap();
     }
 
+    /// A retired texture sits in the shared map but is attached only by its
+    /// owner's framebuffers: another context in the group, whose own
+    /// framebuffers never reference it, must not collect it.
     #[test]
     fn another_contexts_retired_texture_is_not_collected_by_a_share_group_member() {
         let mut a = state();
