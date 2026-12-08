@@ -2575,7 +2575,20 @@ fn preprocess(source: &str) -> Result<String, String> {
     let mut taken: Vec<bool> = Vec::new();
     let mut seen_anything = false;
     let mut seen_tokens = false;
+    // Macros can double per level (`#define A1 A0 + A0`, ...): a few hundred
+    // bytes of source expand to gigabytes. The expansion is streamed, so
+    // stopping at a generous output size bounds both time and memory.
+    const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+    // The preprocessor expands a macro use eagerly, so the same bound is
+    // also a budget inside it (events, per compile) that stops the doubling
+    // before the host runs out of time or memory.
+    glsl_lang_pp::processor::set_expansion_budget(2 * 1024 * 1024);
     for event in process(source, builder.finish()) {
+        if out.len() > MAX_EXPANDED_BYTES || glsl_lang_pp::processor::expansion_budget_exhausted() {
+            return Err(format!(
+                "preprocessor output exceeds {MAX_EXPANDED_BYTES} bytes (runaway macro expansion?)"
+            ));
+        }
         match event {
             Ok(Event::Token { token, masked }) => {
                 let text = token.text();
@@ -3849,6 +3862,9 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
     // the cap.
     const MAX_SOURCE_BYTES: usize = 128 * 1024;
     const COMPILE_STACK_BYTES: usize = 512 * 1024 * 1024;
+    // When that stack cannot be had (see below): small and shallow only.
+    const INLINE_MAX_SOURCE_BYTES: usize = 8 * 1024;
+    const INLINE_MAX_NESTING: usize = 128;
     if source.len() > MAX_SOURCE_BYTES {
         return CompileResult::Err(format!(
             "shader source is {} bytes, over the {MAX_SOURCE_BYTES}-byte limit",
@@ -3870,11 +3886,44 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
                 .join()
                 .unwrap_or_else(|_| CompileResult::Err("the shader compiler failed internally".into())),
             Err(e) => {
+                // Without the big stack the size cap no longer bounds the
+                // recursion: accept only small, shallow shaders rather than
+                // risk overflowing the emulator's own stack.
                 log::warn!("c3d: shader compiler thread not started ({e}); compiling inline");
-                compile_cube_unbounded(source, stage, cube_as_array)
+                if source.len() > INLINE_MAX_SOURCE_BYTES || max_nesting(source) > INLINE_MAX_NESTING {
+                    CompileResult::Err(
+                        "shader too large or deeply nested to compile on this host".into(),
+                    )
+                } else {
+                    compile_cube_unbounded(source, stage, cube_as_array)
+                }
             }
         }
     })
+}
+
+/// The deepest bracket nesting or run of consecutive unary/binary operator
+/// characters in `source`: a cheap upper bound on how deep the parser and
+/// rewriter recurse over it.
+fn max_nesting(source: &str) -> usize {
+    let (mut depth, mut deepest, mut run, mut longest_run) = (0usize, 0usize, 0usize, 0usize);
+    for c in source.chars() {
+        match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if matches!(c, '-' | '+' | '!' | '~' | '*' | '/') {
+            run += 1;
+            longest_run = longest_run.max(run);
+        } else if !c.is_whitespace() {
+            run = 0;
+        }
+    }
+    deepest.max(longest_run)
 }
 
 fn compile_cube_unbounded(source: &str, stage: ShaderStage, cube_as_array: bool) -> CompileResult {
@@ -5478,6 +5527,36 @@ mod tests {
     /// Ordinary shader text recurses too: deep parentheses, long unary or
     /// operator chains must compile (or fail) without overflowing the
     /// emulator's stack.
+    /// A macro that doubles per level expands a few hundred bytes of source
+    /// into gigabytes: it must fail promptly, not hang the emulator.
+    #[test]
+    fn a_doubling_macro_chain_is_a_compile_error_not_a_hang() {
+        let mut src = String::from("precision mediump float;\n#define A0 1.0\n");
+        for i in 1..=30 {
+            src.push_str(&format!("#define A{i} A{} + A{}\n", i - 1, i - 1));
+        }
+        src.push_str("void main() { gl_FragColor = vec4(A30); }\n");
+        let start = std::time::Instant::now();
+        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
+        // The same through a function-like macro's arguments.
+        let call = format!("{}1.0{}", "F(".repeat(40), ")".repeat(40));
+        let src = format!(
+            "precision mediump float;\n#define F(x) x + x\nvoid main() {{ gl_FragColor = vec4({call}); }}\n"
+        );
+        let start = std::time::Instant::now();
+        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn nesting_is_measured_by_brackets_and_operator_runs() {
+        assert_eq!(max_nesting("a(b(c))"), 2);
+        assert_eq!(max_nesting("- - - -x"), 4);
+        assert!(max_nesting(&format!("{}1{}", "(".repeat(300), ")".repeat(300))) > 128);
+        assert!(max_nesting("void main() { gl_Position = vec4(1.0); }") < 8);
+    }
+
     #[test]
     fn hostile_nesting_in_shader_code_cannot_overflow_the_stack() {
         let wrap = |expr: String| {

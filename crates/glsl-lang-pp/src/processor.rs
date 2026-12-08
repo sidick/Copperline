@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use lang_util::{FileId, SmolStr};
 
 mod definition;
+pub use definition::{expansion_budget_exhausted, set_expansion_budget};
 use definition::Definition;
 
 pub mod event;

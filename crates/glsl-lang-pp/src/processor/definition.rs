@@ -23,6 +23,24 @@ use super::{
     ProcessorState,
 };
 
+thread_local! {
+    /// Copperline: macro-expansion budget, in output events, shared by every
+    /// expansion on this thread. Macros can double per level, so a few
+    /// hundred bytes of (guest) source would otherwise expand to gigabytes
+    /// and hang the host. Exhausted, further expansions yield nothing.
+    static EXPANSION_BUDGET: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MAX) };
+}
+
+/// Sets this thread's remaining macro-expansion budget (output events).
+pub fn set_expansion_budget(events: i64) {
+    EXPANSION_BUDGET.with(|b| b.set(events));
+}
+
+/// Whether this thread's macro-expansion budget ran out since it was set.
+pub fn expansion_budget_exhausted() -> bool {
+    EXPANSION_BUDGET.with(|b| b.get() <= 0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Definition {
     Regular(Rc<Define>, FileId),
@@ -817,6 +835,9 @@ impl<'d> MacroInvocation<'d> {
         location: &ExpandLocation,
         subs_stack: &mut HashSet<SmolStr>,
     ) -> Vec<Event> {
+        if expansion_budget_exhausted() {
+            return Vec::new();
+        }
         let events = match self.tokens {
             MacroCall::Object => {
                 self.definition
@@ -843,6 +864,12 @@ impl<'d> MacroInvocation<'d> {
                         .collect()
                     })
                     .collect();
+                // Expanding the arguments may itself have spent the budget
+                // (`F(F(F(...)))` doubles per level); substituting them
+                // into the body would double again.
+                if expansion_budget_exhausted() {
+                    return Vec::new();
+                }
                 self.definition
                     .substitute_function(&function, self.range, location)
             }
@@ -883,6 +910,7 @@ impl<'d> MacroInvocation<'d> {
 
         subs_stack.remove(self.definition.name());
 
+        EXPANSION_BUDGET.with(|b| b.set(b.get().saturating_sub(result.len() as i64 + 1)));
         result
     }
 }
