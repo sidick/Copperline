@@ -9636,7 +9636,7 @@ impl Renderer {
             .texture_depth
             .get(&(namespace, id))
             .map(|(_, w, h)| (*w, *h));
-        let (full_w, full_h) = existing.unwrap_or((x + width, y + height));
+        let (full_w, full_h) = existing.unwrap_or((x.saturating_add(width), y.saturating_add(height)));
         let full_depths: Vec<f32> = if x == 0 && y == 0 && width == full_w && height == full_h {
             depths.to_vec()
         } else {
@@ -9913,7 +9913,7 @@ impl Renderer {
         }
         let level_w = mip_extent(existing.width, level);
         let level_h = mip_extent(existing.height, level);
-        if x + width > level_w || y + height > level_h {
+        if x.saturating_add(width) > level_w || y.saturating_add(height) > level_h {
             return Err(RenderError::ShortPayload("TEX_SUBIMAGE rectangle"));
         }
 
@@ -10126,7 +10126,7 @@ impl Renderer {
         }
         let level_w = mip_extent(existing.width, level);
         let level_h = mip_extent(existing.height, level);
-        if x + width > level_w || y + height > level_h {
+        if x.saturating_add(width) > level_w || y.saturating_add(height) > level_h {
             return Err(RenderError::ShortPayload("TEX_SUBIMAGE_FACE rectangle"));
         }
 
@@ -10241,15 +10241,16 @@ impl Renderer {
         height: u32,
         state: &State,
     ) -> Result<(), RenderError> {
-        let surface_id = state.draw_surface();
-        let def = *state
-            .surface(surface_id)
-            .ok_or(RenderError::UnknownObject("surface", surface_id))?;
-        let color = self
-            .ensure_surface(Namespace::Private(state.context_index()), surface_id, &def)?
-            .color
-            .clone();
-        let mut rgba = self.copy_texture_rect_to_cpu(&color, 0, x, y, width, height)?;
+        // The draw surface, or (`CAP_PROGRAMMABLE`) the bound read
+        // framebuffer's READ_BUFFER attachment: the same source dispatch
+        // validated the rectangle against.
+        let Some((_, _, color, src_level, src_format, src_z)) = self.resolve_read_source(state)?
+        else {
+            return Ok(());
+        };
+        let mut rgba = self.copy_texture_rect_to_cpu_rgba8(
+            &color, src_format, src_z, src_level, x, y, width, height,
+        )?;
         conform_copied_rgba8(fmt, &mut rgba);
         flip_rgba8_rows(&mut rgba, width);
         self.define_texture_level_face(state.namespace(), id, face, level, width, height, &rgba)
@@ -10279,25 +10280,25 @@ impl Renderer {
         }
         let level_w = mip_extent(existing.width, level);
         let level_h = mip_extent(existing.height, level);
-        if xoff + width > level_w || yoff + height > level_h {
+        if xoff.saturating_add(width) > level_w || yoff.saturating_add(height) > level_h {
             return Err(RenderError::ShortPayload(
                 "TEX_COPY_SUBIMAGE_FACE rectangle",
             ));
         }
 
-        let surface_id = state.draw_surface();
-        let def = *state
-            .surface(surface_id)
-            .ok_or(RenderError::UnknownObject("surface", surface_id))?;
-        let color = self
-            .ensure_surface(Namespace::Private(state.context_index()), surface_id, &def)?
-            .color
-            .clone();
+        let Some((_, _, color, src_level, src_format, src_z)) = self.resolve_read_source(state)?
+        else {
+            return Ok(());
+        };
         let level_fmt = state
             .texture(id)
             .and_then(|t| t.levels.get(&(face, level)).map(|l| l.format));
-        if let Some(fmt) = level_fmt.filter(|f| copy_needs_conform(*f)) {
-            let mut rgba = self.copy_texture_rect_to_cpu(&color, 0, x, y, width, height)?;
+        let conform_fmt = level_fmt.filter(|f| copy_needs_conform(*f));
+        if conform_fmt.is_some() || src_format != INTERNAL_COLOR_FORMAT {
+            let fmt = conform_fmt.unwrap_or(TexFormat::Rgba8);
+            let mut rgba = self.copy_texture_rect_to_cpu_rgba8(
+                &color, src_format, src_z, src_level, x, y, width, height,
+            )?;
             conform_copied_rgba8(fmt, &mut rgba);
             flip_rgba8_rows(&mut rgba, width);
             self.queue.write_texture(
@@ -10334,7 +10335,7 @@ impl Renderer {
             });
         copy_rect_rows_flipped(
             &mut encoder,
-            (&color, 0, x, y, 0),
+            (&color, src_level, x, y, src_z),
             (dest, level, xoff, yoff, face),
             width,
             height,
@@ -11095,7 +11096,7 @@ impl Renderer {
         }
         let level_w = mip_extent(existing.width, level);
         let level_h = mip_extent(existing.height, level);
-        if xoff + width > level_w || yoff + height > level_h {
+        if xoff.saturating_add(width) > level_w || yoff.saturating_add(height) > level_h {
             return Err(RenderError::ShortPayload("TEX_COPY_SUBIMAGE rectangle"));
         }
 

@@ -1503,8 +1503,8 @@ impl Context {
                     if let Some(existing) = existing_level {
                         let x_ok = x % 4 == 0;
                         let y_ok = y % 4 == 0;
-                        let w_ok = width % 4 == 0 || x + width == existing.width;
-                        let h_ok = height % 4 == 0 || y + height == existing.height;
+                        let w_ok = width % 4 == 0 || x.checked_add(width) == Some(existing.width);
+                        let h_ok = height % 4 == 0 || y.checked_add(height) == Some(existing.height);
                         if !(x_ok && y_ok && w_ok && h_ok) {
                             self.latch_protocol_error(ErrorCode::BadArg, start);
                             return;
@@ -1808,8 +1808,8 @@ impl Context {
                     if let Some(existing) = existing_level {
                         let x_ok = x % 4 == 0;
                         let y_ok = y % 4 == 0;
-                        let w_ok = width % 4 == 0 || x + width == existing.width;
-                        let h_ok = height % 4 == 0 || y + height == existing.height;
+                        let w_ok = width % 4 == 0 || x.checked_add(width) == Some(existing.width);
+                        let h_ok = height % 4 == 0 || y.checked_add(height) == Some(existing.height);
                         if !(x_ok && y_ok && w_ok && h_ok) {
                             self.latch_protocol_error(ErrorCode::BadArg, start);
                             return;
@@ -1853,6 +1853,24 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                // A colour framebuffer source has nothing meaningful to copy
+                // into depth, float or compressed storage (as TEX_COPY_IMAGE).
+                if fmt.is_depth_like() || fmt.is_float() || fmt.is_compressed() {
+                    self.latch_protocol_error(ErrorCode::BadArg, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_depth_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_float_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_compressed_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
                 if let Err(code) = self
                     .state
                     .check_read_source_rect(x as i32, y as i32, width, height)
@@ -1890,6 +1908,18 @@ impl Context {
                 height,
             } => {
                 if let Err(code) = self.state.check_texture_kind(id, state::TextureKind::Cube) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_depth_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_float_texture(id) {
+                    self.latch_protocol_error(code, start);
+                    return;
+                }
+                if let Err(code) = self.state.check_not_compressed_texture(id) {
                     self.latch_protocol_error(code, start);
                     return;
                 }
@@ -3714,6 +3744,29 @@ mod tests {
         assert_eq!(ctx.error_code, ErrorCode::NoSurface as u32);
         assert!(!ctx.halted, "E_NO_SURFACE skips, it does not halt");
         assert!(out.is_empty(), "no render op for a rejected copy");
+    }
+
+    /// A colour framebuffer source cannot become depth storage for a cube
+    /// face any more than for a flat texture (`TEX_COPY_IMAGE`'s refusal).
+    #[test]
+    fn copying_into_a_depth_cube_face_is_refused_like_the_flat_copy() {
+        let mut ctx = context();
+        let mut out = Vec::new();
+        let commands = [
+            define_surface(1, 8, 8),
+            cmd(OP_SET_DRAW_SURFACE, &[1]),
+            cmd(OP_TEX_CREATE_CUBE, &[1]),
+            // id, face, level, format(12 = DEPTH), x, y, width, height
+            cmd(OP_TEX_COPY_IMAGE_FACE, &[1, 0, 0, 12, 0, 0, 4, 4]),
+        ];
+        let total: u32 = commands.iter().map(|c| c.len() as u32).sum();
+        let ring = ring_of(&commands);
+        ctx.submit(&ring, total, &config(), &mut out);
+        assert_eq!(ctx.error_code, ErrorCode::BadArg as u32);
+        assert!(
+            out.iter().all(|op| !matches!(op, RenderOp::TexCopyImageFace { .. })),
+            "no copy op for a refused format"
+        );
     }
 
     #[test]
