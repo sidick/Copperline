@@ -1146,7 +1146,7 @@ impl MatrixStack {
 /// Lights and clip planes are *not* here; see this module's doc comment.
 // `Eq` dropped here: `max_texture_lod_bias`/`max_texture_max_anisotropy`
 // below are `f32`, which has no `Eq` impl.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     /// `MAX_TEXTURE_UNITS`. At least 1.
     pub texture_units: usize,
@@ -2159,7 +2159,10 @@ impl Framebuffer {
 /// [`Shared`]'s doc comment for why.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
-    #[serde(skip, default = "Limits::default")]
+    // Saved with the state: a programmable board raises the defaults (8
+    // texture units), and the per-unit vectors saved beside this are sized
+    // from it. Restoring the defaults instead would shrink them again on
+    // the next CTX_RESET_STATE.
     limits: Limits,
 
     /// This context's stable board-slot index, for [`Namespace::Private`]

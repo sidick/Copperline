@@ -4196,6 +4196,19 @@ mod tests {
         assert_eq!(run(proto::CAP_IRQ, 1), (false, false), "no CAP_IRQ, no INT2");
     }
 
+    /// A programmable board's raised limits (8 texture units) survive a
+    /// save-state round trip, so a later CTX_RESET_STATE does not shrink the
+    /// per-unit vectors back to the baseline two.
+    #[test]
+    fn a_programmable_contexts_limits_survive_a_save_state_round_trip() {
+        let slot = ContextSlot::new(0, true);
+        let units = slot.ctx.state.limits().texture_units;
+        assert_eq!(units, 8);
+        let bytes = bincode::serialize(&slot).unwrap();
+        let back: ContextSlot = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(back.ctx.state.limits().texture_units, 8);
+    }
+
     /// The held-back fence is completed one tick after its write is
     /// handed to the bus; a later fence submitted in between must wait for
     /// it too, or completing the earlier one afterwards would move
