@@ -3995,6 +3995,24 @@ impl State {
         }
     }
 
+    /// Drops every retired texture/renderbuffer this context created from
+    /// the shared maps, whether or not a framebuffer still attaches it, and
+    /// returns the renderer-side releases. For a context that is going
+    /// away (freed, or reset with its framebuffers): nobody else can ever
+    /// decide those objects are unreferenced.
+    pub fn release_retired(&mut self) -> Vec<Rekey> {
+        let mut out = Vec::new();
+        for key in std::mem::take(&mut self.retired_renderbuffers) {
+            self.renderbuffers.borrow_mut().remove(&key);
+            out.push(Rekey { kind: RekeyKind::Renderbuffer, old: key, new: 0 });
+        }
+        for key in std::mem::take(&mut self.retired_textures) {
+            self.textures.borrow_mut().remove(&key);
+            out.push(Rekey { kind: RekeyKind::Texture, old: key, new: 0 });
+        }
+        out
+    }
+
     /// Takes the id moves recorded since the last call (see the `rekeys`
     /// field).
     pub fn take_rekeys(&mut self) -> Vec<Rekey> {
@@ -6991,6 +7009,11 @@ mod tests {
         b.tex_destroy(7);
         assert!(b.take_rekeys().iter().all(|r| r.old != kept), "not b's to collect");
         assert!(a.texture(kept).is_some(), "still attached by a's framebuffer");
+        // When the owner goes away nobody else can collect it: it releases
+        // its retired objects itself.
+        let released = a.release_retired();
+        assert_eq!(released, vec![Rekey { kind: RekeyKind::Texture, old: kept, new: 0 }]);
+        assert!(b.texture(kept).is_none());
     }
 
     #[test]

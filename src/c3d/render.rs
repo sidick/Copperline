@@ -6934,7 +6934,7 @@ impl Renderer {
     /// keyed by id, so the storage of an object that moved to a retired id
     /// moves with it, and a dropped object's storage is released so a new
     /// object reusing the id does not inherit its pixels.
-    fn apply_rekey(&mut self, namespace: Namespace, rekey: state::Rekey) {
+    pub(crate) fn apply_rekey(&mut self, namespace: Namespace, rekey: state::Rekey) {
         let (old, new) = ((namespace, rekey.old), (namespace, rekey.new));
         fn relocate<V>(map: &mut HashMap<PartKey, V>, old: PartKey, new: PartKey, keep: bool) {
             if let Some(v) = map.remove(&old) {

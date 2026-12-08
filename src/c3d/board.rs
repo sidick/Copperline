@@ -812,20 +812,19 @@ fn logical_tail_after(old: u32, appended: usize) -> io::Result<u32> {
         })
 }
 
-/// The `[old_head, new_head)` span of `ring` this doorbell's decode
-/// consumed, unwrapped into one flat byte vector -- wrapping once if the
+/// The `[start, end)` span of `ring` the guest appended this doorbell, unwrapped into one flat byte vector -- wrapping once if the
 /// span crosses the circular buffer's physical end, matching
 /// `RingCursor`'s own `occupied` computation (`ring.rs`) for the same
 /// head/tail pair. `% len` defends against a guest-supplied
 /// `old_head`/`new_tail` that strayed outside `[0, len)` before decode
 /// had a chance to reject it -- a diagnostic capture must never panic on
 /// input the board itself merely logs and moves on from.
-fn appended_ring_bytes(ring: &[u8], old_head: u32, end: u32) -> Vec<u8> {
+fn appended_ring_bytes(ring: &[u8], start: u32, end: u32) -> Vec<u8> {
     let len = ring.len();
     if len == 0 {
         return Vec::new();
     }
-    let head = old_head as usize % len;
+    let head = start as usize % len;
     let tail = end as usize % len;
     if tail >= head {
         ring[head..tail].to_vec()
@@ -1261,6 +1260,15 @@ impl C3dBoard {
                 slot.enable = value & CTX_CONTROL_ENABLE != 0;
                 if was_alloc && !slot.alloc {
                     let group = slot.ctx.state.share_group();
+                    // Retired objects this context still owns sit in the
+                    // shared maps and belong to nobody else.
+                    let namespace = slot.ctx.state.namespace();
+                    let retired = slot.ctx.state.release_retired();
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        for rekey in retired {
+                            renderer.apply_rekey(namespace, rekey);
+                        }
+                    }
                     // Freed: every PRIVATE object this context held is
                     // gone (wholesale-replacing its `State` drops its
                     // `Rc` handles to the five shareable kinds and to
@@ -1287,7 +1295,12 @@ impl C3dBoard {
                         }
                     }
                 } else if value & CTX_CONTROL_RESET != 0 {
+                    let namespace = self.contexts[n].ctx.state.namespace();
+                    let retired = self.contexts[n].ctx.state.release_retired();
                     if let Some(renderer) = self.renderer.as_mut() {
+                        for rekey in retired {
+                            renderer.apply_rekey(namespace, rekey);
+                        }
                         renderer.release_private(n as u32);
                     }
                     self.contexts[n].ctx.reset_all();
@@ -1371,6 +1384,9 @@ impl C3dBoard {
         // (`TraceCapture`'s doc comment). Irrelevant, and not read again,
         // when no capture is armed.
         let old_head = self.contexts[n].ctx.ring_head;
+        // `ring_tail` as the guest last left it: with the new tail, the span
+        // appended *this* doorbell, which is what a capture records (once).
+        let old_tail = self.contexts[n].ctx.ring_tail;
 
         let ring_base = self.contexts[n].ctx.ring_base;
         let ring_size_reg = self.contexts[n].ctx.ring_size;
@@ -1542,13 +1558,14 @@ impl C3dBoard {
             }
         }
         if capturing {
-            // Record what decode actually consumed, `[old_head, new_head)`,
-            // not up to `new_tail`: a context stalled at WAIT_SYNC or
-            // halted on an error leaves the head behind, and the same
-            // bytes would otherwise be recorded again by every retry
-            // doorbell (and replay as duplicate commands).
-            let new_head = self.contexts[n].ctx.ring_head;
-            self.record_doorbell(n, old_head, new_head, &ring_bytes, captured_blobs);
+            // Record the span the guest appended this doorbell,
+            // `[old_tail, new_tail)`, exactly once: not from the head, which
+            // lags behind a context stalled at WAIT_SYNC or halted on an
+            // error, so every retry doorbell would record the same bytes
+            // again -- and not up to the head either, which would drop the
+            // very command a halt stopped at. Replay is deterministic, so
+            // it stalls or halts identically.
+            self.record_doorbell(n, old_tail, new_tail, &ring_bytes, captured_blobs);
         }
         self.update_irq_status(n);
     }
@@ -1785,7 +1802,7 @@ impl C3dBoard {
     /// `blobs` names (ahead of the `RING` section they belong to, per
     /// `trace.rs`'s "materialised... before the `RING` section that
     /// references them" contract), then one `RING` section for the
-    /// `[old_head, new_tail)` span of `ring_bytes` the guest just
+    /// `[old_tail, new_tail)` span of `ring_bytes` the guest just
     /// appended -- or, for a `Rolling` capture, the same content pushed
     /// into its in-memory ring instead of written straight to a file. A
     /// write failure (disk full, say -- `Rolling` can only fail this way
@@ -1797,12 +1814,12 @@ impl C3dBoard {
     fn record_doorbell(
         &mut self,
         n: usize,
-        old_head: u32,
-        new_head: u32,
+        old_tail: u32,
+        new_tail: u32,
         ring_bytes: &[u8],
         blobs: Vec<(u32, u32, Vec<u8>)>,
     ) {
-        if let Err(e) = self.try_record_doorbell(n, old_head, new_head, ring_bytes, blobs) {
+        if let Err(e) = self.try_record_doorbell(n, old_tail, new_tail, ring_bytes, blobs) {
             log::warn!("c3d: trace capture write failed, stopping capture: {e}");
             self.capture = None;
         }
@@ -1811,8 +1828,8 @@ impl C3dBoard {
     fn try_record_doorbell(
         &mut self,
         n: usize,
-        old_head: u32,
-        new_head: u32,
+        old_tail: u32,
+        new_tail: u32,
         ring_bytes: &[u8],
         blobs: Vec<(u32, u32, Vec<u8>)>,
     ) -> io::Result<()> {
@@ -1827,7 +1844,7 @@ impl C3dBoard {
         // (circular) span into that flat numbering -- the bytes
         // themselves are identical either way, only the offsets they are
         // addressed by differ.
-        let appended = appended_ring_bytes(ring_bytes, old_head, new_head);
+        let appended = appended_ring_bytes(ring_bytes, old_tail, new_tail);
         match mode {
             CaptureMode::Direct(cap) => {
                 for (space, address, data) in &blobs {
@@ -3705,7 +3722,7 @@ mod tests {
     /// later doorbells must not record that same span again: a replay would
     /// see the duplicated bytes as extra commands.
     #[test]
-    fn a_halted_context_does_not_re_record_its_stalled_bytes() {
+    fn a_halted_context_records_its_bytes_once_not_per_retry() {
         let mut b = board();
         let mut mem = dummy_mem();
         let mut h = host(&mut mem);
@@ -3722,10 +3739,14 @@ mod tests {
         let mut tail = 0u32;
         submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &[bad_opcode]);
         submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &fence);
+        b.write(context_page(0) + creg::RING_TAIL, 4, tail, &mut h); // a retry
         assert_ne!(b.read(context_page(0) + creg::ERROR_CODE, 4, &mut h), 0);
         let status = b.trace_stop().expect("capture was armed");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(status.bytes, 0, "nothing was consumed, so nothing is recorded");
+        // Both appended spans (the halting command, then the fence behind
+        // it) are recorded once -- the halting command is not lost, and a
+        // doorbell that appends nothing records nothing.
+        assert_eq!(status.bytes, 4 + 8);
     }
 
     #[test]
