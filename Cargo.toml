@@ -261,7 +261,7 @@ pixels = { version = "0.17", optional = true }
 # already resolves, so the two share one wgpu in the graph rather than
 # linking a second copy; `pollster` blocks on adapter and device requests
 # from the trace runner, which has no async runtime and wants none.
-wgpu = { version = "29", optional = true, features = ["naga-ir"] }
+wgpu = { version = "30", optional = true, features = ["naga-ir"] }
 # GL_OES_texture_half_float (G8, src/c3d/render.rs): IEEE-754 binary16
 # conversion for RGBA16F/RGB16F/LA16F/L16F/A16F texel decode -- already a
 # transitive dependency via wgpu/naga's own half-float handling, pulled
@@ -279,7 +279,7 @@ half = { version = "2", optional = true }
 # that blob is safe to treat as opaque across builds: a `naga::Module`'s
 # derived (De)serialize impls are not guaranteed wire-stable across naga
 # versions, so `PROGRAM_BINARY_FORMAT` must change if this pin ever does.
-naga = { version = "=29.0.4", optional = true, features = ["glsl-in", "serialize", "deserialize"] }
+naga = { version = "=30.0.2", optional = true, features = ["glsl-in", "serialize", "deserialize"] }
 # Real GLSL ES 1.00 parsing/validation ahead of the naga::front::glsl
 # bridge below (naga's own GLSL front end only accepts core-profile
 # syntax -- no `attribute`/`varying`/`gl_FragColor` -- see src/c3d/glsl.rs).

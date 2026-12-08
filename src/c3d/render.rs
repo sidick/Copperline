@@ -4198,7 +4198,7 @@ struct UniformBinding {
 /// shaders-and-programs`/`c3d-cmd-programmable-queries`): nonzero,
 /// identifying both [`ProgramBinaryBlob`]'s serialization shape (this
 /// module) and the pinned `naga` version its `Module`s were serialized
-/// by -- `Cargo.toml` pins `naga` to exactly `"=29.0.4"` for this reason,
+/// by -- `Cargo.toml` pins `naga` to exactly `"=30.0.2"` for this reason,
 /// since a `naga::Module`'s derived `Serialize`/`Deserialize` impls are
 /// not guaranteed wire-stable across versions. Bump this (and `ring.rs`'s
 /// `DeviceConfig::program_binary_format`/`state.rs`'s `Limits::
@@ -4206,6 +4206,10 @@ struct UniformBinding {
 /// changes, so a blob captured under a different build is rejected
 /// outright -- treated as a bad link, never deserialized into something
 /// subtly wrong -- rather than silently misbehaving.
+///
+/// Nothing has been released with this value, so it stays "CP01" across
+/// the naga 29 -> 30 move until the first release; bump it then if the
+/// serialized `Module` shape has changed since.
 const PROGRAM_BINARY_FORMAT: u32 = 0x4350_3031; // ASCII "CP01"
 
 /// `PROGRAM_BINARY`/`PROGRAM_GET_BINARY`'s opaque blob. Deliberately does
@@ -4958,6 +4962,7 @@ fn select_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), RenderError> {
         power_preference: wgpu::PowerPreference::None,
         force_fallback_adapter: true,
         compatible_surface: None,
+        apply_limit_buckets: false,
     }))
     .map_err(|_| RenderError::NoAdapter)?;
     Ok((instance, adapter))
@@ -6517,7 +6522,7 @@ impl Renderer {
                     module: &vs_module,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[vertex_layout],
+                    buffers: &[Some(vertex_layout)],
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: key.topology.to_wgpu(),
@@ -12770,13 +12775,15 @@ impl Renderer {
                 }]
             })
             .collect();
-        let vertex_buffers: Vec<wgpu::VertexBufferLayout> = layouts
+        let vertex_buffers: Vec<Option<wgpu::VertexBufferLayout>> = layouts
             .iter()
             .zip(&vertex_attrs)
-            .map(|(&(stride, _, _), attrs)| wgpu::VertexBufferLayout {
-                array_stride: stride,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: attrs,
+            .map(|(&(stride, _, _), attrs)| {
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: stride,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: attrs,
+                })
             })
             .collect();
 
@@ -13973,7 +13980,9 @@ impl Renderer {
             .map_err(|e| RenderError::Gpu(e.to_string()))?
             .map_err(|e| RenderError::Gpu(e.to_string()))?;
 
-        let data = slice.get_mapped_range();
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| RenderError::Gpu(e.to_string()))?;
         let row_bytes = (width * bytes_per_texel) as usize;
         let mut out = vec![0u8; row_bytes * height as usize];
         for row in 0..height as usize {
@@ -14162,7 +14171,9 @@ impl Renderer {
             .map_err(|e| RenderError::Gpu(e.to_string()))?
             .map_err(|e| RenderError::Gpu(e.to_string()))?;
 
-        let data = slice.get_mapped_range();
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| RenderError::Gpu(e.to_string()))?;
         let row_bytes = (blocks_w * block_bytes) as usize;
         let mut out = vec![0u8; row_bytes * blocks_h as usize];
         for row in 0..blocks_h as usize {

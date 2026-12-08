@@ -5194,7 +5194,7 @@ mod tests {
             Some(naga::Binding::Location {
                 location: 0,
                 interpolation: Some(naga::Interpolation::Perspective),
-                sampling: None,
+                sampling: Some(naga::Sampling::Center),
                 blend_src: None,
                 per_primitive: false,
             })
@@ -5237,7 +5237,7 @@ mod tests {
             Some(naga::Binding::Location {
                 location: 0,
                 interpolation: Some(naga::Interpolation::Perspective),
-                sampling: None,
+                sampling: Some(naga::Sampling::Center),
                 blend_src: None,
                 per_primitive: false,
             })
@@ -5247,7 +5247,7 @@ mod tests {
             Some(naga::Binding::Location {
                 location: 1,
                 interpolation: Some(naga::Interpolation::Perspective),
-                sampling: None,
+                sampling: Some(naga::Sampling::Center),
                 blend_src: None,
                 per_primitive: false,
             })
@@ -5583,7 +5583,7 @@ mod tests {
             Some(naga::Binding::Location {
                 location: 0,
                 interpolation: Some(naga::Interpolation::Perspective),
-                sampling: None,
+                sampling: Some(naga::Sampling::Center),
                 blend_src: None,
                 per_primitive: false,
             })
