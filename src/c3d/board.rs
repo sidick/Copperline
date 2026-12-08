@@ -136,7 +136,7 @@ use super::render::{
 use super::ring::{self, DeviceConfig};
 use super::state;
 use super::trace::TraceWriter;
-use crate::zorro_device::{DeviceHost, ZorroDevice};
+use crate::zorro_device::{DeviceDeadline, DeviceHost, ZorroDevice};
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::path::PathBuf;
@@ -2074,6 +2074,22 @@ impl ZorroDevice for C3dBoard {
             slot.deferred_fence_ready = slot.deferred_fence.take();
         }
         std::mem::take(&mut self.pending_dma)
+    }
+
+    /// Everything the board does is a reaction to a CPU register or
+    /// aperture access, except finishing a queued guest-address write and
+    /// the fence held back behind it, which the bus drains each tick.
+    fn next_deadline(&self) -> DeviceDeadline {
+        let draining = !self.pending_dma.is_empty()
+            || self
+                .contexts
+                .iter()
+                .any(|c| c.deferred_fence.is_some() || c.deferred_fence_ready.is_some());
+        if draining {
+            DeviceDeadline::In(1)
+        } else {
+            DeviceDeadline::Idle
+        }
     }
 
     fn reset(&mut self) {
@@ -4171,6 +4187,37 @@ mod tests {
         assert_eq!(run(0, 1), (true, false), "raised once, stays cleared");
         assert_eq!(run(0, 0xFFFF_FFFF), (false, false), "unsigned compare");
         assert_eq!(run(proto::CAP_IRQ, 1), (false, false), "no CAP_IRQ, no INT2");
+    }
+
+    /// Idle unless a guest-address write or its held-back fence is waiting
+    /// for the bus to drain it: an `Unknown` deadline would cap the CPU's
+    /// event horizon for every machine with a C3D board fitted.
+    #[test]
+    fn the_board_is_idle_until_a_guest_write_is_queued_then_due_next_clock() {
+        let mut b = board();
+        assert_eq!(ZorroDevice::next_deadline(&b), DeviceDeadline::Idle);
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context_n(&mut b, &mut h, 0, 0);
+        let opcode_len = |op: u16, words: u32| ((op as u32) << 16) | words;
+        let cmds = [
+            opcode_len(proto::OP_QUERY, 4),
+            0x0B00,
+            0x0000_0200,
+            0x8000_0000 | 16,
+            opcode_len(proto::OP_FENCE, 2),
+            1,
+        ];
+        let mut tail = 0u32;
+        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &cmds);
+        if b.renderer.is_none() {
+            eprintln!("skipping: no wgpu adapter available");
+            return;
+        }
+        assert_eq!(ZorroDevice::next_deadline(&b), DeviceDeadline::In(1));
+        b.take_pending_dma_writes();
+        b.take_pending_dma_writes();
+        assert_eq!(ZorroDevice::next_deadline(&b), DeviceDeadline::Idle);
     }
 
     /// A fence submitted after one that is still held back for a queued

@@ -108,6 +108,17 @@ pub(crate) fn dma_read_byte(mem: &Memory, addr: u32) -> Option<u8> {
     Some(dma_ram_bytes(mem, addr, 1)?[0])
 }
 
+/// Writes all of `bytes` at `addr` if they lie wholly inside one RAM bank,
+/// in one copy. `false` (nothing written) when the span is unmapped or
+/// straddles banks; the caller then falls back to byte-wise writes.
+pub(crate) fn dma_write_ram_span(mem: &mut Memory, addr: u32, bytes: &[u8]) -> bool {
+    let Some(dst) = dma_ram_bytes_mut(mem, addr, bytes.len()) else {
+        return false;
+    };
+    dst.copy_from_slice(bytes);
+    true
+}
+
 pub(crate) fn dma_write_byte(mem: &mut Memory, addr: u32, b: u8) -> bool {
     let Some(byte) = dma_ram_bytes_mut(mem, addr, 1) else {
         return false;
@@ -1510,6 +1521,17 @@ mod tests {
         }
         assert_eq!(mem.zorro.board_ram(0)[..0x20], data[..]);
         assert!(mem.chip_ram[0x10000..0x10020].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_ram_span_write_is_one_copy_inside_a_bank_and_refused_past_its_end() {
+        let mut mem = mem_with(0x100, 0);
+        assert!(dma_write_ram_span(&mut mem, 0x10, &[1, 2, 3, 4]));
+        assert_eq!(mem.chip_ram[0x10..0x14], [1, 2, 3, 4]);
+        // Runs off the end of chip RAM: nothing is written, so the caller's
+        // per-byte fallback decides byte by byte.
+        assert!(!dma_write_ram_span(&mut mem, 0xFE, &[9, 9, 9, 9]));
+        assert_eq!(mem.chip_ram[0xFE..], [0, 0]);
     }
 
     #[test]

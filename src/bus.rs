@@ -8771,7 +8771,8 @@ impl Bus {
             let writes =
                 crate::zorro_device::ZorroDevice::take_pending_dma_writes(&mut self.devices[slot]);
             for w in writes {
-                for (i, byte) in w.bytes.iter().enumerate() {
+                let mut i = 0;
+                while i < w.bytes.len() {
                     let addr = w.addr.wrapping_add(i as u32);
                     if let Some((crate::zorro::BoardBacking::Device(target_slot), off)) =
                         self.mem.zorro.device_region_at(addr, 1)
@@ -8789,17 +8790,32 @@ impl Bus {
                                 &mut self.devices[target_slot],
                                 off,
                                 1,
-                                *byte as u32,
+                                w.bytes[i] as u32,
                                 &mut host,
                             );
                         }
+                        i += 1;
                     } else {
                         // Not a device-backed board: ordinary RAM (or
                         // unmapped, in which case this drops the byte,
                         // exactly as any other bus-master write does).
-                        if crate::zorro_device::dma_write_byte(&mut self.mem, addr, *byte) {
+                        // The rest of the write goes in one copy when it
+                        // lies wholly inside one RAM bank (a readback is
+                        // typically a whole frame); otherwise one byte at
+                        // a time, so a span that crosses into a device
+                        // window or off the end of RAM is still handled
+                        // per byte.
+                        let rest = &w.bytes[i..];
+                        if rest.len() > 1
+                            && crate::zorro_device::dma_write_ram_span(&mut self.mem, addr, rest)
+                        {
+                            self.devices_wrote_memory = true;
+                            break;
+                        }
+                        if crate::zorro_device::dma_write_byte(&mut self.mem, addr, w.bytes[i]) {
                             self.devices_wrote_memory = true;
                         }
+                        i += 1;
                     }
                 }
             }
