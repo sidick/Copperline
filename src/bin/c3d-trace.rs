@@ -312,16 +312,50 @@ fn replay(
     bytes: &[u8],
     renderer: &mut Renderer,
 ) -> Result<(Vec<CapturedFrame>, Vec<String>, FlatMemory), String> {
+    let (frames, errors, mem, _) = replay_watching(bytes, renderer, &[])?;
+    Ok((frames, errors, mem))
+}
+
+/// A span of memory (`space`, `address`, `len`) to read back the instant
+/// fence `fence_id` of context `context` completes.
+type Watch = (u32, u32, u32, u32, usize);
+
+/// What a [`Watch`] read at its fence: `None` if the span was unreadable.
+type Snapshots = HashMap<(u32, u32, u32, u32), Option<Vec<u8>>>;
+
+/// [`replay`], additionally snapshotting each of `watches` at its fence,
+/// where the guest would have observed it -- a result buffer rewritten by
+/// a later fence must not be judged against the later contents.
+fn replay_watching(
+    bytes: &[u8],
+    renderer: &mut Renderer,
+    watches: &[Watch],
+) -> Result<(Vec<CapturedFrame>, Vec<String>, FlatMemory, Snapshots), String> {
+    let mut snapshots = Snapshots::new();
     let mut contexts: HashMap<u32, ReplayContext> = HashMap::new();
     let mut mem = FlatMemory::new();
     let mut frames = Vec::new();
     let mut errors = Vec::new();
-    let config = DeviceConfig::default();
+    // The capabilities the trace was captured under decide what a context
+    // may do (texture units, programmable, guest memory...): replaying a
+    // programmable capture with the baseline limits would drop its binds,
+    // and a `mask_caps` capture must be held to its reduced set.
+    let mut caps0 = u32::MAX;
+    let mut config = DeviceConfig::default();
+    let mut limits = Limits::default();
 
     for section in TraceReader::new(bytes) {
         let section = section.map_err(|e| e.to_string())?;
         match section {
-            Section::Header(_) => {}
+            Section::Header(h) => {
+                caps0 = h.capability_mask;
+                config = copperline::c3d::board::device_config_for_caps(
+                    caps0,
+                    DeviceConfig::default().aperture_size,
+                    copperline::c3d::render::probe_bc_compression_supported(),
+                );
+                limits = copperline::c3d::board::limits_for_caps(caps0);
+            }
             Section::Aperture(a) => mem.put(false, a.offset, a.data)?,
             Section::Blob(b) => {
                 // `space` is the container's own flag: 0 the data
@@ -342,7 +376,7 @@ fn replay(
                     ));
                 }
                 let entry = contexts.entry(r.context).or_insert_with(|| ReplayContext {
-                    ctx: Context::new(Limits::default()),
+                    ctx: Context::new(limits),
                     ring: Vec::new(),
                 });
                 // The bytes this RING section carries are exactly what the
@@ -401,48 +435,70 @@ fn replay(
                     ));
                 }
 
-                let render_errors = renderer.execute(&ops, &mut mem);
-                for e in render_errors {
-                    errors.push(format!("context {}: {e}", r.context));
-                }
-
-                for op in &ops {
-                    if let RenderOp::Fence { id } = op {
-                        entry.ctx.complete_fence(*id);
-                        let surface_id = entry.ctx.state.draw_surface();
-                        // `0` is the spec's own "no surface" sentinel
-                        // (`c3d-cmd-surfaces`'s `SET_DRAW_SURFACE`): a
-                        // trace with nothing to render -- e.g. one
-                        // exercising only `CAP_PROGRAMMABLE`'s shader/
-                        // program status queries, checked via `RSLT`
-                        // rather than a rendered frame -- never sets a
-                        // draw surface at all, and attempting a readback
-                        // of "none" is not a capture failure worth
-                        // reporting as a trace error.
-                        if surface_id == 0 {
-                            continue;
+                // Execute up to and including each fence, then read the
+                // surface: a doorbell commonly batches several fences, and
+                // each must see the frame as of *its* position in the
+                // stream, not after the whole batch.
+                let mut start = 0;
+                while start < ops.len() {
+                    let end = ops[start..]
+                        .iter()
+                        .position(|op| matches!(op, RenderOp::Fence { .. }))
+                        .map_or(ops.len(), |i| start + i + 1);
+                    let segment = &ops[start..end];
+                    start = end;
+                    for e in renderer.execute(segment, &mut mem) {
+                        errors.push(format!("context {}: {e}", r.context));
+                    }
+                    let Some(RenderOp::Fence { id }) = segment.last() else {
+                        continue;
+                    };
+                    entry.ctx.complete_fence(*id);
+                    for &(wctx, wfence, space, address, len) in watches {
+                        if wctx == r.context && wfence == *id {
+                            let loc = if space == 1 {
+                                MemLoc::Guest(address)
+                            } else {
+                                MemLoc::Aperture(address)
+                            };
+                            snapshots.insert(
+                                (wctx, wfence, space, address),
+                                mem.read(loc, len).map(<[u8]>::to_vec),
+                            );
                         }
-                        match renderer.read_surface_rgba8(surface_id) {
-                            Ok((width, height, rgba)) => frames.push(CapturedFrame {
-                                context: r.context,
-                                fence_id: *id,
-                                surface_id,
-                                width,
-                                height,
-                                rgba,
-                            }),
-                            Err(e) => errors.push(format!(
-                                "context {} fence {id}: could not read back surface {surface_id}: {e}",
-                                r.context
-                            )),
-                        }
+                    }
+                    let surface_id = entry.ctx.state.draw_surface();
+                    // `0` is the spec's own "no surface" sentinel
+                    // (`c3d-cmd-surfaces`'s `SET_DRAW_SURFACE`): a trace
+                    // with nothing to render -- e.g. one exercising only
+                    // `CAP_PROGRAMMABLE`'s shader/program status queries,
+                    // checked via `RSLT` rather than a rendered frame --
+                    // never sets a draw surface at all, and attempting a
+                    // readback of "none" is not a capture failure worth
+                    // reporting as a trace error.
+                    if surface_id == 0 {
+                        continue;
+                    }
+                    match renderer.read_surface_rgba8(surface_id) {
+                        Ok((width, height, rgba)) => frames.push(CapturedFrame {
+                            context: r.context,
+                            fence_id: *id,
+                            surface_id,
+                            width,
+                            height,
+                            rgba,
+                        }),
+                        Err(e) => errors.push(format!(
+                            "context {} fence {id}: could not read back surface {surface_id}: {e}",
+                            r.context
+                        )),
                     }
                 }
             }
         }
     }
 
-    Ok((frames, errors, mem))
+    Ok((frames, errors, mem, snapshots))
 }
 
 fn write_frame_png(dir: &Path, frame: &CapturedFrame) -> Result<PathBuf, String> {
@@ -603,7 +659,11 @@ fn cmd_compare(path: &Path) -> Result<i32, String> {
     }
 
     let mut renderer = new_renderer()?;
-    let (frames, errors, mut mem) = replay(&bytes, &mut renderer)?;
+    let watches: Vec<Watch> = rslts
+        .iter()
+        .map(|(ctx, fence, space, address, expected)| (*ctx, *fence, *space, *address, expected.len()))
+        .collect();
+    let (frames, errors, _mem, snapshots) = replay_watching(&bytes, &mut renderer, &watches)?;
     for e in &errors {
         eprintln!("warning: {e}");
     }
@@ -615,7 +675,12 @@ fn cmd_compare(path: &Path) -> Result<i32, String> {
         } else {
             MemLoc::Aperture(*address)
         };
-        match mem.read(loc, expected.len()) {
+        let Some(snapshot) = snapshots.get(&(*context, *fence_id, *space, *address)) else {
+            println!("FAIL ctx{context} fence{fence_id} {loc:?}: the trace never reaches this fence");
+            all_passed = false;
+            continue;
+        };
+        match snapshot.as_deref() {
             Some(actual) if actual == expected.as_slice() => {
                 println!(
                     "PASS ctx{context} fence{fence_id} {loc:?}: {} byte(s) match",

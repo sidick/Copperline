@@ -836,6 +836,63 @@ fn appended_ring_bytes(ring: &[u8], old_head: u32, end: u32) -> Vec<u8> {
     }
 }
 
+/// The decoder configuration a device with capability mask `caps0` runs:
+/// kept as one function so the board's registers, its decoder and the
+/// trace replay tool (`copperline-c3d-trace`) can never drift apart on
+/// what a given capability set makes legal.
+pub fn device_config_for_caps(caps0: u32, aperture_size: u32, bc_supported: bool) -> DeviceConfig {
+    let programmable = caps0 & proto::CAP_PROGRAMMABLE != 0;
+    DeviceConfig {
+        guestmem: caps0 & proto::CAP_GUESTMEM != 0,
+        transform: caps0 & proto::CAP_TRANSFORM != 0,
+        multitexture: caps0 & proto::CAP_MULTITEXTURE != 0,
+        surface_guestaddr: caps0 & proto::CAP_SURFACE_GUESTADDR != 0,
+        programmable,
+        shared_contexts: caps0 & proto::CAP_SHARED_CONTEXTS != 0,
+        aperture_size: aperture_size,
+        // `CAP_PROGRAMMABLE` requires `MAX_TEXTURE_UNITS >= 8` (spec
+        // commit 1ec7e4a, matching GLES2's own `MAX_TEXTURE_IMAGE_
+        // UNITS`/`MAX_COMBINED_TEXTURE_IMAGE_UNITS` minimum); this is
+        // the ring decoder's own bounds check (`unit >= self.config.
+        // max_texture_units`), kept consistent with the register
+        // read and with `ContextSlot::new`'s `Limits::texture_units`
+        // so all three never drift apart.
+        max_texture_units: if programmable {
+            8
+        } else {
+            DeviceConfig::default().max_texture_units
+        },
+        // G9: BC1/BC2/BC3 (bits 23-25) are the first `TEXFMT_
+        // SUPPORTED` bits genuinely gated on real adapter hardware
+        // support rather than "a software path always exists" --
+        // `bc_supported` was already probed
+        // eagerly at construction (this field's own doc comment),
+        // so this register answer is honest from the very first
+        // read, never "advertised, then rejected at TEX_IMAGE
+        // time".
+        texfmt_supported: DeviceConfig::default().texfmt_supported
+            | if bc_supported {
+                0x7 << 23
+            } else {
+                0
+            },
+        ..DeviceConfig::default()
+    }
+}
+
+/// The per-context GL limits a device with capability mask `caps0` runs
+/// (a `CAP_PROGRAMMABLE` device needs 8 texture units' worth of storage).
+pub fn limits_for_caps(caps0: u32) -> state::Limits {
+    if caps0 & proto::CAP_PROGRAMMABLE != 0 {
+        state::Limits {
+            texture_units: 8,
+            ..state::Limits::default()
+        }
+    } else {
+        state::Limits::default()
+    }
+}
+
 /// Fits a C3D board on the Zorro chain and applies `[c3d]`'s boot-time
 /// trace-capture settings, for `crate::emulator`'s machine construction.
 /// Kept here, rather than inline at that call site, so the board owns its
@@ -932,43 +989,7 @@ impl C3dBoard {
     /// kept as one function so the register value and the decoder's own
     /// idea of what is legal can never drift apart.
     fn device_config(&self) -> DeviceConfig {
-        let programmable = self.caps0 & proto::CAP_PROGRAMMABLE != 0;
-        DeviceConfig {
-            guestmem: self.caps0 & proto::CAP_GUESTMEM != 0,
-            transform: self.caps0 & proto::CAP_TRANSFORM != 0,
-            multitexture: self.caps0 & proto::CAP_MULTITEXTURE != 0,
-            surface_guestaddr: self.caps0 & proto::CAP_SURFACE_GUESTADDR != 0,
-            programmable,
-            shared_contexts: self.caps0 & proto::CAP_SHARED_CONTEXTS != 0,
-            aperture_size: self.aperture_size(),
-            // `CAP_PROGRAMMABLE` requires `MAX_TEXTURE_UNITS >= 8` (spec
-            // commit 1ec7e4a, matching GLES2's own `MAX_TEXTURE_IMAGE_
-            // UNITS`/`MAX_COMBINED_TEXTURE_IMAGE_UNITS` minimum); this is
-            // the ring decoder's own bounds check (`unit >= self.config.
-            // max_texture_units`), kept consistent with the register
-            // read and with `ContextSlot::new`'s `Limits::texture_units`
-            // so all three never drift apart.
-            max_texture_units: if programmable {
-                8
-            } else {
-                DeviceConfig::default().max_texture_units
-            },
-            // G9: BC1/BC2/BC3 (bits 23-25) are the first `TEXFMT_
-            // SUPPORTED` bits genuinely gated on real adapter hardware
-            // support rather than "a software path always exists" --
-            // `self.bc_compression_supported` was already probed
-            // eagerly at construction (this field's own doc comment),
-            // so this register answer is honest from the very first
-            // read, never "advertised, then rejected at TEX_IMAGE
-            // time".
-            texfmt_supported: DeviceConfig::default().texfmt_supported
-                | if self.bc_compression_supported {
-                    0x7 << 23
-                } else {
-                    0
-                },
-            ..DeviceConfig::default()
-        }
+        device_config_for_caps(self.caps0, self.aperture_size(), self.bc_compression_supported)
     }
 
     /// A free function over just the two fields it needs (rather than a
