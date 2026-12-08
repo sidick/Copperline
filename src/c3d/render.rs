@@ -6954,7 +6954,30 @@ impl Renderer {
                 relocate(&mut self.palettes, old, new, keep);
                 relocate(&mut self.texture_depth, old, new, keep);
             }
+            // Only ever dropped (`new == 0`): these have no retired-id
+            // form, a destroyed one simply stops existing.
+            state::RekeyKind::Surface => relocate(&mut self.surfaces, old, new, keep),
+            state::RekeyKind::Shader => relocate(&mut self.shaders, old, new, keep),
+            state::RekeyKind::Program => relocate(&mut self.programs, old, new, keep),
+            state::RekeyKind::Buffer => relocate(&mut self.buffers, old, new, keep),
         }
+    }
+
+    /// Releases everything a context held under its own private namespace:
+    /// called when the board frees or resets the context, which destroys
+    /// its private objects without a destroy command for each. Shared
+    /// (share-group) objects are left alone -- another member may use them.
+    pub fn release_private(&mut self, context: u32) {
+        let gone = |k: &PartKey| k.0 == Namespace::Private(context);
+        self.surfaces.retain(|k, _| !gone(k));
+        self.textures.retain(|k, _| !gone(k));
+        self.palettes.retain(|k, _| !gone(k));
+        self.texture_depth.retain(|k, _| !gone(k));
+        self.shaders.retain(|k, _| !gone(k));
+        self.programs.retain(|k, _| !gone(k));
+        self.buffers.retain(|k, _| !gone(k));
+        self.renderbuffers.retain(|k, _| !gone(k));
+        self.renderbuffer_depth.retain(|k, _| !gone(k));
     }
 
     fn execute_op(&mut self, op: &RenderOp<'_>, mem: &mut dyn Memory) -> Result<(), RenderError> {
@@ -14805,6 +14828,46 @@ mod tests {
             .op_buffer_data(1, u32::MAX, null, Namespace::Private(0), &mut mem)
             .unwrap_err();
         assert!(matches!(err, RenderError::LimitExceeded(_)));
+    }
+
+    /// A destroyed buffer's bytes are released (and a re-created id does not
+    /// inherit them); freeing or resetting a context releases everything it
+    /// held privately but leaves share-group objects alone.
+    #[test]
+    fn destroyed_and_freed_objects_are_released_from_the_renderer() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        let mut mem = TestMemory {
+            aperture: vec![0u8; 16],
+        };
+        let null = Ref {
+            address: 0,
+            space: RefSpace::Aperture,
+            length: 0,
+        };
+        let (private, shared) = (Namespace::Private(2), Namespace::Shared(7));
+        for ns in [private, shared] {
+            renderer.op_buffer_data(1, 64, null, ns, &mut mem).unwrap();
+        }
+        renderer.apply_rekey(
+            private,
+            state::Rekey { kind: state::RekeyKind::Buffer, old: 1, new: 0 },
+        );
+        assert!(!renderer.buffers.contains_key(&(private, 1)));
+        assert!(renderer.buffers.contains_key(&(shared, 1)));
+
+        renderer.op_buffer_data(1, 64, null, private, &mut mem).unwrap();
+        renderer.release_private(3);
+        assert!(renderer.buffers.contains_key(&(private, 1)), "another context's");
+        renderer.release_private(2);
+        assert!(!renderer.buffers.contains_key(&(private, 1)));
+        assert!(renderer.buffers.contains_key(&(shared, 1)), "share-group objects stay");
     }
 
     /// Same guard, `DRAW_ELEMENTS_WIN` side: even though its own `count`

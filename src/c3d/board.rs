@@ -1251,7 +1251,13 @@ impl C3dBoard {
                     // `state::State::set_share_group`'s doc comment.
                     self.contexts[n] =
                         ContextSlot::new(n as u32, self.caps0 & proto::CAP_PROGRAMMABLE != 0);
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_private(n as u32);
+                    }
                 } else if value & CTX_CONTROL_RESET != 0 {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_private(n as u32);
+                    }
                     self.contexts[n].ctx.reset_all();
                     self.contexts[n].ctx.error_code = 0;
                     self.contexts[n].ctx.error_offset = 0;

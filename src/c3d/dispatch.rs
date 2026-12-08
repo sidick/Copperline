@@ -1048,6 +1048,12 @@ impl Context {
         // texture/renderbuffer): the renderer's storage follows, in order.
         let namespace = self.state.namespace();
         for rekey in self.state.take_rekeys() {
+            // Surfaces are never shared: the renderer keys them by owner.
+            let namespace = if rekey.kind == state::RekeyKind::Surface {
+                state::Namespace::Private(self.state.context_index())
+            } else {
+                namespace
+            };
             out.push(RenderOp::Rekey { namespace, rekey });
         }
     }
@@ -2889,7 +2895,14 @@ mod tests {
         let mut out = Vec::new();
         let total = (define.len() + set.len() + destroy.len() + draw.len()) as u32;
         ctx.submit(&ring, total, &config(), &mut out);
-        assert!(out.is_empty());
+        // No draw op -- only the release of the destroyed surface's storage.
+        assert_eq!(
+            out,
+            vec![RenderOp::Rekey {
+                namespace: state::Namespace::Private(0),
+                rekey: state::Rekey { kind: state::RekeyKind::Surface, old: 1, new: 0 },
+            }]
+        );
         assert_eq!(ctx.error_code, ErrorCode::NoSurface as u32);
     }
 

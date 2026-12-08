@@ -2227,8 +2227,9 @@ pub struct State {
     framebuffers: BTreeMap<u32, Framebuffer>,
     /// Shareable; see [`Shared`].
     renderbuffers: Shared<BTreeMap<u32, Renderbuffer>>,
-    /// Object ids moved or dropped by `RENDERBUFFER_DESTROY`/`TEX_DESTROY`
-    /// while still attached to a framebuffer, in order. The renderer keys its
+    /// Object ids moved or dropped by the destroy commands (a texture or
+    /// renderbuffer still attached to a framebuffer moves to a retired id;
+    /// every other kind is simply released), in order. The renderer keys its
     /// GPU storage by id and must follow; `dispatch` drains this after each
     /// command into [`crate::c3d::dispatch::RenderOp::Rekey`]. Transient:
     /// never saved.
@@ -2259,6 +2260,12 @@ pub struct State {
 pub enum RekeyKind {
     Renderbuffer,
     Texture,
+    /// Surfaces are never shareable: the renderer keys them by the owning
+    /// context, whatever the share group (see `dispatch`'s `apply`).
+    Surface,
+    Shader,
+    Program,
+    Buffer,
 }
 
 /// An object whose storage the renderer holds by id moved to a new id
@@ -3476,6 +3483,7 @@ impl State {
     /// enforced by the ring/board layer, not this module).
     pub fn surface_destroy(&mut self, id: u32) {
         self.surfaces.remove(&id);
+        self.rekeys.push(Rekey { kind: RekeyKind::Surface, old: id, new: 0 });
         if self.draw_surface == id {
             self.draw_surface = 0;
         }
@@ -3521,6 +3529,7 @@ impl State {
     /// program that had it attached.
     pub fn shader_destroy(&mut self, id: u32) {
         self.shaders.borrow_mut().remove(&id);
+        self.rekeys.push(Rekey { kind: RekeyKind::Shader, old: id, new: 0 });
         for program in self.programs.borrow_mut().values_mut() {
             if program.attached_vertex == Some(id) {
                 program.attached_vertex = None;
@@ -3551,6 +3560,7 @@ impl State {
     /// spec (mirroring `SURFACE_DESTROY`'s effect on the draw surface).
     pub fn program_destroy(&mut self, id: u32) {
         self.programs.borrow_mut().remove(&id);
+        self.rekeys.push(Rekey { kind: RekeyKind::Program, old: id, new: 0 });
         if self.current_program == id {
             self.current_program = 0;
         }
@@ -3689,6 +3699,7 @@ impl State {
     /// it, per the spec.
     pub fn buffer_destroy(&mut self, id: u32) {
         self.buffers.borrow_mut().remove(&id);
+        self.rekeys.push(Rekey { kind: RekeyKind::Buffer, old: id, new: 0 });
         for attrib in &mut self.vertex_attribs {
             if attrib.pointer.as_ref().is_some_and(|p| p.buffer == id) {
                 attrib.pointer = None;
