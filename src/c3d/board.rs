@@ -2178,29 +2178,29 @@ impl ZorroDevice for C3dBoard {
     }
 
     fn write(&mut self, off: u32, size: usize, value: u32, host: &mut DeviceHost) {
-        // See `read`: a straddling long is split by the bus into word / byte
-        // writes, high bytes first.
+        // A straddling long (not long-aligned) would write two registers in
+        // pieces, each firing its side effect (a half-written RING_TAIL is a
+        // doorbell at a nonsense tail): the library never issues one, so it
+        // is dropped rather than half-applied.
         if size == 4 && off & 3 != 0 && off < self.aperture_offset {
-            let parts: &[(u32, usize)] = if off & 3 == 2 {
-                &[(0, 2), (2, 2)]
-            } else {
-                &[(0, 1), (1, 1), (2, 1), (3, 1)]
-            };
-            let mut shift = 32;
-            for &(delta, n) in parts {
-                shift -= 8 * n as u32;
-                let part = (value >> shift) & (u32::MAX >> (32 - 8 * n as u32));
-                self.write(off + delta, n, part, host);
-            }
+            log::warn!("c3d: straddling long write at offset {off:#x} ignored");
             return;
         }
         let reg_off = off & !0x3;
         let sub = off & 0x3;
         if off < CONTEXT_PAGE_BASE {
+            // IRQ_STATUS is write-1-to-clear: bytes a narrow write does not
+            // touch must be 0 (clear nothing), not the register's current
+            // value (which would clear every pending bit in them).
+            let base = if reg_off == greg::IRQ_STATUS {
+                0
+            } else {
+                self.read_global(reg_off)
+            };
             let full = if size == 4 {
                 value
             } else {
-                patch_be(self.read_global(reg_off), sub, size, value)
+                patch_be(base, sub, size, value)
             };
             self.write_global(reg_off, full);
         } else if off < self.aperture_offset {
@@ -2208,10 +2208,17 @@ impl ZorroDevice for C3dBoard {
             let n = (rel / CONTEXT_PAGE_SIZE) as usize;
             let page_off = rel % CONTEXT_PAGE_SIZE;
             let reg_off = page_off & !0x3;
+            // ERROR_ACK / GL_ERROR_ACK are write-only: untouched bytes of a
+            // narrow write read back as 0, not as another register's state.
+            let base = if matches!(reg_off, creg::ERROR_ACK | creg::GL_ERROR_ACK) {
+                0
+            } else {
+                self.read_context(n, reg_off)
+            };
             let full = if size == 4 {
                 value
             } else {
-                patch_be(self.read_context(n, reg_off), sub, size, value)
+                patch_be(base, sub, size, value)
             };
             self.write_context(n, reg_off, full, host);
         } else {
@@ -4653,28 +4660,42 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A 68020 long at a word-aligned (or odd) register offset straddles two
-    /// registers: the bus splits it into word / byte accesses, the high part
-    /// to the first register's low bytes, the rest to the next.
+    /// A long that straddles two registers is not applied piecemeal: a read
+    /// is the joined reads, a write is dropped (no half-fired side effects).
     #[test]
-    fn straddling_long_accesses_are_split_across_the_registers() {
+    fn straddling_long_accesses_are_joined_on_read_and_dropped_on_write() {
         let mut b = board();
         let mut mem = dummy_mem();
         let mut h = host(&mut mem);
-        // IRQ_ENABLE (0x1C) low half <- 0xAAAA; the next register (0x20) gets
-        // 0xCCDD as its high half. Only IRQ_ENABLE is observably writable
-        // here: it reads back with 0xAAAA in its low half.
-        b.write(greg::IRQ_ENABLE + 2, 4, 0xAAAA_CCDD, &mut h);
-        assert_eq!(b.read(greg::IRQ_ENABLE, 4, &mut h) & 0xFFFF, 0xAAAA);
-        // A straddling long read is the two word reads joined.
+        b.write(greg::IRQ_ENABLE, 4, 0x1234_5678, &mut h);
         let hi = b.read(greg::IRQ_ENABLE + 2, 2, &mut h);
         let lo = b.read(greg::IRQ_ENABLE + 4, 2, &mut h);
+        assert_eq!(hi, 0x5678);
         assert_eq!(b.read(greg::IRQ_ENABLE + 2, 4, &mut h), (hi << 16) | lo);
-        // And an odd-offset one does not panic either.
-        let _ = b.read(greg::IRQ_ENABLE + 1, 4, &mut h);
+        // An odd offset reads its four bytes in order.
+        let bytes: Vec<u32> = (1..=4)
+            .map(|d| b.read(greg::IRQ_ENABLE + d, 1, &mut h))
+            .collect();
+        let joined = bytes.iter().fold(0, |acc, v| (acc << 8) | v);
+        assert_eq!(b.read(greg::IRQ_ENABLE + 1, 4, &mut h), joined);
+        // Writes straddling a register are ignored outright.
+        b.write(greg::IRQ_ENABLE + 2, 4, 0xAAAA_CCDD, &mut h);
         b.write(greg::IRQ_ENABLE + 1, 4, 0x1122_3344, &mut h);
-        // The byte-lane helpers themselves stay in range.
-        assert_eq!(extract_be(0x1122_3344, 0, 4), 0x1122_3344);
+        assert_eq!(b.read(greg::IRQ_ENABLE, 4, &mut h), 0x1234_5678);
+    }
+
+    /// A narrow write to a write-1-to-clear register clears only the bits it
+    /// names: the bytes it does not touch are not "written back as read".
+    #[test]
+    fn a_byte_write_to_irq_status_clears_only_its_own_byte() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        b.irq_status = 0x0000_0101; // a fence bit in byte 3 and one in byte 2... (0x0100 | 0x01)
+        b.write(greg::IRQ_STATUS + 3, 1, 0x01, &mut h);
+        assert_eq!(b.irq_status, 0x0000_0100, "only the named low bit went");
+        b.write(greg::IRQ_STATUS + 2, 1, 0x00, &mut h);
+        assert_eq!(b.irq_status, 0x0000_0100, "a zero byte clears nothing");
     }
 
     /// A programmable board's raised limits (8 texture units) survive a

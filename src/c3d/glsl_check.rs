@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Semantic checks for GLSL ES 1.00 that `glsl-lang`'s grammar accepts but
 //! the language forbids: expression typing (there are no implicit
 //! conversions in ES 1.00), constant expressions, scoping and

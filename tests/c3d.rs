@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! C3D virtual 3D accelerator board: M2 integration and headless
 //! verification.
 //!

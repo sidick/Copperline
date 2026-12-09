@@ -297,14 +297,14 @@ pub enum Step<'a> {
 /// Word count of a ref (`word A` + `word B`).
 const REF_WORDS: u32 = 2;
 
-/// The most bytes a guest-space reference may name. A guest-supplied length
-/// sizes a host buffer, so it is bounded: this is above the largest texture
-/// the device accepts (a 2048 x 2048 RGBA32F level is 64 MiB) and well below
-/// anything that could exhaust the host.
 /// The device's `MAX_TEXTURE_SIZE` (also what its register reports and what
 /// the state's mip-level cap is derived from).
 pub const MAX_TEXTURE_SIZE: u32 = 2048;
 
+/// The most bytes a guest-space reference may name. A guest-supplied length
+/// sizes a host buffer, so it is bounded: this is above the largest texture
+/// the device accepts (a 2048 x 2048 RGBA32F level is 64 MiB) and well below
+/// anything that could exhaust the host.
 pub const MAX_GUEST_REF_BYTES: u32 = 0x0800_0000;
 
 /// Decodes commands from `ring[head..]` up to `tail`, advancing `head` as

@@ -1,0 +1,24 @@
+glsl-lang-pp: vendored copy
+
+This directory is a copy of the `glsl-lang-pp` crate, version 0.8.1 on
+crates.io (author Alixinne <alixinne@pm.me>), which its Cargo.toml and README
+declare BSD-3-Clause. It is used through `[patch.crates-io]` by the C3D
+board's shader compiler (src/c3d/glsl.rs).
+
+Local changes (Copperline):
+
+- Macro arguments are expanded before substitution, as C does (commit
+  c03bc358), and `#if` macro bodies are spliced.
+- A per-thread macro-expansion budget (`set_expansion_budget`,
+  `expansion_budget_exhausted`, `charge_expansion` in
+  `src/processor/definition.rs`) bounds how much a shader's macros may
+  expand, checked on entry to `substitute_inner`, after the arguments are
+  expanded, and for each argument copy a body makes (plain and `##`).
+- Object-like macro references are expanded without cloning the rest of the
+  token list, and the lookahead iterator is a shared-buffer one
+  (`SharedTokens`), so rescanning an expansion is linear.
+
+Known differences from the C preprocessor that this copy still has: operands
+of `##` are expanded before pasting; a self-referential macro passed through
+a function-like macro's argument expands twice; preprocessing errors raised
+while expanding an argument are dropped.

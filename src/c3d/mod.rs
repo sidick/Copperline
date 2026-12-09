@@ -5,12 +5,13 @@
 //! `docs/internals/c3d.md` is the device specification and the contract
 //! these modules implement; it is the source of truth, not this code.
 //!
-//! The modules here are the parts of the board that are pure logic: they
-//! depend on nothing else in the emulator and on no GPU API, so they build
-//! and test everywhere the core does (including wasm32) and are shared with
-//! the native conformance-trace runner. The board itself (autoconfig,
-//! register decode, `ZorroDevice` glue) and the wgpu renderer arrive with
-//! the `c3d` cargo feature in a later milestone.
+//! [`proto`], [`ring`], [`state`], [`dispatch`] and [`trace`] are pure
+//! logic: they depend on nothing else in the emulator and on no GPU API, so
+//! they build and test everywhere the core does (including wasm32) and are
+//! shared with the native conformance-trace runner. The board itself
+//! ([`board`]: autoconfig, register decode, `ZorroDevice` glue), the wgpu
+//! renderer ([`render`]) and the GLSL front end ([`glsl`], [`glsl_check`])
+//! are built with the `c3d` cargo feature.
 //!
 //! - [`proto`] -- wire constants and decoded command types
 //! - [`ring`] -- the command-ring reader, decoder and validator

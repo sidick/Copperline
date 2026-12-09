@@ -2336,7 +2336,7 @@ const MAX_TOTAL_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Most mip levels a texture may define (`log2(MAX_TEXTURE_SIZE) + 1` with
 /// room to spare): an unbounded level number is an unbounded map.
-const MAX_TEXTURE_LEVELS: u32 = 12;
+pub const MAX_TEXTURE_LEVELS: u32 = 12;
 
 /// The device's `MAX_TEXTURE_SIZE` (the ring decoder's own limit): level `n`
 /// of a texture can be no larger than `max(1, this >> n)`, or no base size

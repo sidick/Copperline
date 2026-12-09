@@ -72,6 +72,22 @@ for the earlier release notes.
   dumps and recordings are unchanged (docs/guide/configuration.md,
   "Scaling").
 
+- The **C3D** virtual 3D accelerator board: a Zorro III card (`[c3d]
+  enabled = true`, a 68020 or later; the launcher has a *C3D 3D accelerator*
+  row) that a guest OpenGL 1.x / GLES2 library drives through a command
+  ring, rendered on the host GPU through wgpu. It has a fixed-function tier
+  (GL-space and window-space draws, lighting, fog, texgen, clip planes) and a
+  programmable one (GLSL ES 1.00 shaders compiled through naga, framebuffer
+  objects, multisampling, cube maps, shared contexts, program binaries).
+  It is the only board that opens a GPU device of its own, lazily, on the
+  first render, and is built in by the default `c3d` feature. A
+  `copperline-c3d-trace` tool replays captured command streams
+  (`c3d.trace_start`/`trace_stop`/`trace_status`/`trace_snapshot` over the
+  control protocol, or `[c3d] trace_enabled`) for conformance and
+  debugging; guest-chosen sizes (shader source, textures, buffers, draws) are
+  bounded and trip as `GL_OUT_OF_MEMORY` (docs/internals/c3d.md, "Resource
+  limits"; docs/guide/configuration.md, "`[c3d]`").
+
 ### Changed
 
 - Release builds for Linux, macOS and Windows are made with

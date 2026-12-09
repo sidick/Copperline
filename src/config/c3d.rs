@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! `[c3d]`: the C3D virtual 3D accelerator board's resolved configuration.
 //!
 //! Kept in its own file, rather than inline in [`super::Config`]'s field

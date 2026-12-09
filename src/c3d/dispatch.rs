@@ -1492,7 +1492,7 @@ impl Context {
                 // A depth / depth-stencil texture has exactly one level (the
                 // renderer keeps it in level-0 depth storage regardless of the
                 // `level` sent).
-                if fmt.is_depth_like() && level != 0 {
+                if fmt.is_depth_like() && level != 0 && level < state::MAX_TEXTURE_LEVELS {
                     // The guest forwards such a call as it stands: a GL
                     // error, not a sticky protocol error.
                     self.state.raise_gl_error(GlError::InvalidOperation);
@@ -1542,7 +1542,7 @@ impl Context {
                 // A depth / depth-stencil texture has exactly one level (the
                 // renderer keeps it in level-0 depth storage regardless of the
                 // `level` sent).
-                if fmt.is_depth_like() && level != 0 {
+                if fmt.is_depth_like() && level != 0 && level < state::MAX_TEXTURE_LEVELS {
                     // The guest forwards such a call as it stands: a GL
                     // error, not a sticky protocol error.
                     self.state.raise_gl_error(GlError::InvalidOperation);
@@ -3666,7 +3666,7 @@ mod tests {
     /// A depth texture has one level: a depth TEX_IMAGE/TEX_SUBIMAGE at any
     /// other level is GL_INVALID_OPERATION and records nothing.
     #[test]
-    fn depth_texture_images_at_a_nonzero_level_are_e_bad_arg() {
+    fn depth_texture_images_at_a_nonzero_level_are_gl_invalid_operation() {
         let mut ctx = context();
         let commands = [
             cmd(OP_TEX_CREATE, &[1]),

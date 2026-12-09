@@ -35,6 +35,9 @@ Thank you to:
 
 ## Bundled third-party code
 
+- `crates/glsl-lang-pp` is a vendored, locally patched copy of Alixinne's
+  `glsl-lang-pp` 0.8.1 (BSD-3-Clause, used by the C3D board's shader
+  compiler); the local changes are listed in `crates/glsl-lang-pp/NOTICE`.
 - **[egui](https://github.com/emilk/egui)** provides the shared desktop
   inspector UI. Its bundled Hack (including the slashed-zero build in
   `assets/egui/hack-slash/`), Noto Emoji, Ubuntu Light, and emoji-icon-font
