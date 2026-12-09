@@ -562,6 +562,10 @@ pub struct C3dBoard {
     /// nothing live to resume waiting for across a save state.
     #[serde(skip)]
     pending_trigger: Option<PendingTrigger>,
+    /// Why the last trace stop/finalise failed (a rolling capture's file
+    /// could not be written), until read by the control layer.
+    #[serde(skip)]
+    trace_error: Option<String>,
 }
 
 /// Either shape a `c3d.trace_start`-armed capture can take: streaming
@@ -829,6 +833,9 @@ impl Drop for RollingCapture {
 /// whether any of them now names the target id, checked once per
 /// doorbell after `submit_with` has applied it.
 struct PendingTrigger {
+    /// Each context's `TEX_BIND` serial when the trigger was armed: a bind
+    /// *event* fires it, not the texture merely being bound already.
+    seen_binds: Vec<u32>,
     texture_id: u32,
     path: Option<PathBuf>,
     rolling_bytes: Option<u64>,
@@ -1010,6 +1017,7 @@ impl C3dBoard {
             capture: None,
             configured_trace_path: None,
             pending_trigger: None,
+            trace_error: None,
         }
     }
 
@@ -1765,6 +1773,7 @@ impl C3dBoard {
                         "c3d: rolling trace capture {} failed to finalise on stop: {e}",
                         roll.path.display()
                     );
+                    self.trace_error = Some(format!("{}: {e}", roll.path.display()));
                     None
                 }
             },
@@ -1829,7 +1838,13 @@ impl C3dBoard {
         // `trace_start` does: leaving a running capture to be silently
         // overwritten when the trigger fires would truncate its file.
         let _ = self.trace_stop();
+        let seen_binds = self
+            .contexts
+            .iter()
+            .map(|c| c.ctx.state.last_tex_bind().0)
+            .collect();
         self.pending_trigger = Some(PendingTrigger {
+            seen_binds,
             texture_id,
             path,
             rolling_bytes,
@@ -1838,6 +1853,12 @@ impl C3dBoard {
 
     /// The texture id a `c3d.trace_start`/`[c3d] trace_trigger_texture`
     /// trigger is still waiting on, if one is armed and hasn't fired.
+    /// The reason the last [`Self::trace_stop`] could not write its file, if
+    /// it could not; read once.
+    pub fn take_trace_error(&mut self) -> Option<String> {
+        self.trace_error.take()
+    }
+
     pub fn trace_trigger_pending(&self) -> Option<u32> {
         self.pending_trigger.as_ref().map(|t| t.texture_id)
     }
@@ -1854,10 +1875,11 @@ impl C3dBoard {
         let Some(ctx) = self.contexts.get(n) else {
             return;
         };
+        // Fires on a TEX_BIND of the texture (a bind event after arming), not
+        // on it already being bound when the trigger was armed.
+        let (serial, bound) = ctx.ctx.state.last_tex_bind();
         let fired =
-            ctx.ctx.state.texture_units.iter().any(|u| {
-                u.bound_texture == trigger.texture_id || u.bound_cube == trigger.texture_id
-            });
+            trigger.seen_binds.get(n).copied() != Some(serial) && bound == trigger.texture_id;
         if !fired {
             return;
         }
@@ -4536,6 +4558,35 @@ mod tests {
                 .any(|s| matches!(s, Ok(crate::c3d::trace::Section::Ring(_)))),
             "no ring bytes from the replaced capture"
         );
+    }
+
+    /// A trigger fires on a TEX_BIND *event* of its texture: arming while the
+    /// texture is already bound does not fire on the next unrelated doorbell.
+    #[test]
+    fn a_trigger_armed_while_its_texture_is_already_bound_waits_for_a_rebind() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context(&mut b, &mut h);
+        let path = std::env::temp_dir().join(format!(
+            "copperline-c3d-trigger-rebind-{}.c3dtrace",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let tex_create = |id: u32| vec![((proto::OP_TEX_CREATE as u32) << 16) | 2, id];
+        let tex_bind = |unit: u32, id: u32| vec![((proto::OP_TEX_BIND as u32) << 16) | 3, unit, id];
+        let mut tail = 0u32;
+        let mut cmds = tex_create(5);
+        cmds.extend(tex_bind(0, 5));
+        submit_doorbell(&mut b, &mut h, &mut tail, &cmds);
+        b.trace_arm_on_texture_bind(5, Some(path.clone()), None);
+        // An unrelated doorbell (a fence): 5 is merely still bound.
+        submit_doorbell(&mut b, &mut h, &mut tail, &fence_cmd(1));
+        assert_eq!(b.trace_trigger_pending(), Some(5), "no bind event yet");
+        submit_doorbell(&mut b, &mut h, &mut tail, &tex_bind(0, 5));
+        assert_eq!(b.trace_trigger_pending(), None, "the rebind fired it");
+        let _ = b.trace_stop();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A programmable board's raised limits (8 texture units) survive a

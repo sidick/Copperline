@@ -2274,6 +2274,11 @@ pub struct State {
     /// whole-namespace storage sum whatever its size. Transient.
     #[serde(skip)]
     texture_defines: u32,
+    /// `(serial, id)` of the latest successful `TEX_BIND`: lets a trace
+    /// trigger tell a bind *event* from a texture merely being bound.
+    /// Transient.
+    #[serde(skip)]
+    last_tex_bind: (u32, u32),
     draw_framebuffer: u32,
     read_framebuffer: u32,
 
@@ -2399,6 +2404,7 @@ impl Clone for State {
             retired_renderbuffers: self.retired_renderbuffers.clone(),
             retired_textures: self.retired_textures.clone(),
             texture_defines: self.texture_defines,
+            last_tex_bind: self.last_tex_bind,
             draw_framebuffer: self.draw_framebuffer,
             read_framebuffer: self.read_framebuffer,
             sync_objects: Rc::new(RefCell::new(self.sync_objects.borrow().clone())),
@@ -2448,6 +2454,7 @@ impl State {
             retired_renderbuffers: BTreeSet::new(),
             retired_textures: BTreeSet::new(),
             texture_defines: 0,
+            last_tex_bind: (0, 0),
             draw_framebuffer: 0,
             read_framebuffer: 0,
             sync_objects: Rc::new(RefCell::new(BTreeMap::new())),
@@ -3439,6 +3446,7 @@ impl State {
         if id != 0 && kind.is_none() {
             return;
         }
+        self.last_tex_bind = (self.last_tex_bind.0.wrapping_add(1), id);
         if let Some(u) = self.texture_units.get_mut(unit as usize) {
             match kind {
                 None => {
@@ -3449,6 +3457,12 @@ impl State {
                 Some(TextureKind::Cube) => u.bound_cube = id,
             }
         }
+    }
+
+    /// `(serial, id)` of the most recent successful `TEX_BIND` (the serial
+    /// changes on every one, even a rebind of the same texture).
+    pub fn last_tex_bind(&self) -> (u32, u32) {
+        self.last_tex_bind
     }
 
     /// `TEX_PARAM`. `Err(GL_INVALID_OPERATION)` if `id` was never

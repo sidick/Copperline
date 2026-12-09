@@ -2440,11 +2440,10 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
             let mut i = 0;
             while i + 4 <= n {
                 let (v0, v1, v2, v3) = (i, i + 1, i + 2, i + 3);
-                // (v0 v1 v2), (v0 v2 v3). The flat colour of both should be
-                // v3's, which is not a corner of the first triangle: it is
-                // rotated to lead with v2 instead (an approximation under
-                // `SHADE_MODEL FLAT` only -- the geometry and winding are
-                // exact), while the second leads with v3 as specified.
+                // (v0 v1 v2), (v0 v2 v3). The flat colour of both is v3's,
+                // which is not a corner of the first triangle: that one
+                // leads with v2 here and callers overwrite its leading
+                // colour from `flat_provoking_sources` under FLAT shading.
                 tris.push([v2, v0, v1]);
                 tris.push([v3, v0, v2]);
                 i += 4;
@@ -2467,10 +2466,11 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
         PrimitiveType::Polygon => {
             let mut tris = Vec::new();
             for i in 1..n.saturating_sub(1) {
-                // Fan from v0, (v0 vi vi+1). The flat colour should be vn's
-                // (the polygon's last vertex), which is only a corner of the
-                // last triangle: each leads with its own last vertex, as a
-                // fan does (flat shading approximation; geometry is exact).
+                // Fan from v0, (v0 vi vi+1). The flat colour is vn's (the
+                // polygon's last vertex), only a corner of the last
+                // triangle: each leads with its own last vertex, as a fan
+                // does, and callers overwrite the leading colour from
+                // `flat_provoking_sources` under FLAT shading.
                 tris.push([i + 1, 0, i]);
             }
             Ok(tris)
@@ -2494,6 +2494,37 @@ fn flat_provoking_sources(prim: PrimitiveType, vertex_count: usize) -> Vec<usize
             .collect(),
         PrimitiveType::Polygon => (1..n.saturating_sub(1)).map(|_| n - 1).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Under `SHADE_MODEL FLAT`, gives each decomposed quad/polygon triangle's
+/// leading vertex the colour of the primitive's own provoking vertex (see
+/// [`flat_provoking_sources`], which must stay in lockstep with
+/// [`triangulate`]'s triangle order: triangle `t` leads at `vbuf[3 * t]`).
+/// Each distinct source is converted once.
+fn apply_flat_provoking_colours<V>(
+    state: &State,
+    prim: PrimitiveType,
+    verts: &[V],
+    vbuf: &mut [GpuVertex],
+    to_gpu: &impl Fn(&V) -> GpuVertex,
+) {
+    if state.raster.shade_model != ShadeModel::Flat {
+        return;
+    }
+    let mut last: Option<(usize, [f32; 4])> = None;
+    for (t, &src) in flat_provoking_sources(prim, verts.len()).iter().enumerate() {
+        let colour = match last {
+            Some((s, c)) if s == src => c,
+            _ => match verts.get(src) {
+                Some(v) => to_gpu(v).color,
+                None => continue,
+            },
+        };
+        last = Some((src, colour));
+        if let Some(lead) = vbuf.get_mut(3 * t) {
+            lead.color = colour;
+        }
     }
 }
 
@@ -9097,16 +9128,7 @@ impl Renderer {
             vbuf.push(to_gpu(v));
         }
 
-        // Flat shading takes the quad's/polygon's own provoking vertex
-        // (`v3` / `vn`), which a decomposed triangle may not contain: give
-        // each such triangle's leading vertex that vertex's colour.
-        if state.raster.shade_model == ShadeModel::Flat {
-            for (t, &src) in flat_provoking_sources(prim, verts.len()).iter().enumerate() {
-                if let (Some(v), Some(lead)) = (verts.get(src), vbuf.get_mut(3 * t)) {
-                    lead.color = to_gpu(v).color;
-                }
-            }
-        }
+        apply_flat_provoking_colours(state, prim, &verts, &mut vbuf, &to_gpu);
 
         self.submit_draw(state, id, def, topology, vbuf, true)
     }
@@ -9405,16 +9427,7 @@ impl Renderer {
             vbuf.push(to_gpu(v));
         }
 
-        // Flat shading takes the quad's/polygon's own provoking vertex
-        // (`v3` / `vn`), which a decomposed triangle may not contain: give
-        // each such triangle's leading vertex that vertex's colour.
-        if state.raster.shade_model == ShadeModel::Flat {
-            for (t, &src) in flat_provoking_sources(prim, verts.len()).iter().enumerate() {
-                if let (Some(v), Some(lead)) = (verts.get(src), vbuf.get_mut(3 * t)) {
-                    lead.color = to_gpu(v).color;
-                }
-            }
-        }
+        apply_flat_provoking_colours(state, prim, &verts, &mut vbuf, &to_gpu);
 
         self.submit_draw(state, id, def, topology, vbuf, false)
     }

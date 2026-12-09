@@ -109,13 +109,21 @@ pub(super) fn c3d_trace_snapshot(
 
 #[cfg(feature = "c3d")]
 pub(super) fn c3d_trace_stop(emu: &mut Emulator) -> Value {
-    match emu.bus_mut().c3d_board_mut().and_then(|b| b.trace_stop()) {
+    let Some(board) = emu.bus_mut().c3d_board_mut() else {
+        return json!({"active": false});
+    };
+    match board.trace_stop() {
         Some(status) => {
             let mut v = c3d_trace_status_json(&status);
             v["active"] = json!(false);
             v
         }
-        None => json!({"active": false}),
+        // A rolling capture whose file could not be written is not the same
+        // as nothing having been running: say why.
+        None => match board.take_trace_error() {
+            Some(error) => json!({"active": false, "error": error}),
+            None => json!({"active": false}),
+        },
     }
 }
 #[cfg(not(feature = "c3d"))]

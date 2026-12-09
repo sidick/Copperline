@@ -93,12 +93,9 @@ project's spec-first loop exists to surface.
   base that autoconfig placement does not keep contiguous with anything.
   Owning the buffer keeps that promise exactly, at the cost of not
   reusing the existing board-RAM accessor path. `CAP_SURFACE_GUESTADDR`
-  is not yet set -- every surface is aperture-backed in this milestone;
-  reaching into another board's VRAM needs the `DeviceHost` accessor for
-  RTG boards' linear apertures (the same capability-hook pattern as the
-  audio rings) scheduled for M3, and reaching fast RAM through the
-  existing DMA decode is untried but expected to need no further
-  plumbing when it is picked up. Because doorbell execution is
+  is set: a surface may be backed by guest memory, written by the bus's
+  cross-board DMA pass one tick after the readback (see `CAP_GUESTMEM`
+  below). Because doorbell execution is
   synchronous (above), there is no benefit yet to the
   [readback contract](#c3d-readback)'s lazy-materialisation allowance --
   a readback's `Memory::write` lands in the aperture buffer before the
@@ -116,11 +113,9 @@ project's spec-first loop exists to surface.
   of what is legal can never drift apart. The transform-tier limit
   registers (`MAX_LIGHTS`, `MAX_CLIP_PLANES`, the three matrix depths,
   `MAX_TEXTURE_UNITS`) report exactly the values each context's
-  `state::Limits::default()` enforces. Lighting and `CLIP_PLANE` state is
-  decoded and tracked per the spec but not yet applied by the renderer
-  (both are unused by the first client -- see "Implementation order"
-  below); a guest that enables them gets unlit, unclipped rendering, not
-  an error.
+  `state::Limits::default()` enforces. Lighting (per-vertex, in the GL-space
+  draw path) and `CLIP_PLANE` (a per-plane clip distance and fragment
+  discard) are applied by the renderer.
 - **`CAP_GUESTMEM`.** A space-1 ref names ordinary guest memory (chip/
   slow/motherboard/accelerator RAM, or a RAM-backed Zorro board), reached
   through the same `DeviceHost::dma_read`/`dma_write` decode the A2091
@@ -176,8 +171,9 @@ project's spec-first loop exists to surface.
   functions, copy-to-texture, texgen (sphere map only, S and T
   independently enabled); and -- confirmed from its function
   table -- **no GL lighting, materials or clip planes** (not stubbed:
-  absent as symbols). Those are therefore specified and
-  conformance-traced but implemented last; `DRAW_ELEMENTS` with
+  absent as symbols). Those were specified and
+  conformance-traced first and implemented later (lighting and clip
+  planes now are); `DRAW_ELEMENTS` with
   multitexture and `COLOR_PACKED` are implemented first. Indexed
   textures are applied at upload by the first client, so `TEX_PALETTE`
   is a later optimisation, not a dependency. M2 itself implements only
@@ -226,11 +222,11 @@ project's spec-first loop exists to surface.
   body moved verbatim -- no transform-math changes. `NORMAL` is a legal
   format bit for a GL-space array draw (unlike the window-space fetch,
   which `ring.rs` rejects outright before this module ever sees it), but
-  `GlVertex` still carries no normal field this milestone (no lighting is
-  implemented yet) -- its descriptor is decoded (so later descriptors in
-  the same command land at the right slot) but never dereferenced,
-  exactly like `TEXCOORD2`-`3`. A follow-up milestone adding lighting
-  would extend `GlVertex` and its fetch functions to actually read it.
+  an array/elements fetch does not read the `NORMAL` array -- its descriptor
+  is decoded (so later descriptors in the same command land at the right
+  slot) but never dereferenced, exactly like `TEXCOORD2`-`3` -- so a lit
+  array draw uses the *current* normal for every vertex (inline draws
+  carry per-vertex normals, which lighting does use).
   Position component-count validation (`2..=4`, no `glVertex1f`) and the
   `min_index`/`max_index`-are-never-consulted reasoning (including the
   spec's `0xFFFF_FFFF` self-scan sentinel) and the
@@ -504,13 +500,6 @@ project's spec-first loop exists to surface.
   requires every filter mode linear for the clamp to take effect at
   all) rather than passed through to a descriptor wgpu would reject.
   `MAX_TEXTURE_MAX_ANISOTROPY` reports `16.0`. `TEXTURE_LOD_BIAS` is
-  accepted and stored (`TextureObject::lod_bias`) but has **no visible
-  effect yet**: wgpu's `SamplerDescriptor` has no bias field at all, so
-  real support needs a new per-draw uniform threaded through every
-  fixed-function bind group layout (`_textured`/`_textured_alpha`/
-  `_textured2`/`_textured2_alpha`) and sampling call site
-  (`textureSample` -> `textureSampleBias`) -- real renderer surgery
-  this pass deliberately did not attempt blind. `MAX_TEXTURE_LOD_BIAS`
-  reports `0.0`, the spec's own "accepted, always a no-op" value, not a
-  placeholder pretending to be real support. Revisit once that shader
-  threading is worth doing on its own.
+  applied: the fixed-function path bakes it into the WGSL as
+  `textureSampleBias`, and the programmable path rewrites the sampling
+  calls (`glsl::apply_lod_bias`); `MAX_TEXTURE_LOD_BIAS` reports `4.0`.
