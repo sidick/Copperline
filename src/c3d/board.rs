@@ -2264,6 +2264,9 @@ impl ZorroDevice for C3dBoard {
 /// Extracts `size` bytes (1, 2 or 4) starting at big-endian byte offset
 /// `sub` (0..=3) of `value`.
 fn extract_be(value: u32, sub: u32, size: usize) -> u32 {
+    // A 68020 long at a word-aligned (not long-aligned) offset straddles the
+    // register: only the bytes that lie inside it are meaningful.
+    let size = size.min(4 - sub as usize);
     let shift = (4 - sub as usize - size) * 8;
     let mask: u32 = if size >= 4 {
         u32::MAX
@@ -2277,6 +2280,7 @@ fn extract_be(value: u32, sub: u32, size: usize) -> u32 {
 /// offset `sub` with the low `size` bytes of `patch`, keeping the rest of
 /// `full` unchanged.
 fn patch_be(full: u32, sub: u32, size: usize, patch: u32) -> u32 {
+    let size = size.min(4 - sub as usize);
     let shift = (4 - sub as usize - size) * 8;
     let mask: u32 = if size >= 4 {
         u32::MAX
@@ -4618,6 +4622,18 @@ mod tests {
         assert_eq!(b.trace_trigger_pending(), None, "the rebind fired it");
         let _ = b.trace_stop();
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A 68020 long at a word-aligned, not long-aligned register offset
+    /// straddles the register: it must read/write the in-range bytes, not
+    /// underflow the shift.
+    #[test]
+    fn straddling_register_accesses_do_not_underflow() {
+        assert_eq!(extract_be(0x1122_3344, 2, 4), 0x3344);
+        assert_eq!(extract_be(0x1122_3344, 3, 2), 0x44);
+        assert_eq!(patch_be(0x1122_3344, 2, 4, 0xAABB_CCDD), 0x1122_CCDD);
+        assert_eq!(patch_be(0x1122_3344, 3, 2, 0xFFFF), 0x1122_33FF);
+        assert_eq!(extract_be(0x1122_3344, 0, 4), 0x1122_3344);
     }
 
     /// A programmable board's raised limits (8 texture units) survive a

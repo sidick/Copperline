@@ -62,7 +62,16 @@ pub(super) fn c3d_trace_start(
             board
                 .trace_start(path, rolling_bytes)
                 .map_err(|e| CtlError::io(format!("starting c3d trace capture: {e}")))?;
-            Ok(c3d_trace_status_value(emu))
+            let mut value = c3d_trace_status_value(emu);
+            // A failure left by the capture this one replaced is reported
+            // here, once, rather than hanging on the new capture's status.
+            if let Some(board) = emu.bus_mut().c3d_board_mut() {
+                if let Some(error) = board.take_trace_error() {
+                    value["replaced_error"] = json!(error);
+                    value.as_object_mut().map(|o| o.remove("last_error"));
+                }
+            }
+            Ok(value)
         }
     }
 }

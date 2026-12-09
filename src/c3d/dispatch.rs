@@ -1489,6 +1489,13 @@ impl Context {
                     self.latch_protocol_error(code, start);
                     return;
                 }
+                // A depth / depth-stencil texture has exactly one level (the
+                // renderer keeps it in level-0 depth storage regardless of the
+                // `level` sent).
+                if fmt.is_depth_like() && level != 0 {
+                    self.latch_protocol_error(ErrorCode::BadArg, start);
+                    return;
+                }
                 if width == 0 && height == 0 {
                     // GL's zero-size image: the level becomes undefined.
                     let _ = self.state.undefine_tex_level(id, 0, level);
@@ -1528,6 +1535,13 @@ impl Context {
                 };
                 if let Err(code) = self.state.check_texture_kind(id, state::TextureKind::Flat) {
                     self.latch_protocol_error(code, start);
+                    return;
+                }
+                // A depth / depth-stencil texture has exactly one level (the
+                // renderer keeps it in level-0 depth storage regardless of the
+                // `level` sent).
+                if fmt.is_depth_like() && level != 0 {
+                    self.latch_protocol_error(ErrorCode::BadArg, start);
                     return;
                 }
                 let existing_level = self
@@ -3643,6 +3657,24 @@ mod tests {
             },
         };
         assert_eq!(out, vec![drop3.clone(), drop3]);
+    }
+
+    /// A depth texture has one level: a depth TEX_IMAGE/TEX_SUBIMAGE at any
+    /// other level is E_BAD_ARG and records nothing.
+    #[test]
+    fn depth_texture_images_at_a_nonzero_level_are_e_bad_arg() {
+        let mut ctx = context();
+        let commands = [
+            cmd(OP_TEX_CREATE, &[1]),
+            // id, level 3, format 12 (DEPTH), 4x4, row_bytes, ref
+            cmd(OP_TEX_IMAGE, &[1, 3, 12, 4, 4, 16, 0, 64]),
+        ];
+        let total: u32 = commands.iter().map(|c| c.len() as u32).sum();
+        let ring = ring_of(&commands);
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &config(), &mut out);
+        assert_eq!(ctx.error_code, ErrorCode::BadArg as u32);
+        assert!(ctx.state.texture(1).unwrap().levels.is_empty());
     }
 
     /// VERTEX_ATTRIB_POINTER's `size` is 1..4: anything else is

@@ -529,7 +529,7 @@ real client needs.
 | Guest-memory ref | at most 128 MiB (`MAX_GUEST_REF_BYTES`) | `ring.rs` |
 | Result writes (`QUERY`, `*_STATUS`, `PROGRAM_INTERFACE`, `PROGRAM_GET_BINARY`) | never past the dest ref's length: truncated, with a warning | `render.rs` `write_result` |
 | Buffer storage | 256 MiB per `BUFFER_DATA`, 1 GiB in total | `render.rs` |
-| Texture storage | 512 MiB over a namespace's levels (4 bytes a texel, 16 for float formats), checked on every definition at 256 KiB or more, on every 32nd otherwise, and on every one once the namespace is past half the budget; also bounds mip chains; a level number is at most 15 (`GL_INVALID_VALUE`) | `state.rs` |
+| Texture storage | 512 MiB over a namespace's levels (4 bytes a texel, 16 for float formats), checked on every definition at 256 KiB or more, on every 32nd otherwise, and on every one once the namespace is past half the budget; also bounds mip chains; a level number is at most 11, and a level may be no larger than `max(1, 2048 >> level)` (`GL_INVALID_VALUE`); depth textures have level 0 only | `state.rs` |
 | Draws | 1 M vertices (window-space array draws), 4 Mi (programmable: count and highest vertex index) | `render.rs` |
 | Uniform arrays | 65536 elements in total per linked program (also `PROGRAM_BINARY`) | `render.rs` |
 | Shader source | 128 KiB; compiled on its own 512 MiB stack (address space only), falling back to the caller's stack, where only 8 KiB sources with nesting at most 128 and 512 operators are accepted | `glsl.rs` |

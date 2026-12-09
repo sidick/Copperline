@@ -2336,7 +2336,12 @@ const MAX_TOTAL_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Most mip levels a texture may define (`log2(MAX_TEXTURE_SIZE) + 1` with
 /// room to spare): an unbounded level number is an unbounded map.
-const MAX_TEXTURE_LEVELS: u32 = 16;
+const MAX_TEXTURE_LEVELS: u32 = 12;
+
+/// The device's `MAX_TEXTURE_SIZE` (the ring decoder's own limit): level `n`
+/// of a texture can be no larger than `max(1, this >> n)`, or no base size
+/// could hold it.
+const MAX_TEXTURE_BASE_SIZE: u32 = 2048;
 
 /// Levels smaller than this skip the (whole-namespace) budget sum...
 const TEXTURE_BUDGET_CHECK_MIN_BYTES: u64 = 256 * 1024;
@@ -3578,7 +3583,11 @@ impl State {
         }
         // A level number is a guest u32 and every one adds a map entry: a
         // chain never needs more than log2(MAX_TEXTURE_SIZE) + 1.
-        if level >= MAX_TEXTURE_LEVELS {
+        // A level sent before level 0 sizes the GPU allocation as
+        // `size << level`, so a level must also fit under its own shift of
+        // the largest base.
+        let level_cap = (MAX_TEXTURE_BASE_SIZE >> level.min(31)).max(1);
+        if level >= MAX_TEXTURE_LEVELS || width > level_cap || height > level_cap {
             self.raise_gl_error(GlError::InvalidValue);
             return Err(GlError::InvalidValue);
         }
@@ -7364,10 +7373,20 @@ mod tests {
         let mut s = state();
         s.tex_create(1);
         assert_eq!(
-            s.define_tex_level(1, 16, TexFormat::Rgba8, 1, 1),
+            s.define_tex_level(1, 12, TexFormat::Rgba8, 1, 1),
             Err(GlError::InvalidValue)
         );
-        assert!(s.define_tex_level(1, 15, TexFormat::Rgba8, 1, 1).is_ok());
+        // A level can be no bigger than the largest base's own chain allows:
+        // level 11 of a 2048 base is 1x1; level 1 is at most 1024.
+        assert_eq!(
+            s.define_tex_level(1, 11, TexFormat::Rgba8, 2, 2),
+            Err(GlError::InvalidValue)
+        );
+        assert_eq!(
+            s.define_tex_level(1, 1, TexFormat::Rgba8, 2048, 2048),
+            Err(GlError::InvalidValue)
+        );
+        assert!(s.define_tex_level(1, 11, TexFormat::Rgba8, 1, 1).is_ok());
         s.ack_gl_error();
         // Fill past the half-budget mark with big levels, then try to creep.
         for id in 2..=20u32 {
