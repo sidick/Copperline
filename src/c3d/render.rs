@@ -280,17 +280,6 @@ fn offset_backing(b: state::Backing, extra: u32) -> MemLoc {
     }
 }
 
-/// The same shift as [`offset_backing`], for a [`Ref`] destination
-/// instead of a surface's own backing -- [`RenderOp::ReadPixels`]'s
-/// `dest` (an arbitrary caller-chosen buffer, not the surface itself),
-/// written one row at a time at its own caller-specified `row_bytes`
-/// stride, and `DRAW_ARRAYS_WIN`/`DRAW_ELEMENTS_WIN`'s per-vertex
-/// array reads, where `extra` is `index * stride_bytes` for a
-/// guest-chosen `index` of potentially large magnitude. `None` if
-/// `r.address + extra` would overflow `u32` -- a `checked_add` rather
-/// than a plain `+` specifically because those array-read callers are the
-/// first to feed this helper an `extra` whose size is guest-controlled
-/// rather than bounded by an already-validated rectangle/row count.
 /// Writes a result record to `dest`, never past the length the ref gives it:
 /// the guest sized the buffer, and a longer record (an info log, a binary)
 /// must not spill into the memory after it. Truncated, with a warning.
@@ -315,6 +304,17 @@ fn write_result(
     Ok(())
 }
 
+/// The same shift as [`offset_backing`], for a [`Ref`] destination
+/// instead of a surface's own backing -- [`RenderOp::ReadPixels`]'s
+/// `dest` (an arbitrary caller-chosen buffer, not the surface itself),
+/// written one row at a time at its own caller-specified `row_bytes`
+/// stride, and `DRAW_ARRAYS_WIN`/`DRAW_ELEMENTS_WIN`'s per-vertex
+/// array reads, where `extra` is `index * stride_bytes` for a
+/// guest-chosen `index` of potentially large magnitude. `None` if
+/// `r.address + extra` would overflow `u32` -- a `checked_add` rather
+/// than a plain `+` specifically because those array-read callers are the
+/// first to feed this helper an `extra` whose size is guest-controlled
+/// rather than bounded by an already-validated rectangle/row count.
 fn offset_ref(r: Ref, extra: u32) -> Option<MemLoc> {
     let address = r.address.checked_add(extra)?;
     Some(match r.space {
@@ -332,6 +332,25 @@ fn offset_ref(r: Ref, extra: u32) -> Option<MemLoc> {
 /// scratch buffer it owns, which needs `&mut` to fill. Every caller in
 /// this module already holds `&mut dyn Memory`, so this costs nothing at
 /// the call sites.
+/// A read-only memory of zeros, for a null ref's contents.
+#[derive(Default)]
+struct ZeroMemory {
+    zeros: Vec<u8>,
+}
+
+impl Memory for ZeroMemory {
+    fn read(&mut self, _loc: MemLoc, len: usize) -> Option<&[u8]> {
+        if self.zeros.len() < len {
+            self.zeros.resize(len, 0);
+        }
+        Some(&self.zeros[..len])
+    }
+
+    fn write(&mut self, _loc: MemLoc, _data: &[u8]) -> bool {
+        false
+    }
+}
+
 pub trait Memory {
     fn read(&mut self, loc: MemLoc, len: usize) -> Option<&[u8]>;
     fn write(&mut self, loc: MemLoc, data: &[u8]) -> bool;
@@ -8757,7 +8776,7 @@ impl Renderer {
     fn scissor_excludes_everything(state: &State, width: u32, height: u32) -> bool {
         let sc = state.raster.scissor;
         // Never set: GL's initial scissor is the whole target.
-        if !state.is_enabled(state::Capability::ScissorTest) || !state.raster.scissor_set {
+        if !state.is_enabled(state::Capability::ScissorTest) || !state.raster.scissor_is_set() {
             return false;
         }
         if sc.w == 0 || sc.h == 0 {
@@ -8774,7 +8793,7 @@ impl Renderer {
         height: u32,
     ) -> Option<(u32, u32, u32, u32)> {
         let scissor = state.raster.scissor;
-        if !state.raster.scissor_set
+        if !state.raster.scissor_is_set()
             || scissor.w == 0
             || scissor.h == 0
             || !state.is_enabled(state::Capability::ScissorTest)
@@ -9657,7 +9676,77 @@ impl Renderer {
             .is_some_and(|t| t.kind == TexKind::Flat)
     }
 
+    /// `TEX_IMAGE`. A null ref (address `0`, length `0`), which is what
+    /// `glTexImage2D(..., NULL)` -- a render-to-texture target -- encodes,
+    /// defines the level with zero-filled contents, as `BUFFER_DATA`'s null
+    /// ref allocates; reading it as a ref would take `width * height * bpp`
+    /// bytes from aperture offset 0 (staging, ring bytes, or nothing at all).
+    #[allow(clippy::too_many_arguments)]
     fn op_tex_image(
+        &mut self,
+        id: u32,
+        level: u32,
+        format: TexFormat,
+        width: u32,
+        height: u32,
+        row_bytes: u32,
+        data: Ref,
+        namespace: Namespace,
+        mem: &mut dyn Memory,
+    ) -> Result<(), RenderError> {
+        if data.address == 0 && data.length == 0 {
+            return self.op_tex_image_from(
+                id,
+                level,
+                format,
+                width,
+                height,
+                row_bytes,
+                data,
+                namespace,
+                &mut ZeroMemory::default(),
+            );
+        }
+        self.op_tex_image_from(
+            id, level, format, width, height, row_bytes, data, namespace, mem,
+        )
+    }
+
+    /// `TEX_IMAGE_FACE`; null ref as for [`Self::op_tex_image`].
+    #[allow(clippy::too_many_arguments)]
+    fn op_tex_image_face(
+        &mut self,
+        id: u32,
+        face: u32,
+        level: u32,
+        format: TexFormat,
+        width: u32,
+        height: u32,
+        row_bytes: u32,
+        data: Ref,
+        namespace: Namespace,
+        mem: &mut dyn Memory,
+    ) -> Result<(), RenderError> {
+        if data.address == 0 && data.length == 0 {
+            return self.op_tex_image_face_from(
+                id,
+                face,
+                level,
+                format,
+                width,
+                height,
+                row_bytes,
+                data,
+                namespace,
+                &mut ZeroMemory::default(),
+            );
+        }
+        self.op_tex_image_face_from(
+            id, face, level, format, width, height, row_bytes, data, namespace, mem,
+        )
+    }
+
+    fn op_tex_image_from(
         &mut self,
         id: u32,
         level: u32,
@@ -10208,7 +10297,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn op_tex_image_face(
+    fn op_tex_image_face_from(
         &mut self,
         id: u32,
         face: u32,
@@ -12862,7 +12951,7 @@ impl Renderer {
         // surface) keeps meaning the full target; an explicitly empty one
         // (VIEWPORT 0 0 0 0) is empty.
         let vp = state.raster.viewport;
-        let never_set = !state.raster.viewport_set;
+        let never_set = !state.raster.viewport_is_set();
         let (right, bottom) = (
             i64::from(vp.x) + i64::from(vp.w),
             i64::from(vp.y) + i64::from(vp.h),
@@ -25498,6 +25587,35 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             entry(u32::MAX),
             entry(u32::MAX)
         ]));
+    }
+
+    /// `glTexImage2D(..., NULL)` encodes a null ref: the level is defined
+    /// with zero contents, not read from aperture offset 0.
+    #[test]
+    fn a_null_ref_tex_image_defines_a_zero_filled_level() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        // An aperture too small to hold the image: a real read would fail.
+        let mut mem = TestMemory::new(16);
+        let null = Ref {
+            address: 0,
+            space: RefSpace::Aperture,
+            length: 0,
+        };
+        let ns = Namespace::Private(0);
+        renderer
+            .op_tex_image(1, 0, TexFormat::Rgba8, 64, 64, 256, null, ns, &mut mem)
+            .expect("a null ref is zero contents, not a read");
+        assert!(renderer.textures.contains_key(&(ns, 1)));
+        renderer
+            .op_tex_image_face(2, 0, 0, TexFormat::Rgba8, 32, 32, 128, null, ns, &mut mem)
+            .expect("and for a cube face");
     }
 
     /// A result record never spills past the length its dest ref gives it.

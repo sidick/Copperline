@@ -5336,6 +5336,12 @@ fn rtg_card_selects_the_board() -> Result<()> {
 }
 
 #[test]
+fn c3d_trace_trigger_texture_zero_is_rejected() {
+    let err = parse_config("[c3d]\ntrace_trigger_texture = 0\n").unwrap_err();
+    assert!(err.to_string().contains("trace_trigger_texture"), "{err:#}");
+}
+
+#[test]
 fn the_c3d_board_is_zorro_iii_and_needs_a_32_bit_cpu() -> Result<()> {
     // Like every other Zorro III board: refused on a 24-bit machine rather
     // than fitted where the guest can never see it.

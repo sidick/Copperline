@@ -49,7 +49,12 @@ impl C3dConfig {
                 Some(0) => bail!("[c3d] trace_rolling_bytes must be at least 1"),
                 other => other,
             },
-            trace_trigger_texture: raw.trace_trigger_texture,
+            trace_trigger_texture: match raw.trace_trigger_texture {
+                Some(0) => {
+                    bail!("[c3d] trace_trigger_texture must be at least 1 (texture 0 is 'none')")
+                }
+                other => other,
+            },
         })
     }
 

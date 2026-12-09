@@ -1329,6 +1329,19 @@ pub struct Rect {
     pub h: u32,
 }
 
+impl RasterState {
+    /// Whether the scissor was ever set. A save state from before the flag
+    /// existed reads `false`: a non-empty rectangle is then taken as set.
+    pub fn scissor_is_set(&self) -> bool {
+        self.scissor_set || self.scissor != Rect::ZERO
+    }
+
+    /// [`Self::scissor_is_set`], for the viewport.
+    pub fn viewport_is_set(&self) -> bool {
+        self.viewport_set || self.viewport != Rect::ZERO
+    }
+}
+
 impl Rect {
     pub const ZERO: Rect = Rect {
         x: 0,
@@ -1375,7 +1388,9 @@ pub struct RasterState {
     /// or by SET_DRAW_SURFACE). Until they are, the all-zero rectangle is not
     /// an empty one: a draw to an FBO on a context that never set a surface
     /// covers the whole target, as GL's initial window-sized values do.
+    #[serde(default)]
     pub scissor_set: bool,
+    #[serde(default)]
     pub viewport_set: bool,
     pub polygon_offset_factor: f32,
     pub polygon_offset_units: f32,
@@ -2169,7 +2184,9 @@ pub struct State {
     // Saved with the state: a programmable board raises the defaults (8
     // texture units), and the per-unit vectors saved beside this are sized
     // from it. Restoring the defaults instead would shrink them again on
-    // the next CTX_RESET_STATE.
+    // the next CTX_RESET_STATE. A state saved before this was serialised
+    // loads with the baseline defaults.
+    #[serde(default = "Limits::default")]
     limits: Limits,
 
     /// This context's stable board-slot index, for [`Namespace::Private`]
