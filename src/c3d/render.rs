@@ -921,12 +921,8 @@ pub fn encode_pixel_into(
     Ok(n)
 }
 
-/// Bytes per pixel of a wire [`WireSurfaceFormat`], mirroring
-/// [`proto::SurfaceFormat::bytes_per_pixel`] (that method lives on the
-/// wire-level enum this module doesn't use; `state.rs`'s own
-/// [`WireSurfaceFormat`] has no equivalent, so this module supplies one).
 /// Alpha channel width of a surface format: `0` for the formats with no
-/// alpha at all, `1` for the 5-5-5 ones, `8` otherwise.
+/// alpha at all (the 5-6-5 and 5-5-5 ones, `R8G8B8`/`B8G8R8`), `8` otherwise.
 pub fn surface_format_alpha_bits(fmt: WireSurfaceFormat) -> u32 {
     match fmt {
         WireSurfaceFormat::R5g6b5
@@ -939,6 +935,10 @@ pub fn surface_format_alpha_bits(fmt: WireSurfaceFormat) -> u32 {
     }
 }
 
+/// Bytes per pixel of a wire [`WireSurfaceFormat`], mirroring
+/// [`proto::SurfaceFormat::bytes_per_pixel`] (that method lives on the
+/// wire-level enum this module doesn't use; `state.rs`'s own
+/// [`WireSurfaceFormat`] has no equivalent, so this module supplies one).
 pub fn surface_format_bytes_per_pixel(fmt: WireSurfaceFormat) -> u32 {
     match fmt {
         WireSurfaceFormat::R5g6b5
@@ -2440,9 +2440,14 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
             let mut i = 0;
             while i + 4 <= n {
                 let (v0, v1, v2, v3) = (i, i + 1, i + 2, i + 3);
-                // (v0 v1 v2), (v0 v2 v3); flat colour of both is v3's.
-                tris.push([v3, v0, v1]); // rotate v0,v1,v2 so v3... wait: provoking is v3, not in this tri.
+                // (v0 v1 v2), (v0 v2 v3). The flat colour of both should be
+                // v3's, which is not a corner of the first triangle: it is
+                // rotated to lead with v2 instead (an approximation under
+                // `SHADE_MODEL FLAT` only -- the geometry and winding are
+                // exact), while the second leads with v3 as specified.
+                tris.push([v2, v0, v1]);
                 tris.push([v3, v0, v2]);
+                let _ = v1;
                 i += 4;
             }
             Ok(tris)
@@ -2452,9 +2457,11 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
             let mut i = 0;
             while i + 4 <= n {
                 let (v0, v1, v2, v3) = (i, i + 1, i + 2, i + 3);
-                // (v0 v1 v3), (v0 v3 v2) per quad; flat colour from v3.
+                // (v0 v1 v3), (v0 v3 v2) per quad; flat colour from v3
+                // (both rotated to lead with it, cyclically).
                 tris.push([v3, v0, v1]);
-                tris.push([v3, v0, v2]);
+                tris.push([v3, v2, v0]);
+                let _ = v1;
                 i += 2;
             }
             Ok(tris)
@@ -2462,9 +2469,11 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
         PrimitiveType::Polygon => {
             let mut tris = Vec::new();
             for i in 1..n.saturating_sub(1) {
-                // Fan from v0; flat colour from vn (the last vertex of the
-                // whole polygon, not of each generated triangle).
-                tris.push([n - 1, 0, i]);
+                // Fan from v0, (v0 vi vi+1). The flat colour should be vn's
+                // (the polygon's last vertex), which is only a corner of the
+                // last triangle: each leads with its own last vertex, as a
+                // fan does (flat shading approximation; geometry is exact).
+                tris.push([i + 1, 0, i]);
             }
             Ok(tris)
         }
@@ -15459,16 +15468,17 @@ mod tests {
     #[test]
     fn quads_split_normatively_with_v3_as_the_provoking_vertex() {
         let tris = triangulate(PrimitiveType::Quads, 4).unwrap();
-        // (v0 v1 v2), (v0 v2 v3), flat colour v3 for both -> v3 first in
-        // both, cyclically rotated (winding-preserving).
-        assert_eq!(tris, vec![[3, 0, 1], [3, 0, 2]]);
+        // (v0 v1 v2), (v0 v2 v3): the second leads with v3 (flat colour);
+        // the first cannot (v3 is not a corner), so it leads with v2 --
+        // both cyclic rotations, winding-preserving.
+        assert_eq!(tris, vec![[2, 0, 1], [3, 0, 2]]);
     }
 
     #[test]
     fn quad_strip_splits_normatively() {
         // One quad: v0 v1 v2 v3 -> (v0 v1 v3),(v0 v3 v2), provoking v3.
         let tris = triangulate(PrimitiveType::QuadStrip, 4).unwrap();
-        assert_eq!(tris, vec![[3, 0, 1], [3, 0, 2]]);
+        assert_eq!(tris, vec![[3, 0, 1], [3, 2, 0]]);
     }
 
     #[test]
@@ -15479,14 +15489,40 @@ mod tests {
     }
 
     #[test]
-    fn polygon_takes_its_flat_colour_from_the_polygons_own_last_vertex() {
+    fn polygon_is_a_fan_from_v0_covering_every_edge_once() {
         let tris = triangulate(PrimitiveType::Polygon, 5).unwrap();
-        // Fan from v0, but every triangle's provoking vertex is v4 (n-1),
-        // not each triangle's own last vertex (contrast with a fan).
-        for tri in &tris {
-            assert_eq!(tri[0], 4);
-        }
-        assert_eq!(tris.len(), 3);
+        // (v0 v1 v2), (v0 v2 v3), (v0 v3 v4), each rotated to lead with its
+        // last vertex: consecutive triangles share the v0-vi edge, so the
+        // polygon is covered with no overlap and no hole.
+        assert_eq!(tris, vec![[2, 0, 1], [3, 0, 2], [4, 0, 3]]);
+    }
+
+    /// Every decomposition covers a convex quad exactly: two triangles with
+    /// the same winding (positive signed area for a CCW quad), no overlap.
+    #[test]
+    fn quads_and_strips_triangulate_a_convex_quad_without_overlap_or_flips() {
+        // CCW square v0=(0,0) v1=(1,0) v2=(1,1) v3=(0,1); strip order
+        // v0=(0,0) v1=(0,1) v2=(1,0) v3=(1,1).
+        let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let strip = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)];
+        let area = |pts: &[(f32, f32); 4], t: [usize; 3]| {
+            let [a, b, c] = [pts[t[0]], pts[t[1]], pts[t[2]]];
+            ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)) / 2.0
+        };
+        let quads = triangulate(PrimitiveType::Quads, 4).unwrap();
+        let total: f32 = quads.iter().map(|t| area(&square, *t)).sum();
+        assert!((total - 1.0).abs() < 1e-6, "quad area {total}");
+        assert!(
+            quads.iter().all(|t| area(&square, *t) > 0.0),
+            "same winding"
+        );
+        // A quad strip pair is v0 v1 v3 v2 around the boundary: CW here, so
+        // both triangles are negative -- but the same sign and covering 1.0.
+        let qs = triangulate(PrimitiveType::QuadStrip, 4).unwrap();
+        let total: f32 = qs.iter().map(|t| area(&strip, *t)).sum();
+        assert!((total.abs() - 1.0).abs() < 1e-6, "strip area {total}");
+        let signs: Vec<bool> = qs.iter().map(|t| area(&strip, *t) > 0.0).collect();
+        assert_eq!(signs[0], signs[1], "both halves wind the same way");
     }
 
     #[test]

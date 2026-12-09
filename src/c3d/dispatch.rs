@@ -2797,6 +2797,22 @@ impl Context {
     /// [`RenderOp::Query`]'s doc comment on why this cannot be deferred to
     /// the renderer. `None` means `what` is not one of the spec's
     /// accepted enumerants; the caller raises `GL_INVALID_ENUM`.
+    /// `rect` if `set`, else the whole draw surface (or `rect` unchanged
+    /// when there is none).
+    fn rect_or_whole_surface(&self, rect: state::Rect, set: bool) -> state::Rect {
+        if set {
+            return rect;
+        }
+        self.state
+            .surface(self.state.draw_surface())
+            .map_or(rect, |s| state::Rect {
+                x: 0,
+                y: 0,
+                w: s.width,
+                h: s.height,
+            })
+    }
+
     fn resolve_query(&self, what: u32) -> Option<QueryResult> {
         Some(match what {
             GL_MODELVIEW_MATRIX => QueryResult::matrix(
@@ -2814,8 +2830,17 @@ impl Context {
                     .top_matrix(state::MatrixMode::Texture)
                     .unwrap_or_else(state::Mat4::identity),
             ),
-            GL_VIEWPORT => QueryResult::vec4(rect_as_f32(self.state.raster.viewport)),
-            GL_SCISSOR_BOX => QueryResult::vec4(rect_as_f32(self.state.raster.scissor)),
+            // A rectangle never set is GL's initial one, the whole target
+            // (here the draw surface; with only a framebuffer bound there is
+            // no surface to read it from, and the raw zeros stand).
+            GL_VIEWPORT => QueryResult::vec4(rect_as_f32(self.rect_or_whole_surface(
+                self.state.raster.viewport,
+                self.state.raster.viewport_is_set(),
+            ))),
+            GL_SCISSOR_BOX => QueryResult::vec4(rect_as_f32(self.rect_or_whole_surface(
+                self.state.raster.scissor,
+                self.state.raster.scissor_is_set(),
+            ))),
             GL_CURRENT_COLOR => QueryResult::vec4(self.state.current.color),
             GL_CURRENT_TEXTURE_COORDS => {
                 let (s, t) = self
