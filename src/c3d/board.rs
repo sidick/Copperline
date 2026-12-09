@@ -833,9 +833,6 @@ impl Drop for RollingCapture {
 /// whether any of them now names the target id, checked once per
 /// doorbell after `submit_with` has applied it.
 struct PendingTrigger {
-    /// Each context's `TEX_BIND` serial when the trigger was armed: a bind
-    /// *event* fires it, not the texture merely being bound already.
-    seen_binds: Vec<u32>,
     texture_id: u32,
     path: Option<PathBuf>,
     rolling_bytes: Option<u64>,
@@ -1449,6 +1446,10 @@ impl C3dBoard {
         // `ring_tail` as the guest last left it: with the new tail, the span
         // appended *this* doorbell, which is what a capture records (once).
         let old_tail = self.contexts[n].ctx.ring_tail;
+        // Have this context's `State` watch for the trace trigger's texture
+        // while it decodes (or stop watching once there is none).
+        let watch = self.pending_trigger.as_ref().map(|t| t.texture_id);
+        self.contexts[n].ctx.state.set_trace_watch(watch);
 
         let ring_base = self.contexts[n].ctx.ring_base;
         let ring_size_reg = self.contexts[n].ctx.ring_size;
@@ -1760,6 +1761,8 @@ impl C3dBoard {
         // A stop also cancels a trigger still waiting for its texture, or it
         // would start a capture nobody wants after the fact.
         self.pending_trigger = None;
+        // An error from an earlier stop is not this one's.
+        self.trace_error = None;
         match self.capture.take()? {
             CaptureMode::Direct(cap) => Some(TraceCaptureStatus::direct(&cap)),
             CaptureMode::Rolling(mut roll) => match roll.write_to(&roll.path.clone()) {
@@ -1838,27 +1841,21 @@ impl C3dBoard {
         // `trace_start` does: leaving a running capture to be silently
         // overwritten when the trigger fires would truncate its file.
         let _ = self.trace_stop();
-        let seen_binds = self
-            .contexts
-            .iter()
-            .map(|c| c.ctx.state.last_tex_bind().0)
-            .collect();
         self.pending_trigger = Some(PendingTrigger {
-            seen_binds,
             texture_id,
             path,
             rolling_bytes,
         });
     }
 
-    /// The texture id a `c3d.trace_start`/`[c3d] trace_trigger_texture`
-    /// trigger is still waiting on, if one is armed and hasn't fired.
     /// The reason the last [`Self::trace_stop`] could not write its file, if
     /// it could not; read once.
     pub fn take_trace_error(&mut self) -> Option<String> {
         self.trace_error.take()
     }
 
+    /// The texture id a `c3d.trace_start`/`[c3d] trace_trigger_texture`
+    /// trigger is still waiting on, if one is armed and hasn't fired.
     pub fn trace_trigger_pending(&self) -> Option<u32> {
         self.pending_trigger.as_ref().map(|t| t.texture_id)
     }
@@ -1869,23 +1866,19 @@ impl C3dBoard {
     /// render-op stream. A no-op whenever no trigger is armed (the
     /// common case), so this costs nothing on an ordinary doorbell.
     fn check_trace_trigger(&mut self, n: usize) {
-        let Some(trigger) = &self.pending_trigger else {
+        if self.pending_trigger.is_none() || n >= self.contexts.len() {
             return;
-        };
-        let Some(ctx) = self.contexts.get(n) else {
-            return;
-        };
-        // Fires on a TEX_BIND of the texture (a bind event after arming), not
-        // on it already being bound when the trigger was armed.
-        let (serial, bound) = ctx.ctx.state.last_tex_bind();
-        let fired =
-            trigger.seen_binds.get(n).copied() != Some(serial) && bound == trigger.texture_id;
+        }
+        // Fires on a TEX_BIND of the texture after arming (`State` watches
+        // for it inside `tex_bind`, so a bind followed by others in the same
+        // doorbell still counts), not on it merely being bound already.
+        let fired = self.contexts[n].ctx.state.take_trace_watch_hit();
         if !fired {
             return;
         }
-        // `.unwrap()` is safe: `trigger` above borrowed `Some(..)` from
-        // the same `self.pending_trigger` this `.take()` reads.
-        let trigger = self.pending_trigger.take().unwrap();
+        let Some(trigger) = self.pending_trigger.take() else {
+            return;
+        };
         if let Err(e) = self.trace_start(trigger.path, trigger.rolling_bytes) {
             log::warn!(
                 "c3d: trace trigger fired (texture {}) but failed to start capture: {e}",
@@ -4558,6 +4551,34 @@ mod tests {
                 .any(|s| matches!(s, Ok(crate::c3d::trace::Section::Ring(_)))),
             "no ring bytes from the replaced capture"
         );
+    }
+
+    /// A bind of the watched texture counts even when other binds (and an
+    /// unbind) follow it in the same doorbell.
+    #[test]
+    fn a_trigger_fires_on_its_bind_even_when_later_binds_follow_in_the_batch() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        setup_ring_context(&mut b, &mut h);
+        let path = std::env::temp_dir().join(format!(
+            "copperline-c3d-trigger-batch-{}.c3dtrace",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        b.trace_arm_on_texture_bind(5, Some(path.clone()), None);
+        let tex_create = |id: u32| vec![((proto::OP_TEX_CREATE as u32) << 16) | 2, id];
+        let tex_bind = |unit: u32, id: u32| vec![((proto::OP_TEX_BIND as u32) << 16) | 3, unit, id];
+        let mut cmds = tex_create(5);
+        cmds.extend(tex_create(6));
+        cmds.extend(tex_bind(0, 5));
+        cmds.extend(tex_bind(0, 6));
+        cmds.extend(tex_bind(0, 0));
+        let mut tail = 0u32;
+        submit_doorbell(&mut b, &mut h, &mut tail, &cmds);
+        assert_eq!(b.trace_trigger_pending(), None, "fired by the first bind");
+        let _ = b.trace_stop();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A trigger fires on a TEX_BIND *event* of its texture: arming while the

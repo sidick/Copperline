@@ -2274,11 +2274,12 @@ pub struct State {
     /// whole-namespace storage sum whatever its size. Transient.
     #[serde(skip)]
     texture_defines: u32,
-    /// `(serial, id)` of the latest successful `TEX_BIND`: lets a trace
-    /// trigger tell a bind *event* from a texture merely being bound.
-    /// Transient.
+    /// A texture id a trace trigger is waiting for, and whether a `TEX_BIND`
+    /// of it has happened since (see [`State::set_trace_watch`]). Transient.
     #[serde(skip)]
-    last_tex_bind: (u32, u32),
+    trace_watch: Option<u32>,
+    #[serde(skip)]
+    trace_watch_hit: bool,
     draw_framebuffer: u32,
     read_framebuffer: u32,
 
@@ -2404,7 +2405,8 @@ impl Clone for State {
             retired_renderbuffers: self.retired_renderbuffers.clone(),
             retired_textures: self.retired_textures.clone(),
             texture_defines: self.texture_defines,
-            last_tex_bind: self.last_tex_bind,
+            trace_watch: self.trace_watch,
+            trace_watch_hit: self.trace_watch_hit,
             draw_framebuffer: self.draw_framebuffer,
             read_framebuffer: self.read_framebuffer,
             sync_objects: Rc::new(RefCell::new(self.sync_objects.borrow().clone())),
@@ -2454,7 +2456,8 @@ impl State {
             retired_renderbuffers: BTreeSet::new(),
             retired_textures: BTreeSet::new(),
             texture_defines: 0,
-            last_tex_bind: (0, 0),
+            trace_watch: None,
+            trace_watch_hit: false,
             draw_framebuffer: 0,
             read_framebuffer: 0,
             sync_objects: Rc::new(RefCell::new(BTreeMap::new())),
@@ -3446,8 +3449,10 @@ impl State {
         if id != 0 && kind.is_none() {
             return;
         }
-        self.last_tex_bind = (self.last_tex_bind.0.wrapping_add(1), id);
         if let Some(u) = self.texture_units.get_mut(unit as usize) {
+            if self.trace_watch == Some(id) {
+                self.trace_watch_hit = true;
+            }
             match kind {
                 None => {
                     u.bound_texture = 0;
@@ -3459,10 +3464,20 @@ impl State {
         }
     }
 
-    /// `(serial, id)` of the most recent successful `TEX_BIND` (the serial
-    /// changes on every one, even a rebind of the same texture).
-    pub fn last_tex_bind(&self) -> (u32, u32) {
-        self.last_tex_bind
+    /// Watches for a `TEX_BIND` of `id` (`None`: stop watching). A bind event,
+    /// not the texture merely being bound, is what a trace trigger waits for:
+    /// every successful bind of it sets the hit flag, however many other
+    /// binds follow in the same batch.
+    pub fn set_trace_watch(&mut self, id: Option<u32>) {
+        if self.trace_watch != id {
+            self.trace_watch = id;
+            self.trace_watch_hit = false;
+        }
+    }
+
+    /// Whether the watched texture was bound since the last call.
+    pub fn take_trace_watch_hit(&mut self) -> bool {
+        std::mem::take(&mut self.trace_watch_hit)
     }
 
     /// `TEX_PARAM`. `Err(GL_INVALID_OPERATION)` if `id` was never

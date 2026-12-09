@@ -60,8 +60,10 @@ project's spec-first loop exists to surface.
   alone never requires a GPU); it never shares the window's `pixels`
   device, so it works identically in headless captures (which have no
   window) and under a software adapter in CI. `wgpu` is already in the
-  default build's dependency graph via `pixels`, so enabling the feature
-  adds no new crate to the lock file. A missing adapter is not a hard
+  default build's dependency graph via `pixels`; the feature adds the
+  shader front ends (`naga`'s GLSL input, the standalone `glsl-lang`
+  parser and the vendored, patched `crates/glsl-lang-pp`) and a few
+  helpers (`pollster`, `half`), which are the only new crates. A missing adapter is not a hard
   failure: the board still autoconfigs and answers every register, and a
   doorbell's rendering work is silently dropped (logged once) rather
   than panicking or refusing to boot.
@@ -106,14 +108,16 @@ project's spec-first loop exists to surface.
   `CAP_SURFACE_GUESTADDR` (since the cross-board DMA hook),
   `CAP_GUESTMEM` (since `ApertureMemory` resolves space-1 refs and a
   guest-memory ring through `DeviceHost`, completing the spec's stated
-  Copperline capability set: bits 0, 1, 2, 3, 4, 6), and -- since the
+  Copperline capability set at that milestone: bits 0, 1, 2, 3, 4, 6;
+  `CAP_PROGRAMMABLE` and `CAP_SHARED_CONTEXTS`, bits 7 and 8, came later), and -- since the
   transform-tier MVP landed in the renderer -- `CAP_TRANSFORM` and
   `CAP_MULTITEXTURE`; the ring decoder is derived from the same constant
   (`board.rs`'s `device_config`), so the register and the decoder's idea
   of what is legal can never drift apart. The transform-tier limit
   registers (`MAX_LIGHTS`, `MAX_CLIP_PLANES`, the three matrix depths,
   `MAX_TEXTURE_UNITS`) report exactly the values each context's
-  `state::Limits::default()` enforces. Lighting (per-vertex, in the GL-space
+  `state::Limits::default()` enforces (a `CAP_PROGRAMMABLE` board raises
+  `MAX_TEXTURE_UNITS` to 8, see `limits_for_caps`). Lighting (per-vertex, in the GL-space
   draw path) and `CLIP_PLANE` (a per-plane clip distance and fragment
   discard) are applied by the renderer.
 - **`CAP_GUESTMEM`.** A space-1 ref names ordinary guest memory (chip/
@@ -197,7 +201,7 @@ project's spec-first loop exists to surface.
 - **`TEX_PALETTE` / indexed textures.** `I8` and `I8_INDEXED`
   (`TEXFMT_SUPPORTED` bits 8 and 9) are both advertised, so `TEX_PALETTE`
   is a real opcode rather than `E_BAD_OPCODE` -- both are spec-optional
-  (see "Implementation order" below for why the first client doesn't
+  (see "Implementation order" above for why the first client doesn't
   need either), but the opcode's own contract ("nothing indexed ever
   stored") is exactly a per-texel expansion `render.rs` already had the
   machinery for: a bound palette turns an `I8` `TEX_IMAGE`/`TEX_SUBIMAGE`
@@ -394,7 +398,8 @@ project's spec-first loop exists to surface.
   `d494119e`, meaning a `READ_PIXELS` in that format would have failed
   even after `B8G8R8A8` became a legal render target. Fixed with a
   dedicated `check_read_pixels_format` that accepts every non-reserved
-  format (`1..=9`, or `255`=`DEPTH`) unconditionally and never consults
+  format (`1..=9`, `255`=`DEPTH`, and on a programmable device `254`=
+  `STENCIL`) unconditionally and never consults
   `surffmt_supported` -- `CLUT8` (32) and the other reserved ranges stay
   `E_UNSUPPORTED_FORMAT` regardless of that register's value, since the
   exemption is from the capability register, not from the format table
@@ -470,12 +475,12 @@ project's spec-first loop exists to surface.
   window's Save Clip as GIF feature, just bounded by bytes here instead
   of emulated time, since no clock reference reaches the doorbell path
   (`C3dBoard::doorbell` takes a raw `DeviceHost`, not one). A
-  `c3d.trace_snapshot` control call (or a config-file-armed capture's
-  own periodic use of it) grabs what's in the ring right now without
-  stopping the roll -- "grab the last few seconds right after noticing a
-  bug on screen" is the use case. `trace_stop` always leaves a file on
-  disk either way (replaying the buffer first for a rolling capture),
-  matching the unbounded mode's own guarantee.
+  `c3d.trace_snapshot` control call grabs what's in the ring right now
+  without stopping the roll -- "grab the last few seconds right after noticing a
+  bug on screen" is the use case. `trace_stop` writes the file either way
+  (replaying the buffer first for a rolling capture) -- and a rolling
+  capture still running at exit is written when it is dropped; a stop
+  that cannot write reports the error through `c3d.trace_stop`.
 
   Separately, `trace_arm_on_texture_bind`/`[c3d] trace_trigger_texture`/
   `c3d.trace_start`'s `trigger_texture` parameter defer a start (bounded
@@ -484,10 +489,12 @@ project's spec-first loop exists to surface.
   id is already known from an earlier run but its exact timing in a
   fresh one isn't. `TEX_BIND` is pure state-machine bookkeeping with no
   `RenderOp` of its own, so there is no render-op stream to hook: the
-  trigger is checked once per doorbell, after `submit_with` has applied
-  it, by asking the context's own `texture_units` whether any of them
-  now name the target id -- cheap, and a no-op on every doorbell while
-  no trigger is armed. The triggering doorbell itself is never captured
+  context's `State` watches for it: while a trigger is armed each
+  doorbell sets the target id as the state's trace watch, `tex_bind`
+  flags a bind of it however many other binds follow in the batch, and
+  the board checks the flag once per doorbell after `submit_with` --
+  cheap, and a no-op while no trigger is armed. The texture merely being
+  bound already when the trigger is armed does not fire it. The triggering doorbell itself is never captured
   (the capture starts from the next one): by the time the trigger check
   runs, the doorbell that caused it has already been processed under the
   "not yet capturing" state the whole request was made under.
