@@ -1074,12 +1074,17 @@ impl Context {
         }
     }
 
-    /// A zero-size TEX_IMAGE made a level undefined; if that was the last
-    /// one, the renderer's storage for the texture is released too (the
-    /// object itself stays), or a guest could pin GPU memory the state's
-    /// storage budget no longer counts.
+    /// A zero-size TEX_IMAGE made a level undefined; once no level 0 is left
+    /// (on any face), the renderer's storage for the texture -- sized by that
+    /// base level, with every other level a part of the same allocation -- is
+    /// released too (the object itself stays), or a guest could pin GPU
+    /// memory the state's storage budget no longer counts.
     fn release_texture_storage_if_undefined(&self, id: u32, out: &mut Vec<RenderOp<'_>>) {
-        if self.state.texture(id).is_some_and(|t| t.levels.is_empty()) {
+        if self
+            .state
+            .texture(id)
+            .is_some_and(|t| t.levels.keys().all(|(_, level)| *level != 0))
+        {
             out.push(RenderOp::Rekey {
                 namespace: self.state.namespace(),
                 rekey: state::Rekey {
@@ -3774,6 +3779,39 @@ mod tests {
             }
         );
         assert!(ctx.state.texture(1).unwrap().levels.is_empty());
+    }
+
+    /// Undefining level 0 while smaller levels remain still releases the
+    /// GPU allocation (sized by level 0), or the state's storage budget
+    /// would stop counting memory the renderer still holds.
+    #[test]
+    fn undefining_level_zero_releases_storage_even_with_other_levels_left() {
+        let mut ctx = context();
+        let commands = [
+            cmd(OP_TEX_CREATE, &[1]),
+            cmd(OP_TEX_IMAGE, &[1, 0, 0, 4, 4, 16, 0, 64]),
+            cmd(OP_TEX_IMAGE, &[1, 1, 0, 2, 2, 8, 0, 16]),
+            cmd(OP_TEX_IMAGE, &[1, 0, 0, 0, 0, 0, 0, 0]),
+        ];
+        let total: u32 = commands.iter().map(|c| c.len() as u32).sum();
+        let ring = ring_of(&commands);
+        let mut out = Vec::new();
+        ctx.submit(&ring, total, &config(), &mut out);
+        assert!(
+            !ctx.state.texture(1).unwrap().levels.is_empty(),
+            "level 1 remains"
+        );
+        assert!(out.iter().any(|op| matches!(
+            op,
+            RenderOp::Rekey {
+                rekey: state::Rekey {
+                    kind: state::RekeyKind::TextureStorage,
+                    old: 1,
+                    ..
+                },
+                ..
+            }
+        )));
     }
 
     // -- Reset ---------------------------------------------------------

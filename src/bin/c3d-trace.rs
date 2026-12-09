@@ -449,8 +449,23 @@ fn replay_watching(
                 // ERROR_ACK / GL_ERROR_ACK register writes, and an unacked
                 // latch would be re-reported (and keep a halted context
                 // halted) for every later section.
+                // A halting error leaves RING_HEAD at the offending command;
+                // a guest that acks would have it re-decoded, so replay (which
+                // has no guest) steps over it, or every later section would
+                // halt on it again.
+                let was_halted = entry.ctx.halted;
                 entry.ctx.error_ack();
                 entry.ctx.state.ack_gl_error();
+                if was_halted {
+                    let head = entry.ctx.ring_head as usize;
+                    if let Some(word) = entry.ring.get(head..head + 4) {
+                        let words =
+                            u32::from_be_bytes([word[0], word[1], word[2], word[3]]) & 0xFFFF;
+                        // A zero-length command is the framing error itself:
+                        // step one word so replay still makes progress.
+                        entry.ctx.ring_head += words.max(1) * 4;
+                    }
+                }
 
                 // Execute up to and including each fence, then read the
                 // surface: a doorbell commonly batches several fences, and

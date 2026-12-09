@@ -6156,7 +6156,7 @@ impl Renderer {
     /// simply discarded"; this is how that is represented on `wgpu`,
     /// which has no "discard, no attachment at all" option for a target
     /// slot the pipeline declares `Some` for.
-    fn scratch_color_view(&self, width: u32, height: u32) -> wgpu::TextureView {
+    fn scratch_color_view(&self, width: u32, height: u32, samples: u32) -> wgpu::TextureView {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("c3d scratch colour (discarded fragment output)"),
             size: wgpu::Extent3d {
@@ -6165,7 +6165,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: samples.max(1),
             dimension: wgpu::TextureDimension::D2,
             format: INTERNAL_COLOR_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -7631,7 +7631,7 @@ impl Renderer {
             // pipeline's structural shape; nothing reads it back.
             let scratch_color = active_colors
                 .is_empty()
-                .then(|| self.scratch_color_view(width, height));
+                .then(|| self.scratch_color_view(width, height, 1));
             let views_to_draw: Vec<&wgpu::TextureView> = match &scratch_color {
                 Some(view) => vec![view],
                 None => active_colors.clone(),
@@ -8075,7 +8075,7 @@ impl Renderer {
                     resolve_target: Some(dst),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -12744,14 +12744,20 @@ impl Renderer {
                     .get(attrib_count as usize + i)
                     .map_or(i as u32, |e| e.location);
                 let unit = sampler_bindings.get(&loc).copied().unwrap_or(0);
+                // The slot the sampler's own type reads (a unit may hold a
+                // 2D texture and a cube map at once), as for
+                // `magnify_to_half` below.
+                let is_cube = interface
+                    .get(attrib_count as usize + i)
+                    .is_some_and(|e| e.gl_type == GL_SAMPLER_CUBE);
                 let bias = state
                     .texture_units
                     .get(unit as usize)
                     .and_then(|u| {
-                        state.texture(if u.bound_texture != 0 {
-                            u.bound_texture
-                        } else {
+                        state.texture(if is_cube {
                             u.bound_cube
+                        } else {
+                            u.bound_texture
                         })
                     })
                     .map(|t| t.lod_bias)
@@ -12843,6 +12849,13 @@ impl Renderer {
             ));
         };
         if Self::scissor_excludes_everything(state, target_width, target_height) {
+            return Ok(());
+        }
+        // An empty or wholly off-target viewport covers no pixels: without
+        // this the draw would fall back to wgpu's full-target default.
+        if Self::clamped_viewport_for_programmable_draw(state, target_width, target_height)
+            .is_none()
+        {
             return Ok(());
         }
 
@@ -13133,14 +13146,18 @@ impl Renderer {
                 // framebuffer is a feedback loop (undefined in GLES2); wgpu
                 // would reject the pass outright, so sample black instead.
                 let feedback = state.draw_framebuffer() != 0
-                    && state.framebuffer(state.draw_framebuffer()).is_some_and(|fb| {
-                        fb.colors.iter().flatten().any(|a| {
-                            matches!(a, state::FramebufferAttachment::Texture { id, .. } if *id == texture_id)
-                        })
-                    });
-                if feedback && want_kind != TexKind::Flat {
-                    return Ok(());
-                }
+                    && state
+                        .framebuffer(state.draw_framebuffer())
+                        .is_some_and(|fb| {
+                            fb.colors.iter().flatten().any(|a| {
+                                matches!(
+                                    a,
+                                    state::FramebufferAttachment::Texture { id, .. }
+                                        | state::FramebufferAttachment::TextureFace { id, .. }
+                                        if *id == texture_id
+                                )
+                            })
+                        });
                 // GLES2: a texture that is incomplete (see
                 // `TextureObject::is_complete`) samples (0, 0, 0, 1), as does
                 // an unbound or missing one. Only when the texture is of the
@@ -13169,7 +13186,7 @@ impl Renderer {
                             )?;
                         }
                         DEFAULT_BLACK_TEXTURE_ID
-                    } else if want_kind != TexKind::Flat && (missing || incomplete) {
+                    } else if want_kind != TexKind::Flat && (feedback || missing || incomplete) {
                         let key = (state.namespace(), DEFAULT_BLACK_CUBE_TEXTURE_ID);
                         if !self.textures.contains_key(&key) {
                             for face in 0..6 {
@@ -13762,7 +13779,7 @@ impl Renderer {
                 targets[loc].as_ref()?;
                 Some(match color_views.get(loc).and_then(|v| v.as_ref()) {
                     Some((view, _)) => view.clone(),
-                    None => self.scratch_color_view(target_width, target_height),
+                    None => self.scratch_color_view(target_width, target_height, target_samples),
                 })
             })
             .collect();
