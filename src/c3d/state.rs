@@ -1779,8 +1779,7 @@ impl TextureObject {
                 for level in 1..=top {
                     let want = ((base.width >> level).max(1), (base.height >> level).max(1));
                     match self.levels.get(&(face, level)) {
-                        Some(l)
-                            if (l.width, l.height) == want && l.format == base.format => {}
+                        Some(l) if (l.width, l.height) == want && l.format == base.format => {}
                         _ => return false,
                     }
                 }
@@ -2327,9 +2326,7 @@ fn texture_storage_bytes(
             t.levels
                 .iter()
                 .filter(move |((f, l), _)| skip != Some((*tid, *f, *l)))
-                .map(|(_, lv)| {
-                    u64::from(lv.width) * u64::from(lv.height) * texel_bytes(lv.format)
-                })
+                .map(|(_, lv)| u64::from(lv.width) * u64::from(lv.height) * texel_bytes(lv.format))
         })
         .fold(0u64, u64::saturating_add)
 }
@@ -2538,7 +2535,10 @@ impl State {
     /// module detects.
     #[track_caller]
     pub fn raise_gl_error(&mut self, err: GlError) {
-        log::debug!("c3d: GL error {err:?} raised at {}", std::panic::Location::caller());
+        log::debug!(
+            "c3d: GL error {err:?} raised at {}",
+            std::panic::Location::caller()
+        );
         if self.pending_gl_error.is_none() {
             self.pending_gl_error = Some(err);
         }
@@ -3238,7 +3238,11 @@ impl State {
         let mut kept = false;
         for (fb_id, fb) in self.framebuffers.iter_mut() {
             let is_bound = bound.contains(fb_id);
-            for slot in fb.colors.iter_mut().chain(std::iter::once(&mut fb.depth_stencil)) {
+            for slot in fb
+                .colors
+                .iter_mut()
+                .chain(std::iter::once(&mut fb.depth_stencil))
+            {
                 if holds(slot) {
                     if is_bound {
                         *slot = None;
@@ -3264,7 +3268,11 @@ impl State {
                 retired
             };
             for fb in self.framebuffers.values_mut() {
-                for slot in fb.colors.iter_mut().chain(std::iter::once(&mut fb.depth_stencil)) {
+                for slot in fb
+                    .colors
+                    .iter_mut()
+                    .chain(std::iter::once(&mut fb.depth_stencil))
+                {
                     match slot {
                         Some(FramebufferAttachment::Texture { id: t, .. })
                         | Some(FramebufferAttachment::TextureFace { id: t, .. })
@@ -3277,10 +3285,18 @@ impl State {
                 }
             }
             self.retired_textures.insert(retired);
-            self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: id, new: retired });
+            self.rekeys.push(Rekey {
+                kind: RekeyKind::Texture,
+                old: id,
+                new: retired,
+            });
         } else {
             self.textures.borrow_mut().remove(&id);
-            self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: id, new: 0 });
+            self.rekeys.push(Rekey {
+                kind: RekeyKind::Texture,
+                old: id,
+                new: 0,
+            });
         }
         self.collect_retired_renderbuffers();
     }
@@ -3288,7 +3304,10 @@ impl State {
     /// [`TextureObject::is_complete`] for texture `id`, `None` if there is
     /// no such texture. Borrows rather than cloning, for the draw path.
     pub fn texture_is_complete(&self, id: u32) -> Option<bool> {
-        self.textures.borrow().get(&id).map(TextureObject::is_complete)
+        self.textures
+            .borrow()
+            .get(&id)
+            .map(TextureObject::is_complete)
     }
 
     /// Texture `id`'s kind and completeness, `None` if it does not exist.
@@ -3502,7 +3521,9 @@ impl State {
         let this = u64::from(width) * u64::from(height) * texel_bytes(format);
         self.texture_defines = self.texture_defines.wrapping_add(1);
         let others = if this >= TEXTURE_BUDGET_CHECK_MIN_BYTES
-            || self.texture_defines.is_multiple_of(TEXTURE_BUDGET_SUM_EVERY)
+            || self
+                .texture_defines
+                .is_multiple_of(TEXTURE_BUDGET_SUM_EVERY)
         {
             texture_storage_bytes(&textures, Some((id, face, level)))
         } else {
@@ -3611,7 +3632,11 @@ impl State {
     /// enforced by the ring/board layer, not this module).
     pub fn surface_destroy(&mut self, id: u32) {
         self.surfaces.remove(&id);
-        self.rekeys.push(Rekey { kind: RekeyKind::Surface, old: id, new: 0 });
+        self.rekeys.push(Rekey {
+            kind: RekeyKind::Surface,
+            old: id,
+            new: 0,
+        });
         if self.draw_surface == id {
             self.draw_surface = 0;
         }
@@ -3652,14 +3677,22 @@ impl State {
     pub fn shader_create(&mut self, id: u32, kind: ShaderKind) {
         self.shaders.borrow_mut().insert(id, ShaderObject { kind });
         // Re-creating an id starts from nothing on the renderer side too.
-        self.rekeys.push(Rekey { kind: RekeyKind::Shader, old: id, new: 0 });
+        self.rekeys.push(Rekey {
+            kind: RekeyKind::Shader,
+            old: id,
+            new: 0,
+        });
     }
 
     /// `SHADER_DESTROY`: releases the object and detaches it from every
     /// program that had it attached.
     pub fn shader_destroy(&mut self, id: u32) {
         self.shaders.borrow_mut().remove(&id);
-        self.rekeys.push(Rekey { kind: RekeyKind::Shader, old: id, new: 0 });
+        self.rekeys.push(Rekey {
+            kind: RekeyKind::Shader,
+            old: id,
+            new: 0,
+        });
         for program in self.programs.borrow_mut().values_mut() {
             if program.attached_vertex == Some(id) {
                 program.attached_vertex = None;
@@ -3683,7 +3716,11 @@ impl State {
         self.programs
             .borrow_mut()
             .insert(id, ProgramObject::default());
-        self.rekeys.push(Rekey { kind: RekeyKind::Program, old: id, new: 0 });
+        self.rekeys.push(Rekey {
+            kind: RekeyKind::Program,
+            old: id,
+            new: 0,
+        });
     }
 
     /// `PROGRAM_DESTROY`: releases the object. If it was the current
@@ -3691,7 +3728,11 @@ impl State {
     /// spec (mirroring `SURFACE_DESTROY`'s effect on the draw surface).
     pub fn program_destroy(&mut self, id: u32) {
         self.programs.borrow_mut().remove(&id);
-        self.rekeys.push(Rekey { kind: RekeyKind::Program, old: id, new: 0 });
+        self.rekeys.push(Rekey {
+            kind: RekeyKind::Program,
+            old: id,
+            new: 0,
+        });
         if self.current_program == id {
             self.current_program = 0;
         }
@@ -3830,7 +3871,11 @@ impl State {
     /// it, per the spec.
     pub fn buffer_destroy(&mut self, id: u32) {
         self.buffers.borrow_mut().remove(&id);
-        self.rekeys.push(Rekey { kind: RekeyKind::Buffer, old: id, new: 0 });
+        self.rekeys.push(Rekey {
+            kind: RekeyKind::Buffer,
+            old: id,
+            new: 0,
+        });
         for attrib in &mut self.vertex_attribs {
             if attrib.pointer.as_ref().is_some_and(|p| p.buffer == id) {
                 attrib.pointer = None;
@@ -3891,11 +3936,15 @@ impl State {
     /// depth/stencil attachment (a texture that gets rendered into).
     pub fn texture_is_render_target(&self, id: u32) -> bool {
         self.framebuffers.values().any(|fb| {
-            fb.colors.iter().flatten().chain(fb.depth_stencil.iter()).any(|a| {
-                matches!(a,
+            fb.colors
+                .iter()
+                .flatten()
+                .chain(fb.depth_stencil.iter())
+                .any(|a| {
+                    matches!(a,
                     FramebufferAttachment::Texture { id: t, .. }
                     | FramebufferAttachment::TextureFace { id: t, .. } if *t == id)
-            })
+                })
         })
     }
 
@@ -4003,8 +4052,7 @@ impl State {
                     }
                     if was_depth {
                         fb.depth_attached = false;
-                        fb.depth_stencil =
-                            fb.stencil_rb.map(FramebufferAttachment::Renderbuffer);
+                        fb.depth_stencil = fb.stencil_rb.map(FramebufferAttachment::Renderbuffer);
                     } else if !fb.depth_attached {
                         fb.depth_stencil = None;
                     }
@@ -4043,10 +4091,18 @@ impl State {
                 }
             }
             self.retired_renderbuffers.insert(retired);
-            self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: id, new: retired });
+            self.rekeys.push(Rekey {
+                kind: RekeyKind::Renderbuffer,
+                old: id,
+                new: retired,
+            });
         } else {
             self.renderbuffers.borrow_mut().remove(&id);
-            self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: id, new: 0 });
+            self.rekeys.push(Rekey {
+                kind: RekeyKind::Renderbuffer,
+                old: id,
+                new: 0,
+            });
         }
         self.collect_retired_renderbuffers();
     }
@@ -4087,7 +4143,11 @@ impl State {
         for key in dead_rb {
             self.retired_renderbuffers.remove(&key);
             self.renderbuffers.borrow_mut().remove(&key);
-            self.rekeys.push(Rekey { kind: RekeyKind::Renderbuffer, old: key, new: 0 });
+            self.rekeys.push(Rekey {
+                kind: RekeyKind::Renderbuffer,
+                old: key,
+                new: 0,
+            });
         }
         let dead_tex: Vec<u32> = self
             .textures
@@ -4103,7 +4163,11 @@ impl State {
         for key in dead_tex {
             self.retired_textures.remove(&key);
             self.textures.borrow_mut().remove(&key);
-            self.rekeys.push(Rekey { kind: RekeyKind::Texture, old: key, new: 0 });
+            self.rekeys.push(Rekey {
+                kind: RekeyKind::Texture,
+                old: key,
+                new: 0,
+            });
         }
     }
 
@@ -4116,11 +4180,19 @@ impl State {
         let mut out = Vec::new();
         for key in std::mem::take(&mut self.retired_renderbuffers) {
             self.renderbuffers.borrow_mut().remove(&key);
-            out.push(Rekey { kind: RekeyKind::Renderbuffer, old: key, new: 0 });
+            out.push(Rekey {
+                kind: RekeyKind::Renderbuffer,
+                old: key,
+                new: 0,
+            });
         }
         for key in std::mem::take(&mut self.retired_textures) {
             self.textures.borrow_mut().remove(&key);
-            out.push(Rekey { kind: RekeyKind::Texture, old: key, new: 0 });
+            out.push(Rekey {
+                kind: RekeyKind::Texture,
+                old: key,
+                new: 0,
+            });
         }
         out
     }
@@ -6896,22 +6968,32 @@ mod tests {
             s.renderbuffer_storage_depth_stencil(id, 16, 16);
         }
         let attach = |s: &mut State, p, rb| {
-            s.framebuffer_attach_renderbuffer(FramebufferTarget::Draw, p, rb).unwrap()
+            s.framebuffer_attach_renderbuffer(FramebufferTarget::Draw, p, rb)
+                .unwrap()
         };
         attach(&mut s, FramebufferAttachmentPoint::Depth, 1);
         assert_eq!(s.framebuffer_stencil_merge(FramebufferTarget::Draw), None);
         attach(&mut s, FramebufferAttachmentPoint::Stencil, 2);
-        assert_eq!(s.framebuffer_stencil_merge(FramebufferTarget::Draw), Some((2, 1)));
+        assert_eq!(
+            s.framebuffer_stencil_merge(FramebufferTarget::Draw),
+            Some((2, 1))
+        );
         // Detaching depth leaves the stencil renderbuffer as the only image.
         attach(&mut s, FramebufferAttachmentPoint::Depth, 0);
         let fb = s.framebuffer(1).unwrap();
-        assert_eq!(fb.depth_stencil, Some(FramebufferAttachment::Renderbuffer(2)));
+        assert_eq!(
+            fb.depth_stencil,
+            Some(FramebufferAttachment::Renderbuffer(2))
+        );
         assert!(!fb.depth_attached);
         // Re-attaching depth, then deleting the depth renderbuffer, keeps stencil.
         attach(&mut s, FramebufferAttachmentPoint::Depth, 1);
         s.renderbuffer_destroy(1);
         let fb = s.framebuffer(1).unwrap();
-        assert_eq!(fb.depth_stencil, Some(FramebufferAttachment::Renderbuffer(2)));
+        assert_eq!(
+            fb.depth_stencil,
+            Some(FramebufferAttachment::Renderbuffer(2))
+        );
         assert_eq!(fb.stencil_rb, Some(2));
         assert!(!fb.depth_attached);
         // Detaching stencil too leaves nothing.
@@ -6961,13 +7043,23 @@ mod tests {
         assert!(s.renderbuffer(1).is_none());
         s.renderbuffer_create(1);
         s.renderbuffer_storage_color(1, 8, 8, SurfaceFormat::A8r8g8b8);
-        assert_eq!(s.framebuffer(1).unwrap().colors[0], Some(FramebufferAttachment::Renderbuffer(kept)));
+        assert_eq!(
+            s.framebuffer(1).unwrap().colors[0],
+            Some(FramebufferAttachment::Renderbuffer(kept))
+        );
         assert!(matches!(
             s.renderbuffer(kept).unwrap().storage,
             Some(RenderbufferStorage::Color { width: 64, .. })
         ));
         // The move is reported once.
-        assert_eq!(s.take_rekeys(), vec![Rekey { kind: RekeyKind::Renderbuffer, old: 1, new: kept }]);
+        assert_eq!(
+            s.take_rekeys(),
+            vec![Rekey {
+                kind: RekeyKind::Renderbuffer,
+                old: 1,
+                new: kept
+            }]
+        );
         assert!(s.take_rekeys().is_empty());
         // Detaching releases the retired object.
         s.bind_framebuffer(FramebufferTarget::Both, 1);
@@ -6984,16 +7076,19 @@ mod tests {
     fn a_zero_size_image_undefines_the_level_and_breaks_completeness() {
         let mut s = state();
         s.tex_create(1);
-        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear)).unwrap();
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear))
+            .unwrap();
         s.define_tex_level(1, 0, TexFormat::Rgba8, 4, 4).unwrap();
         assert_eq!(s.texture_is_complete(1), Some(true));
         s.undefine_tex_level(1, 0, 0).unwrap();
         assert_eq!(s.texture_is_complete(1), Some(false));
         s.tex_create_cube(2);
         for face in 0..6 {
-            s.define_tex_level_face(2, face, 0, TexFormat::Rgba8, 4, 4).unwrap();
+            s.define_tex_level_face(2, face, 0, TexFormat::Rgba8, 4, 4)
+                .unwrap();
         }
-        s.set_tex_param(2, TexParam::MinFilter(TexFilter::Nearest)).unwrap();
+        s.set_tex_param(2, TexParam::MinFilter(TexFilter::Nearest))
+            .unwrap();
         assert_eq!(s.texture_is_complete(2), Some(true));
         s.undefine_tex_level(2, 3, 0).unwrap();
         assert_eq!(s.texture_is_complete(2), Some(false));
@@ -7005,12 +7100,23 @@ mod tests {
         s.tex_create(1);
         assert_eq!(s.texture_is_complete(1), Some(false), "no images");
         s.define_tex_level(1, 0, TexFormat::Rgba8, 16, 16).unwrap();
-        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear)).unwrap();
-        assert_eq!(s.texture_is_complete(1), Some(true), "level 0 alone, no mipmap filter");
-        s.set_tex_param(1, TexParam::MinFilter(TexFilter::LinearMipmapLinear)).unwrap();
-        assert_eq!(s.texture_is_complete(1), Some(false), "mipmap filter, chain missing");
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear))
+            .unwrap();
+        assert_eq!(
+            s.texture_is_complete(1),
+            Some(true),
+            "level 0 alone, no mipmap filter"
+        );
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::LinearMipmapLinear))
+            .unwrap();
+        assert_eq!(
+            s.texture_is_complete(1),
+            Some(false),
+            "mipmap filter, chain missing"
+        );
         for (l, size) in [(1, 8), (2, 4), (3, 2), (4, 1)] {
-            s.define_tex_level(1, l, TexFormat::Rgba8, size, size).unwrap();
+            s.define_tex_level(1, l, TexFormat::Rgba8, size, size)
+                .unwrap();
         }
         assert_eq!(s.texture_is_complete(1), Some(true));
         s.define_tex_level(1, 2, TexFormat::Rgba8, 3, 3).unwrap();
@@ -7019,26 +7125,43 @@ mod tests {
         assert_eq!(s.texture_is_complete(1), Some(false), "wrong level format");
         s.define_tex_level(1, 2, TexFormat::Rgba8, 4, 4).unwrap();
         s.define_tex_level(1, 9, TexFormat::Rgba8, 3, 3).unwrap();
-        assert_eq!(s.texture_is_complete(1), Some(true), "an extra level is ignored");
+        assert_eq!(
+            s.texture_is_complete(1),
+            Some(true),
+            "an extra level is ignored"
+        );
     }
 
     #[test]
     fn cube_completeness_needs_every_face_to_agree() {
         let mut s = state();
         s.tex_create_cube(1);
-        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear)).unwrap();
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::Linear))
+            .unwrap();
         for face in 0..5 {
-            s.define_tex_level_face(1, face, 0, TexFormat::Rgba8, 8, 8).unwrap();
+            s.define_tex_level_face(1, face, 0, TexFormat::Rgba8, 8, 8)
+                .unwrap();
         }
         assert_eq!(s.texture_is_complete(1), Some(false), "a face is missing");
-        s.define_tex_level_face(1, 5, 0, TexFormat::Rgba8, 7, 7).unwrap();
-        assert_eq!(s.texture_is_complete(1), Some(false), "a face differs in size");
-        s.define_tex_level_face(1, 5, 0, TexFormat::Rgba8, 8, 8).unwrap();
+        s.define_tex_level_face(1, 5, 0, TexFormat::Rgba8, 7, 7)
+            .unwrap();
+        assert_eq!(
+            s.texture_is_complete(1),
+            Some(false),
+            "a face differs in size"
+        );
+        s.define_tex_level_face(1, 5, 0, TexFormat::Rgba8, 8, 8)
+            .unwrap();
         assert_eq!(s.texture_is_complete(1), Some(true));
-        s.set_tex_param(1, TexParam::MinFilter(TexFilter::NearestMipmapNearest)).unwrap();
+        s.set_tex_param(1, TexParam::MinFilter(TexFilter::NearestMipmapNearest))
+            .unwrap();
         assert_eq!(s.texture_is_complete(1), Some(false), "no mip levels");
         s.tex_generate_mip_shapes(1);
-        assert_eq!(s.texture_is_complete(1), Some(true), "generated chain on every face");
+        assert_eq!(
+            s.texture_is_complete(1),
+            Some(true),
+            "generated chain on every face"
+        );
     }
 
     #[test]
@@ -7066,7 +7189,11 @@ mod tests {
         assert!(s.texture(1).is_none());
         assert_eq!(
             s.take_rekeys(),
-            vec![Rekey { kind: RekeyKind::Texture, old: 1, new: kept }]
+            vec![Rekey {
+                kind: RekeyKind::Texture,
+                old: 1,
+                new: kept
+            }]
         );
         // Bound framebuffer: the same delete detaches instead.
         s.tex_create(2);
@@ -7078,7 +7205,10 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(s.texture(kept).is_none(), "replacing the attachment releases the retired texture");
+        assert!(
+            s.texture(kept).is_none(),
+            "replacing the attachment releases the retired texture"
+        );
         s.tex_destroy(2);
         assert_eq!(s.framebuffer(1).unwrap().colors[0], None);
     }
@@ -7094,12 +7224,14 @@ mod tests {
         }
         // 32 x 16 MiB = the whole 512 MiB budget...
         for id in 1..=32 {
-            s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+            s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048)
+                .unwrap();
         }
         // ...so one more texel's worth is refused, replacing a level is not,
         // and neither is growing a chain past it.
         s.tex_create(34);
-        s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048)
+            .unwrap();
         assert!(!s.tex_generate_mip_shapes(1), "mip chain over budget");
         assert_eq!(s.gl_error(), GlError::OutOfMemory.to_gl());
         s.ack_gl_error();
@@ -7109,9 +7241,11 @@ mod tests {
             Err(GlError::OutOfMemory)
         );
         assert_eq!(s.gl_error(), GlError::OutOfMemory.to_gl());
-        s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+        s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048)
+            .unwrap();
         s.define_tex_level(1, 0, TexFormat::Rgba8, 4, 4).unwrap();
-        s.define_tex_level(33, 0, TexFormat::Rgba8, 512, 512).unwrap();
+        s.define_tex_level(33, 0, TexFormat::Rgba8, 512, 512)
+            .unwrap();
     }
 
     /// Levels each just under the per-level check threshold still trip the
@@ -7122,12 +7256,15 @@ mod tests {
         let mut refused_at = None;
         for id in 1..=3000u32 {
             s.tex_create(id);
-            if s.define_tex_level(id, 0, TexFormat::Rgba8, 256, 240).is_err() {
+            if s.define_tex_level(id, 0, TexFormat::Rgba8, 256, 240)
+                .is_err()
+            {
                 refused_at = Some(id);
                 break;
             }
         }
-        let at = refused_at.expect("3000 x 240 KiB (700 MB) must pass the 512 MiB budget somewhere");
+        let at =
+            refused_at.expect("3000 x 240 KiB (700 MB) must pass the 512 MiB budget somewhere");
         assert!((2000..=2300).contains(&at), "refused at {at}");
     }
 
@@ -7138,12 +7275,17 @@ mod tests {
         let mut s = state();
         for id in 1..=30 {
             s.tex_create(id);
-            s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
+            s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048)
+                .unwrap();
         }
         s.tex_create(31);
-        s.define_tex_level(31, 0, TexFormat::Rgba8, 1024, 1024).unwrap();
+        s.define_tex_level(31, 0, TexFormat::Rgba8, 1024, 1024)
+            .unwrap();
         assert!(s.tex_generate_mip_shapes(31));
-        assert!(s.tex_generate_mip_shapes(31), "again, over its own old chain");
+        assert!(
+            s.tex_generate_mip_shapes(31),
+            "again, over its own old chain"
+        );
         assert_eq!(s.gl_error(), 0);
     }
 
@@ -7183,12 +7325,25 @@ mod tests {
         };
         b.tex_create(7);
         b.tex_destroy(7);
-        assert!(b.take_rekeys().iter().all(|r| r.old != kept), "not b's to collect");
-        assert!(a.texture(kept).is_some(), "still attached by a's framebuffer");
+        assert!(
+            b.take_rekeys().iter().all(|r| r.old != kept),
+            "not b's to collect"
+        );
+        assert!(
+            a.texture(kept).is_some(),
+            "still attached by a's framebuffer"
+        );
         // When the owner goes away nobody else can collect it: it releases
         // its retired objects itself.
         let released = a.release_retired();
-        assert_eq!(released, vec![Rekey { kind: RekeyKind::Texture, old: kept, new: 0 }]);
+        assert_eq!(
+            released,
+            vec![Rekey {
+                kind: RekeyKind::Texture,
+                old: kept,
+                new: 0
+            }]
+        );
         assert!(b.texture(kept).is_none());
     }
 

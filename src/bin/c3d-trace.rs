@@ -683,7 +683,9 @@ fn cmd_compare(path: &Path) -> Result<i32, String> {
     let mut renderer = new_renderer()?;
     let watches: Vec<Watch> = rslts
         .iter()
-        .map(|(ctx, fence, space, address, expected)| (*ctx, *fence, *space, *address, expected.len()))
+        .map(|(ctx, fence, space, address, expected)| {
+            (*ctx, *fence, *space, *address, expected.len())
+        })
         .collect();
     let (frames, errors, _mem, snapshots) = replay_watching(&bytes, &mut renderer, &watches)?;
     for e in &errors {
@@ -698,7 +700,9 @@ fn cmd_compare(path: &Path) -> Result<i32, String> {
             MemLoc::Aperture(*address)
         };
         let Some(snapshot) = snapshots.get(&(*context, *fence_id, *space, *address)) else {
-            println!("FAIL ctx{context} fence{fence_id} {loc:?}: the trace never reaches this fence");
+            println!(
+                "FAIL ctx{context} fence{fence_id} {loc:?}: the trace never reaches this fence"
+            );
             all_passed = false;
             continue;
         };

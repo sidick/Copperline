@@ -2850,7 +2850,10 @@ mod tests {
         let ring = vec![0u8; 16];
         let mut cursor = RingCursor::new(&ring, 0x800, 0x810, config(true));
         assert!(cursor.is_halted());
-        assert_eq!(cursor.step(), Some(err(ErrorCode::RingOverrun, 0x800, true)));
+        assert_eq!(
+            cursor.step(),
+            Some(err(ErrorCode::RingOverrun, 0x800, true))
+        );
         assert!(cursor.step().is_none());
         let mut cursor = RingCursor::new(&ring, 0, 0x40, config(true));
         assert_eq!(cursor.step(), Some(err(ErrorCode::RingOverrun, 0, true)));
@@ -3120,7 +3123,16 @@ mod tests {
         let format = VertexFormat(2 << VertexFormat::POS_COUNT_SHIFT);
         let len = 1 + 3 + DESCRIPTOR_WORDS;
         let draw = |addr: u32, word_b: u32| {
-            let words = [header(OP_DRAW_ARRAYS, len as u16), 4, format.0, 1, 0, 0, addr, word_b];
+            let words = [
+                header(OP_DRAW_ARRAYS, len as u16),
+                4,
+                format.0,
+                1,
+                0,
+                0,
+                addr,
+                word_b,
+            ];
             ring_with(4096, 0, &words)
         };
         let no_guestmem = config(false);
@@ -3132,10 +3144,16 @@ mod tests {
         );
         // Misaligned.
         let ring = draw(0x1002, 8);
-        assert_eq!(decode_one(&ring, 0, len * 4), err(ErrorCode::BadRef, 0, false));
+        assert_eq!(
+            decode_one(&ring, 0, len * 4),
+            err(ErrorCode::BadRef, 0, false)
+        );
         // Runs off the end of the aperture.
         let ring = draw(0xFFFF_FFF0, 0x20);
-        assert_eq!(decode_one(&ring, 0, len * 4), err(ErrorCode::BadRef, 0, false));
+        assert_eq!(
+            decode_one(&ring, 0, len * 4),
+            err(ErrorCode::BadRef, 0, false)
+        );
     }
 
     #[test]
@@ -4573,7 +4591,11 @@ mod tests {
     #[test]
     fn a_guest_space_ref_longer_than_the_device_limit_is_e_bad_ref() {
         // The length sizes a host buffer, so it is bounded.
-        for (len, ok) in [(MAX_GUEST_REF_BYTES, true), (MAX_GUEST_REF_BYTES + 4, false), (0x7FFF_FFFC, false)] {
+        for (len, ok) in [
+            (MAX_GUEST_REF_BYTES, true),
+            (MAX_GUEST_REF_BYTES + 4, false),
+            (0x7FFF_FFFC, false),
+        ] {
             let words = [header(OP_QUERY, 4), 0x2000, 0x0020_0000, 0x8000_0000 | len];
             let ring = ring_with(4096, 0, &words);
             let (mut steps, _) = decode_all(&ring, 0, 16, config(true));
@@ -5187,12 +5209,12 @@ mod tests {
         let c = config(true);
         let words = [
             header(OP_DRAW_ELEMENTS_BASE_VERTEX_PROG, 7),
-            4,                // prim
-            3,                // count
-            0x1405,           // GL_UNSIGNED_INT
-            (-7i32) as u32,   // base_vertex
-            0x1000,           // ref address
-            12,               // ref space|length
+            4,              // prim
+            3,              // count
+            0x1405,         // GL_UNSIGNED_INT
+            (-7i32) as u32, // base_vertex
+            0x1000,         // ref address
+            12,             // ref space|length
         ];
         let ring = ring_with(4096, 0, &words);
         let step = decode_one_with(&ring, 0, 28, c);

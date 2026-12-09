@@ -146,7 +146,11 @@ pub fn rewrite_to_core_profile(source: &str, stage: ShaderStage) -> String {
 /// the cube's texture as a six-layer `texture2DArray` and routes
 /// `textureCube*` through the `c3d_cube*` helpers of [`CUBE_ARRAY_HELPERS`],
 /// which pick the face and sample it with clamp-to-edge, as GLES2 specifies.
-pub fn rewrite_to_core_profile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> String {
+pub fn rewrite_to_core_profile_cube(
+    source: &str,
+    stage: ShaderStage,
+    cube_as_array: bool,
+) -> String {
     let mut out = strip_es_version_directive(source);
     out = strip_precision_statements(&out);
     // Precision qualifiers mean nothing to the f32 GPU path and naga rejects
@@ -358,10 +362,17 @@ fn add_lod_threshold_hooks(source: &str) -> String {
     while let Some(rel) = source[from..].find(marker) {
         let start = from + rel + marker.len();
         from = start;
-        let digits = source[start..].bytes().take_while(|b| b.is_ascii_digit()).count();
-        let Ok(binding) = source[start..start + digits].parse::<u32>() else { continue };
+        let digits = source[start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let Ok(binding) = source[start..start + digits].parse::<u32>() else {
+            continue;
+        };
         let tail = &source[start + digits..];
-        let Some(tail) = tail.strip_prefix(") uniform ") else { continue };
+        let Some(tail) = tail.strip_prefix(") uniform ") else {
+            continue;
+        };
         let Some(tail) = ["texture2DArray ", "texture2D ", "textureCube "]
             .iter()
             .find_map(|t| tail.strip_prefix(t))
@@ -380,7 +391,11 @@ fn add_lod_threshold_hooks(source: &str) -> String {
         return source.to_string();
     }
     let mut calls: Vec<(usize, usize)> = Vec::new(); // (call start, lod arg index)
-    for (name, lod_arg) in [("textureLod(", 2), ("textureProjLod(", 2), ("c3d_cube_lod(", 3)] {
+    for (name, lod_arg) in [
+        ("textureLod(", 2),
+        ("textureProjLod(", 2),
+        ("c3d_cube_lod(", 3),
+    ] {
         let mut at = 0;
         while let Some(rel) = source[at..].find(name) {
             let pos = at + rel;
@@ -395,7 +410,9 @@ fn add_lod_threshold_hooks(source: &str) -> String {
     let mut changed = false;
     for &(at, lod_arg) in calls.iter().rev() {
         let open = at + out[at..].find('(').expect("matched on a '('");
-        let Some(after_close) = matching_paren(&out, open) else { continue };
+        let Some(after_close) = matching_paren(&out, open) else {
+            continue;
+        };
         let inner = out[open + 1..after_close - 1].to_string();
         let parts = split_top_level(&inner);
         if parts.len() != lod_arg + 1 {
@@ -407,8 +424,12 @@ fn add_lod_threshold_hooks(source: &str) -> String {
             .or_else(|| first.strip_prefix("samplerCube("))
             .unwrap_or(first);
         let name_len = first.bytes().take_while(|&b| is_ident_char(b)).count();
-        let Some(base) = first[..name_len].strip_suffix("_tex") else { continue };
-        let Some(&(_, binding)) = bindings.iter().find(|(n, _)| n == base) else { continue };
+        let Some(base) = first[..name_len].strip_suffix("_tex") else {
+            continue;
+        };
+        let Some(&(_, binding)) = bindings.iter().find(|(n, _)| n == base) else {
+            continue;
+        };
         let (ls, le) = parts[lod_arg];
         let wrapped = format!(
             " c3d_lf({}, {:.1})",
@@ -431,12 +452,18 @@ fn add_lod_threshold_hooks(source: &str) -> String {
 pub fn apply_lod_threshold(module: &mut naga::Module, magnify_to_half: &[u32]) {
     let patch = |exprs: &mut naga::Arena<naga::Expression>| {
         for (_, expr) in exprs.iter_mut() {
-            let naga::Expression::Literal(naga::Literal::F32(v)) = *expr else { continue };
+            let naga::Expression::Literal(naga::Literal::F32(v)) = *expr else {
+                continue;
+            };
             let off = v - LOD_THRESHOLD_SENTINEL;
             if !(0.0..100_000.0).contains(&off) || off.fract() != 0.0 {
                 continue;
             }
-            let thr = if magnify_to_half.contains(&(off as u32)) { 0.5 } else { f32::MIN };
+            let thr = if magnify_to_half.contains(&(off as u32)) {
+                0.5
+            } else {
+                f32::MIN
+            };
             *expr = naga::Expression::Literal(naga::Literal::F32(thr));
         }
     };
@@ -480,9 +507,7 @@ fn add_texture_vflip(source: &str) -> String {
             return source.to_string();
         }
         if let Some(base) = name.strip_suffix("_tex") {
-            if binding >= FRAGMENT_BINDING_BASE
-                && binding - FRAGMENT_BINDING_BASE < VFLIP_SLOTS
-            {
+            if binding >= FRAGMENT_BINDING_BASE && binding - FRAGMENT_BINDING_BASE < VFLIP_SLOTS {
                 slots.push((base.to_string(), binding - FRAGMENT_BINDING_BASE));
             }
         }
@@ -840,12 +865,16 @@ fn demote_const_initializers(source: &str) -> (String, String) {
         let (ty, name) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         let extra = words.next().is_some() || name.is_empty() || ty.is_empty();
         let uses_demoted = demoted.iter().any(|d| contains_word(init, d));
-        if extra || !(calls_a_function(init) || uses_demoted) || init.contains(',') && !init.contains('(') {
+        if extra
+            || !(calls_a_function(init) || uses_demoted)
+            || init.contains(',') && !init.contains('(')
+        {
             out.push_str("const");
             cursor = at + "const".len();
             continue;
         }
-        let depth = source[..at].matches('{').count() as i64 - source[..at].matches('}').count() as i64;
+        let depth =
+            source[..at].matches('{').count() as i64 - source[..at].matches('}').count() as i64;
         if depth > 0 {
             out.push_str(&format!("{ty} {name} ={init};"));
         } else {
@@ -863,7 +892,11 @@ fn demote_const_initializers(source: &str) -> (String, String) {
 /// A plain global whose initializer reads a demoted `const` (now itself
 /// assigned at the start of `main`) would be evaluated before that
 /// assignment, so it is demoted too, in source order after the `const`s.
-fn demote_dependent_globals(source: &str, demoted: &mut Vec<String>, prologue: &mut String) -> String {
+fn demote_dependent_globals(
+    source: &str,
+    demoted: &mut Vec<String>,
+    prologue: &mut String,
+) -> String {
     if demoted.is_empty() {
         return source.to_string();
     }
@@ -916,7 +949,12 @@ fn plain_global_initializer(stmt: &str) -> Option<(&str, &str, &str)> {
     }
     let words: Vec<&str> = head.split_whitespace().collect();
     if !(2..=3).contains(&words.len())
-        || words.iter().any(|w| matches!(*w, "const" | "uniform" | "attribute" | "varying" | "struct" | "layout"))
+        || words.iter().any(|w| {
+            matches!(
+                *w,
+                "const" | "uniform" | "attribute" | "varying" | "struct" | "layout"
+            )
+        })
     {
         return None;
     }
@@ -971,7 +1009,10 @@ fn vertex_lookups_use_lod_zero(source: &str) -> String {
         while let Some(rel) = find_word(&out[from..], name) {
             let at = from + rel;
             let after = at + name.len();
-            let Some(open) = out[after..].find('(').map(|i| after + i).filter(|&o| out[after..o].trim().is_empty())
+            let Some(open) = out[after..]
+                .find('(')
+                .map(|i| after + i)
+                .filter(|&o| out[after..o].trim().is_empty())
             else {
                 from = after;
                 continue;
@@ -1147,7 +1188,9 @@ fn rewrite_sampler_params(source: &str) -> String {
     while let Some(rel) = source[pos..].find('(') {
         let open = pos + rel;
         pos = open + 1;
-        let Some(close) = matching_paren(source, open) else { break };
+        let Some(close) = matching_paren(source, open) else {
+            break;
+        };
         let inner = &source[open + 1..close - 1];
         let name_end = source[..open].trim_end().len();
         let name_start = source[..name_end]
@@ -1277,7 +1320,10 @@ fn inject_varying_locations(source: &str, direction: &str) -> String {
             // naga rejects `invariant` as a qualifier here but accepts the
             // redeclaration form, which only means anything on an output.
             if invariant && direction == "out" {
-                let ident: String = name.chars().take_while(|&c| is_ident_char(c as u8)).collect();
+                let ident: String = name
+                    .chars()
+                    .take_while(|&c| is_ident_char(c as u8))
+                    .collect();
                 out.push_str(&format!(" invariant {ident};"));
             }
             // An array varying occupies one location per element.
@@ -1299,8 +1345,14 @@ fn inject_varying_locations(source: &str, direction: &str) -> String {
 /// here, see [`align_varyings`]).
 pub fn varying_type_mismatch(vs: &naga::Module, fs: &naga::Module) -> Option<String> {
     let mut outputs: Vec<(&str, &naga::TypeInner)> = Vec::new();
-    for ep in vs.entry_points.iter().filter(|e| e.stage == naga::ShaderStage::Vertex) {
-        let Some(result) = &ep.function.result else { continue };
+    for ep in vs
+        .entry_points
+        .iter()
+        .filter(|e| e.stage == naga::ShaderStage::Vertex)
+    {
+        let Some(result) = &ep.function.result else {
+            continue;
+        };
         if let naga::TypeInner::Struct { members, .. } = &vs.types[result.ty].inner {
             for m in members {
                 if let (Some(name), Some(naga::Binding::Location { .. })) = (&m.name, &m.binding) {
@@ -1309,9 +1361,14 @@ pub fn varying_type_mismatch(vs: &naga::Module, fs: &naga::Module) -> Option<Str
             }
         }
     }
-    for ep in fs.entry_points.iter().filter(|e| e.stage == naga::ShaderStage::Fragment) {
+    for ep in fs
+        .entry_points
+        .iter()
+        .filter(|e| e.stage == naga::ShaderStage::Fragment)
+    {
         for arg in &ep.function.arguments {
-            let (Some(name), Some(naga::Binding::Location { .. })) = (&arg.name, &arg.binding) else {
+            let (Some(name), Some(naga::Binding::Location { .. })) = (&arg.name, &arg.binding)
+            else {
                 continue;
             };
             let inner = &fs.types[arg.ty].inner;
@@ -1340,7 +1397,9 @@ pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
         .iter()
         .filter(|e| e.stage == naga::ShaderStage::Vertex)
     {
-        let Some(result) = &ep.function.result else { continue };
+        let Some(result) = &ep.function.result else {
+            continue;
+        };
         if let naga::TypeInner::Struct { members, .. } = &vs.types[result.ty].inner {
             for m in members {
                 if let (Some(name), Some(naga::Binding::Location { location, .. })) =
@@ -1367,18 +1426,19 @@ pub fn align_varyings(vs: &naga::Module, fs: &mut naga::Module) {
             let Some(naga::Binding::Location { location, .. }) = &mut arg.binding else {
                 continue;
             };
-            let nth = arg.name.as_ref().map_or(0, |n| {
-                match seen.iter_mut().find(|(m, _)| m == n) {
-                    Some((_, c)) => {
-                        *c += 1;
-                        *c
-                    }
-                    None => {
-                        seen.push((n.clone(), 0));
-                        0
-                    }
-                }
-            });
+            let nth =
+                arg.name
+                    .as_ref()
+                    .map_or(0, |n| match seen.iter_mut().find(|(m, _)| m == n) {
+                        Some((_, c)) => {
+                            *c += 1;
+                            *c
+                        }
+                        None => {
+                            seen.push((n.clone(), 0));
+                            0
+                        }
+                    });
             let matched = arg
                 .name
                 .as_ref()
@@ -1559,7 +1619,11 @@ fn parse_plain_uniform(after_uniform: &str) -> Option<(String, String, String, &
     let (array, rest) = match leading_bracket_len(rest) {
         Some(n) => {
             let suffix = &rest[..n];
-            if !suffix[1..suffix.len() - 1].trim().bytes().all(|c| c.is_ascii_digit()) {
+            if !suffix[1..suffix.len() - 1]
+                .trim()
+                .bytes()
+                .all(|c| c.is_ascii_digit())
+            {
                 return None;
             }
             (suffix.trim().to_string(), rest[n..].trim_start())
@@ -1594,7 +1658,11 @@ fn inject_packed_uniform_bindings(source: &str, stage: ShaderStage) -> Option<St
         let after_uniform = &rest[at + "uniform".len()..];
         let (ty, name, array, tail) = parse_plain_uniform(after_uniform)?;
         if matches!(ty.as_str(), "sampler2D" | "samplerCube") {
-            let texture_type = if ty == "sampler2D" { "texture2D" } else { "textureCube" };
+            let texture_type = if ty == "sampler2D" {
+                "texture2D"
+            } else {
+                "textureCube"
+            };
             // One binding each for the texture and sampler halves, for the
             // whole array when it is one (see the unpacked path).
             let set = if array.is_empty() { "" } else { "set = 1, " };
@@ -1607,7 +1675,9 @@ fn inject_packed_uniform_bindings(source: &str, stage: ShaderStage) -> Option<St
         } else if ty == "mat2" {
             // naga refuses a two-row matrix in a std140 block, so a mat2 (or
             // an array of them) keeps a buffer of its own.
-            out.push_str(&format!("layout(binding = {next_binding}) uniform {ty} {name}{array};"));
+            out.push_str(&format!(
+                "layout(binding = {next_binding}) uniform {ty} {name}{array};"
+            ));
             next_binding += 1;
         } else {
             block_at.get_or_insert(out.len());
@@ -1708,7 +1778,11 @@ fn inject_separate_uniform_bindings(source: &str, stage: ShaderStage) -> String 
             // sampler uniform takes the `""` suffix, unchanged from before.
             let array_len = leading_bracket_len(after_name).unwrap_or(0);
             let array_suffix = &after_name[..array_len];
-            let set = if array_suffix.is_empty() { "" } else { "set = 1, " };
+            let set = if array_suffix.is_empty() {
+                ""
+            } else {
+                "set = 1, "
+            };
             out.push_str(&format!(
                 "layout({set}binding = {next_binding}) uniform {texture_type} {name}_tex{array_suffix};\n\
                  layout({set}binding = {}) uniform sampler {name}_samp{array_suffix}",
@@ -1806,8 +1880,7 @@ fn strip_es_version_directive(source: &str) -> String {
                 // `#version100` is not a directive; require a separator.
                 let sep = rest.starts_with(|c: char| c.is_whitespace());
                 let number = rest.trim_start();
-                let digits: String =
-                    number.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let digits: String = number.chars().take_while(|c| c.is_ascii_digit()).collect();
                 let tail = number[digits.len()..].trim();
                 // Bare `100` only: a profile suffix (`100 es`, and so on)
                 // is not something this tier claims to understand.
@@ -1898,7 +1971,10 @@ fn fill_missing_returns(module: &mut naga::Module) {
         let expressions = &mut function.expressions;
         let mut zero = None;
         for_each_statement_mut(&mut function.body, &mut |statement| {
-            if let naga::Statement::Return { value: value @ None } = statement {
+            if let naga::Statement::Return {
+                value: value @ None,
+            } = statement
+            {
                 let handle = *zero.get_or_insert_with(|| {
                     expressions.append(naga::Expression::ZeroValue(ty), naga::Span::UNDEFINED)
                 });
@@ -1923,7 +1999,9 @@ fn for_each_statement_mut(block: &mut naga::Block, f: &mut impl FnMut(&mut naga:
                     for_each_statement_mut(&mut case.body, f);
                 }
             }
-            naga::Statement::Loop { body, continuing, .. } => {
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
                 for_each_statement_mut(body, f);
                 for_each_statement_mut(continuing, f);
             }
@@ -2246,12 +2324,27 @@ fn add_builtin_constants(source: &str) -> String {
     };
     let consts: [(&str, u32); 8] = [
         ("gl_MaxVertexAttribs", 8),
-        ("gl_MaxVertexUniformVectors", LIMIT_MAX_VERTEX_UNIFORM_VECTORS),
+        (
+            "gl_MaxVertexUniformVectors",
+            LIMIT_MAX_VERTEX_UNIFORM_VECTORS,
+        ),
         ("gl_MaxVaryingVectors", LIMIT_MAX_VARYING_VECTORS),
-        ("gl_MaxVertexTextureImageUnits", LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE),
-        ("gl_MaxCombinedTextureImageUnits", LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE),
-        ("gl_MaxTextureImageUnits", LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE),
-        ("gl_MaxFragmentUniformVectors", LIMIT_MAX_FRAGMENT_UNIFORM_VECTORS),
+        (
+            "gl_MaxVertexTextureImageUnits",
+            LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE,
+        ),
+        (
+            "gl_MaxCombinedTextureImageUnits",
+            LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE,
+        ),
+        (
+            "gl_MaxTextureImageUnits",
+            LIMIT_MAX_TEXTURE_UNITS_PROGRAMMABLE,
+        ),
+        (
+            "gl_MaxFragmentUniformVectors",
+            LIMIT_MAX_FRAGMENT_UNIFORM_VECTORS,
+        ),
         ("gl_MaxDrawBuffers", 4),
     ];
     let mut head = String::new();
@@ -2263,7 +2356,10 @@ fn add_builtin_constants(source: &str) -> String {
     let mut out = source.to_string();
     if contains_word(&out, "gl_DepthRange") {
         for (field, comp) in [("near", "x"), ("far", "y"), ("diff", "z")] {
-            out = out.replace(&format!("gl_DepthRange.{field}"), &format!("c3d_depth_range.{comp}"));
+            out = out.replace(
+                &format!("gl_DepthRange.{field}"),
+                &format!("c3d_depth_range.{comp}"),
+            );
         }
         head.push_str(&format!(
             "layout(binding = {DEPTH_RANGE_BINDING}) uniform vec4 c3d_depth_range;\n"
@@ -2332,7 +2428,11 @@ fn rename_variables_hiding_struct_types(source: &str) -> String {
         out.push_str(&text[..at]);
         out.push_str(&renamed);
         out.push_str(&text[after_name..init_end]);
-        out.push_str(&replace_word_not_member(&text[init_end..scope_end], &name, &renamed));
+        out.push_str(&replace_word_not_member(
+            &text[init_end..scope_end],
+            &name,
+            &renamed,
+        ));
         out.push_str(&text[scope_end..]);
         text = out;
     }
@@ -2364,10 +2464,7 @@ fn replace_word_not_member(source: &str, from: &str, to: &str) -> String {
 /// The first declaration (local, or function parameter) of a variable named
 /// like a struct type: (name, byte offset of the declared name, end of its
 /// initializer, end of its scope).
-fn find_hiding_declaration(
-    text: &str,
-    names: &[String],
-) -> Option<(String, usize, usize, usize)> {
+fn find_hiding_declaration(text: &str, names: &[String]) -> Option<(String, usize, usize, usize)> {
     const NOT_A_TYPE: [&str; 12] = [
         "return", "else", "case", "default", "do", "discard", "break", "continue", "new", "goto",
         "typedef", "sizeof",
@@ -2538,11 +2635,7 @@ fn preprocess(source: &str) -> Result<String, String> {
         .es_profile(true)
         .definition(Define::object("GL_ES".into(), DefineObject::one(), true));
     for ext in SUPPORTED_EXTENSIONS {
-        builder = builder.definition(Define::object(
-            (*ext).into(),
-            DefineObject::one(),
-            true,
-        ));
+        builder = builder.definition(Define::object((*ext).into(), DefineObject::one(), true));
     }
     // A shader with no `#version` is version 100, so `__VERSION__` must say
     // so; the added line is dropped again from the output below.
@@ -2563,11 +2656,12 @@ fn preprocess(source: &str) -> Result<String, String> {
     // Checks glsl-lang-pp does not make: macro redefinitions, #if nesting and
     // trailing tokens, undefined identifiers in #if, #version not first.
     let mut macros: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let predefined: std::collections::HashSet<String> = ["GL_ES", "__VERSION__", "__LINE__", "__FILE__"]
-        .iter()
-        .map(|s| s.to_string())
-        .chain(SUPPORTED_EXTENSIONS.iter().map(|s| s.to_string()))
-        .collect();
+    let predefined: std::collections::HashSet<String> =
+        ["GL_ES", "__VERSION__", "__LINE__", "__FILE__"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain(SUPPORTED_EXTENSIONS.iter().map(|s| s.to_string()))
+            .collect();
     let mut depth: i32 = 0;
     let mut seen_else: Vec<bool> = Vec::new();
     // Per open #if group: has a branch been taken yet? An `#elif` is only
@@ -2609,7 +2703,10 @@ fn preprocess(source: &str) -> Result<String, String> {
                 out.extend(directive.to_string().chars().filter(|&c| c == '\n'));
                 let text = directive.to_string();
                 let body = text.trim().trim_start_matches('#').trim_start();
-                let word: String = body.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+                let word: String = body
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect();
                 let rest = body[word.len()..].trim();
                 match word.as_str() {
                     "if" | "ifdef" | "ifndef" => {
@@ -2649,7 +2746,10 @@ fn preprocess(source: &str) -> Result<String, String> {
                 if !masked {
                     match word.as_str() {
                         "define" | "undef" => {
-                            let name: String = rest.chars().take_while(|&c| c.is_ascii_alphanumeric() || c == '_').collect();
+                            let name: String = rest
+                                .chars()
+                                .take_while(|&c| c.is_ascii_alphanumeric() || c == '_')
+                                .collect();
                             if word == "undef" {
                                 macros.remove(&name);
                             } else if !name.is_empty() {
@@ -2661,22 +2761,36 @@ fn preprocess(source: &str) -> Result<String, String> {
                                 let clean = strip_comments(rest);
                                 let after_name = clean.trim_start()[name.len()..].to_string();
                                 let norm = if after_name.starts_with('(') {
-                                    let close = after_name.find(')').map_or(after_name.len(), |i| i + 1);
+                                    let close =
+                                        after_name.find(')').map_or(after_name.len(), |i| i + 1);
                                     let mut seen_params = std::collections::HashSet::new();
-                                    for p in after_name[1..close.saturating_sub(1).max(1)].split(',') {
+                                    for p in
+                                        after_name[1..close.saturating_sub(1).max(1)].split(',')
+                                    {
                                         let p = p.trim();
                                         if !p.is_empty() && !seen_params.insert(p.to_string()) {
-                                            errors.push(format!("'#define' : duplicate macro parameter '{p}'"));
+                                            errors.push(format!(
+                                                "'#define' : duplicate macro parameter '{p}'"
+                                            ));
                                         }
                                     }
-                                    let params: String = after_name[..close].split_whitespace().collect();
-                                    let body = after_name[close..].split_whitespace().collect::<Vec<_>>().join(" ");
+                                    let params: String =
+                                        after_name[..close].split_whitespace().collect();
+                                    let body = after_name[close..]
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
                                     format!("{name}{params} {body}")
                                 } else {
-                                    format!("{name} {}", after_name.split_whitespace().collect::<Vec<_>>().join(" "))
+                                    format!(
+                                        "{name} {}",
+                                        after_name.split_whitespace().collect::<Vec<_>>().join(" ")
+                                    )
                                 };
                                 if predefined.contains(&name) || name.starts_with("GL_") {
-                                    errors.push(format!("'#define' : predefined name '{name}' can't be redefined"));
+                                    errors.push(format!(
+                                        "'#define' : predefined name '{name}' can't be redefined"
+                                    ));
                                 } else if let Some(old) = macros.get(&name) {
                                     if *old != norm {
                                         errors.push(format!("'#define' : redefinition of '{name}' with a different definition"));
@@ -2721,7 +2835,10 @@ fn preprocess(source: &str) -> Result<String, String> {
                             }
                         }
                         "extension" if seen_tokens => {
-                            errors.push("'#extension' must come before any non-preprocessor token".to_string());
+                            errors.push(
+                                "'#extension' must come before any non-preprocessor token"
+                                    .to_string(),
+                            );
                         }
                         "version" if seen_anything => {
                             errors.push("'#version' must be the first statement".to_string());
@@ -2748,7 +2865,10 @@ fn preprocess(source: &str) -> Result<String, String> {
                     }
                 }
             }
-            Ok(Event::Error { error, masked: false }) => {
+            Ok(Event::Error {
+                error,
+                masked: false,
+            }) => {
                 let msg = error.to_string();
                 if !msg.contains("warning") && !msg.contains("'#pragma'") {
                     errors.push(msg);
@@ -2968,7 +3088,9 @@ fn eval_if(
                     if paren && !self.eat(")") {
                         return Err("expected ')' after defined".into());
                     }
-                    Ok(i64::from(self.macros.contains_key(&name) || self.predefined.contains(&name)))
+                    Ok(i64::from(
+                        self.macros.contains_key(&name) || self.predefined.contains(&name),
+                    ))
                 }
                 "" => Err("incomplete expression".into()),
                 n if n.as_bytes()[0].is_ascii_digit() => {
@@ -2985,7 +3107,10 @@ fn eval_if(
                     if let Some(def) = self.macros.get(n) {
                         // The stored form is "NAME body" for an object-like macro.
                         let body = def.strip_prefix(n).unwrap_or("").trim();
-                        if body.starts_with('(') && def.contains(") ") && !def.starts_with(&format!("{n} ")) {
+                        if body.starts_with('(')
+                            && def.contains(") ")
+                            && !def.starts_with(&format!("{n} "))
+                        {
                             return Ok(0); // function-like: not expanded here
                         }
                         // Splice the body's tokens in, as C does: a body need
@@ -3318,7 +3443,10 @@ fn expand_sampler_struct_params(
     // `p` or `p[N]`: the parameter's name and array length.
     let split_name = |p: &str| -> (String, Option<usize>) {
         match p.split_once('[') {
-            Some((n, rest)) => (n.trim().to_string(), rest.trim_end_matches(']').trim().parse().ok()),
+            Some((n, rest)) => (
+                n.trim().to_string(),
+                rest.trim_end_matches(']').trim().parse().ok(),
+            ),
             None => (p.to_string(), None),
         }
     };
@@ -3330,7 +3458,10 @@ fn expand_sampler_struct_params(
         for k in 0..len.unwrap_or(1) {
             for (mty, mname) in &members {
                 let (access, leaf) = match len {
-                    Some(_) => (format!("{name}[{k}].{mname}"), format!("c3d_s__{name}__ix{k}__{mname}")),
+                    Some(_) => (
+                        format!("{name}[{k}].{mname}"),
+                        format!("c3d_s__{name}__ix{k}__{mname}"),
+                    ),
                     None => (format!("{name}.{mname}"), format!("c3d_s__{name}__{mname}")),
                 };
                 v.push((mty.clone(), access, leaf));
@@ -3362,7 +3493,9 @@ fn expand_sampler_struct_params(
                     let mut extra = String::new();
                     for (idx, (s, e)) in split_top_level(list).into_iter().enumerate() {
                         let words: Vec<&str> = list[s..e].split_whitespace().collect();
-                        let [.., ty, pname] = words.as_slice() else { continue };
+                        let [.., ty, pname] = words.as_slice() else {
+                            continue;
+                        };
                         let (pname, plen) = split_name(pname);
                         let leaves = leaves_of(ty, &pname, plen);
                         if leaves.is_empty() {
@@ -3402,7 +3535,9 @@ fn expand_sampler_struct_params(
                             let mut body = source[close..body_end].to_string();
                             for (s, e) in split_top_level(list) {
                                 let words: Vec<&str> = list[s..e].split_whitespace().collect();
-                                let [.., ty, pname] = words.as_slice() else { continue };
+                                let [.., ty, pname] = words.as_slice() else {
+                                    continue;
+                                };
                                 let (pname, plen) = split_name(pname);
                                 for (_, access, leaf) in leaves_of(ty, &pname, plen) {
                                     body = replace_access_path(&body, &access, &leaf);
@@ -3442,7 +3577,9 @@ fn expand_sampler_struct_params(
             let args = split_top_level(list);
             let mut extra = String::new();
             for (idx, ty, plen) in structs {
-                let Some(&(s, e)) = args.get(*idx) else { continue };
+                let Some(&(s, e)) = args.get(*idx) else {
+                    continue;
+                };
                 let arg = list[s..e].trim();
                 if arg.is_empty() || !arg.bytes().all(is_ident_char) {
                     continue;
@@ -3470,7 +3607,9 @@ fn strip_struct_sampler_members(source: &str) -> String {
     while let Some(at) = find_word(rest, "struct") {
         let after = &rest[at + "struct".len()..];
         let Some(open) = after.find('{') else { break };
-        let Some(close) = after[open..].find('}').map(|c| open + c) else { break };
+        let Some(close) = after[open..].find('}').map(|c| open + c) else {
+            break;
+        };
         out.push_str(&rest[..at + "struct".len()]);
         out.push_str(&after[..open + 1]);
         let kept: Vec<&str> = after[open + 1..close]
@@ -3478,7 +3617,8 @@ fn strip_struct_sampler_members(source: &str) -> String {
             .filter(|d| !d.trim().is_empty())
             .filter(|d| {
                 !matches!(
-                    d.split_whitespace().find(|t| !matches!(*t, "lowp" | "mediump" | "highp")),
+                    d.split_whitespace()
+                        .find(|t| !matches!(*t, "lowp" | "mediump" | "highp")),
                     Some("sampler2D" | "samplerCube" | "mat2")
                 )
             })
@@ -3529,7 +3669,11 @@ fn flatten_struct_uniforms(source: &str) -> String {
             .strip_prefix('[')
             .and_then(|r| r.split_once(']'))
             .and_then(|(n, after)| {
-                after.trim_start().starts_with(';').then(|| n.trim().parse().ok()).flatten()
+                after
+                    .trim_start()
+                    .starts_with(';')
+                    .then(|| n.trim().parse().ok())
+                    .flatten()
             });
         let plain = tail.starts_with(';');
         if defs.contains_key(ty) && !var.is_empty() && (plain || array_len.is_some()) {
@@ -3545,7 +3689,10 @@ fn flatten_struct_uniforms(source: &str) -> String {
                 let mut leaves = Vec::new();
                 struct_leaves(&defs, ty, "", &mut leaves);
                 for (lty, path, len) in &leaves {
-                    let mangled = path.replace('.', "__").replace('[', "__ix").replace(']', "");
+                    let mangled = path
+                        .replace('.', "__")
+                        .replace('[', "__ix")
+                        .replace(']', "");
                     let leaf = format!("c3d_s__{mangled_var}__{mangled}");
                     // A sampler cannot live in the private struct copy, so
                     // it stays a free sampler uniform and uses of
@@ -3564,7 +3711,9 @@ fn flatten_struct_uniforms(source: &str) -> String {
                         Some(n) => {
                             out.push_str(&format!("uniform {lty} {leaf}[{n}];\n"));
                             for e in 0..*n {
-                                inits.push_str(&format!("    {access}.{path}[{e}] = {leaf}[{e}];\n"));
+                                inits.push_str(&format!(
+                                    "    {access}.{path}[{e}] = {leaf}[{e}];\n"
+                                ));
                             }
                         }
                         None => {
@@ -3699,8 +3848,14 @@ fn check_es100_rules(source: &str, stage: ShaderStage) -> Option<String> {
             while matches!(ty, "lowp" | "mediump" | "highp" | "invariant") {
                 ty = toks.next().unwrap_or("");
             }
-            let ty = ty.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
-            if matches!(ty, "bool" | "bvec2" | "bvec3" | "bvec4" | "int" | "ivec2" | "ivec3" | "ivec4") {
+            let ty = ty
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            if matches!(
+                ty,
+                "bool" | "bvec2" | "bvec3" | "bvec4" | "int" | "ivec2" | "ivec3" | "ivec4"
+            ) {
                 return Some(format!(
                     "ERROR: a {qual} may not have type '{ty}' in GLSL ES 1.00"
                 ));
@@ -3711,9 +3866,7 @@ fn check_es100_rules(source: &str, stage: ShaderStage) -> Option<String> {
         return Some("ERROR: 'attribute' is not allowed in a fragment shader".to_string());
     }
     if contains_word(&code, "gl_FragColor") && contains_word(&code, "gl_FragData") {
-        return Some(
-            "ERROR: a shader may not use both gl_FragColor and gl_FragData".to_string(),
-        );
+        return Some("ERROR: a shader may not use both gl_FragColor and gl_FragData".to_string());
     }
     None
 }
@@ -3744,8 +3897,16 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
                 .map(|p| format!("(({l}){p} == ({r}){p})"))
                 .collect::<Vec<_>>()
                 .join(" && ");
-            let body = if body.is_empty() { "true".to_string() } else { body };
-            let text = if e.negate { format!("!({body})") } else { format!("({body})") };
+            let body = if body.is_empty() {
+                "true".to_string()
+            } else {
+                body
+            };
+            let text = if e.negate {
+                format!("!({body})")
+            } else {
+                format!("({body})")
+            };
             (e.left.0, e.right.1, text)
         })
         .collect();
@@ -3768,7 +3929,11 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
         }
     }
     for (n, d) in rewrites.do_whiles.iter().enumerate() {
-        if d.stmt.1 <= source.len() && d.stmt.0 < d.body.0 && d.body.1 <= d.cond.0 && d.cond.1 <= d.stmt.1 {
+        if d.stmt.1 <= source.len()
+            && d.stmt.0 < d.body.0
+            && d.body.1 <= d.cond.0
+            && d.cond.1 <= d.stmt.1
+        {
             let flag = format!("_c3d_dw{n}");
             let cond = &source[d.cond.0..d.cond.1];
             edits.push((
@@ -3803,14 +3968,19 @@ fn apply_source_rewrites(source: &str, rewrites: &super::glsl_check::Rewrites) -
                 Some(len) => {
                     let i = format!("_c3d_ai{n}");
                     let copy = |dst: &str, src: &str| {
-                        format!("for (int {i} = 0; {i} < {len}; {i}++) {{ {dst}[{i}] = {src}[{i}]; }} ")
+                        format!(
+                            "for (int {i} = 0; {i} < {len}; {i}++) {{ {dst}[{i}] = {src}[{i}]; }} "
+                        )
                     };
                     (
                         format!("{} {t}[{len}]; {}", a.ty, copy(&t, &a.name)),
                         format!(" {}", copy(&a.name, &t)),
                     )
                 }
-                None => (format!("{} {t} = {}; ", a.ty, a.name), format!(" {} = {t};", a.name)),
+                None => (
+                    format!("{} {t} = {}; ", a.ty, a.name),
+                    format!(" {} = {t};", a.name),
+                ),
             };
             edits.push((a.arg.0, a.arg.1, t));
             edits.push((a.stmt.0, a.stmt.0, before));
@@ -3899,12 +4069,18 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
             .name("c3d-glsl-compile".into())
             .stack_size(COMPILE_STACK_BYTES)
             .spawn_scoped(scope, || {
-                compile_cube_unbounded(source, stage, cube_as_array, THREAD_MAX_NESTING, THREAD_MAX_OPERATORS)
+                compile_cube_unbounded(
+                    source,
+                    stage,
+                    cube_as_array,
+                    THREAD_MAX_NESTING,
+                    THREAD_MAX_OPERATORS,
+                )
             });
         match spawned {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|_| CompileResult::Err("the shader compiler failed internally".into())),
+            Ok(handle) => handle.join().unwrap_or_else(|_| {
+                CompileResult::Err("the shader compiler failed internally".into())
+            }),
             Err(e) => {
                 // Without the big stack the size cap no longer bounds the
                 // recursion: accept only small, shallow shaders rather than
@@ -3965,7 +4141,10 @@ fn array_len_literal(after_bracket: &str) -> Option<u64> {
     for factor in inside.split('*') {
         let factor = factor.trim().trim_matches(|c| c == '(' || c == ')').trim();
         let factor = factor.trim_end_matches(['u', 'U']);
-        let value = match factor.strip_prefix("0x").or_else(|| factor.strip_prefix("0X")) {
+        let value = match factor
+            .strip_prefix("0x")
+            .or_else(|| factor.strip_prefix("0X"))
+        {
             Some(hex) => u64::from_str_radix(hex, 16).ok().or(Some(u64::MAX))?,
             None if !factor.is_empty() && factor.bytes().all(|b| b.is_ascii_digit()) => {
                 factor.parse::<u64>().unwrap_or(u64::MAX)
@@ -3983,7 +4162,12 @@ fn complexity_exceeded(source: &str, max_operators: usize) -> Option<String> {
 
     let operators = source
         .chars()
-        .filter(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '=' | '!' | '?'))
+        .filter(|c| {
+            matches!(
+                c,
+                '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '=' | '!' | '?'
+            )
+        })
         .count();
     if operators > max_operators {
         return Some(format!("shader has more than {max_operators} operators"));
@@ -4003,7 +4187,9 @@ fn complexity_exceeded(source: &str, max_operators: usize) -> Option<String> {
     const MAX_ARRAY_LEN: u64 = 65_536;
     for part in source.split('[').skip(1) {
         if array_len_literal(part).is_some_and(|n| n > MAX_ARRAY_LEN) {
-            return Some(format!("an array is declared with more than {MAX_ARRAY_LEN} elements"));
+            return Some(format!(
+                "an array is declared with more than {MAX_ARRAY_LEN} elements"
+            ));
         }
     }
 
@@ -4016,7 +4202,9 @@ fn complexity_exceeded(source: &str, max_operators: usize) -> Option<String> {
         let after = &rest[at + "struct".len()..];
         // `struct S s;` (a use) ends at `;` before any `{`: not a definition,
         // and the next definition must not be mistaken for its body.
-        let Some(stop) = after.find(['{', ';']) else { break };
+        let Some(stop) = after.find(['{', ';']) else {
+            break;
+        };
         if after.as_bytes()[stop] == b';' {
             rest = &after[stop + 1..];
             continue;
@@ -4029,7 +4217,9 @@ fn complexity_exceeded(source: &str, max_operators: usize) -> Option<String> {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        let Some(close) = after[open..].find('}') else { break };
+        let Some(close) = after[open..].find('}') else {
+            break;
+        };
         rest = &after[open + close + 1..];
         let body = &after[open + 1..open + close];
         let members = body
@@ -4216,7 +4406,14 @@ pub fn apply_clip_control_remap(module: &mut naga::Module, zero_to_one: bool, re
     let types = &module.types;
     let vec4_ty = module.global_variables[gl_position_global].ty;
     for ep in module.entry_points.iter_mut() {
-        remap_gl_position_z(types, &mut ep.function, gl_position_global, vec4_ty, !zero_to_one, reverse);
+        remap_gl_position_z(
+            types,
+            &mut ep.function,
+            gl_position_global,
+            vec4_ty,
+            !zero_to_one,
+            reverse,
+        );
     }
 }
 
@@ -4279,32 +4476,53 @@ fn remap_gl_position_z(
     }
     let mut new_components = components.clone();
 
-    let half = func
-        .expressions
-        .append(naga::Expression::Literal(naga::Literal::F32(0.5)), naga::Span::UNDEFINED);
+    let half = func.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(0.5)),
+        naga::Span::UNDEFINED,
+    );
     let x = func.expressions.append(
-        naga::Expression::AccessIndex { base: orig_handle, index: 0 },
+        naga::Expression::AccessIndex {
+            base: orig_handle,
+            index: 0,
+        },
         naga::Span::UNDEFINED,
     );
     let y = func.expressions.append(
-        naga::Expression::AccessIndex { base: orig_handle, index: 1 },
+        naga::Expression::AccessIndex {
+            base: orig_handle,
+            index: 1,
+        },
         naga::Span::UNDEFINED,
     );
     let z_old = func.expressions.append(
-        naga::Expression::AccessIndex { base: orig_handle, index: 2 },
+        naga::Expression::AccessIndex {
+            base: orig_handle,
+            index: 2,
+        },
         naga::Span::UNDEFINED,
     );
     let w = func.expressions.append(
-        naga::Expression::AccessIndex { base: orig_handle, index: 3 },
+        naga::Expression::AccessIndex {
+            base: orig_handle,
+            index: 3,
+        },
         naga::Span::UNDEFINED,
     );
     let mapped_z = if halve {
         let sum = func.expressions.append(
-            naga::Expression::Binary { op: naga::BinaryOperator::Add, left: z_old, right: w },
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::Add,
+                left: z_old,
+                right: w,
+            },
             naga::Span::UNDEFINED,
         );
         func.expressions.append(
-            naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: sum, right: half },
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::Multiply,
+                left: sum,
+                right: half,
+            },
             naga::Span::UNDEFINED,
         )
     } else {
@@ -4312,19 +4530,29 @@ fn remap_gl_position_z(
     };
     let new_z = if reverse {
         func.expressions.append(
-            naga::Expression::Binary { op: naga::BinaryOperator::Subtract, left: w, right: mapped_z },
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::Subtract,
+                left: w,
+                right: mapped_z,
+            },
             naga::Span::UNDEFINED,
         )
     } else {
         mapped_z
     };
     let new_vec = func.expressions.append(
-        naga::Expression::Compose { ty: vec4_ty, components: vec![x, y, new_z, w] },
+        naga::Expression::Compose {
+            ty: vec4_ty,
+            components: vec![x, y, new_z, w],
+        },
         naga::Span::UNDEFINED,
     );
     new_components[pos_member_idx] = new_vec;
     let new_ret = func.expressions.append(
-        naga::Expression::Compose { ty: result_ty, components: new_components },
+        naga::Expression::Compose {
+            ty: result_ty,
+            components: new_components,
+        },
         naga::Span::UNDEFINED,
     );
 
@@ -4374,7 +4602,10 @@ pub fn apply_fragment_color_scale(module: &mut naga::Module, scale: [f32; 3]) {
     let Some(ret_handle) = find_return_value(&func.body) else {
         return;
     };
-    let naga::Expression::Compose { ty: compose_ty, components } = &func.expressions[ret_handle]
+    let naga::Expression::Compose {
+        ty: compose_ty,
+        components,
+    } = &func.expressions[ret_handle]
     else {
         return;
     };
@@ -4385,7 +4616,9 @@ pub fn apply_fragment_color_scale(module: &mut naga::Module, scale: [f32; 3]) {
     let mut new_components = components.clone();
     let mut first_new = None;
     for (idx, vec_ty) in colour_members {
-        let Some(&orig) = components.get(idx) else { continue };
+        let Some(&orig) = components.get(idx) else {
+            continue;
+        };
         if !matches!(
             types[vec_ty].inner,
             naga::TypeInner::Vector { size: naga::VectorSize::Quad, scalar }
@@ -4396,7 +4629,10 @@ pub fn apply_fragment_color_scale(module: &mut naga::Module, scale: [f32; 3]) {
         let mut lanes = Vec::with_capacity(4);
         for lane in 0..4u32 {
             let c = func.expressions.append(
-                naga::Expression::AccessIndex { base: orig, index: lane },
+                naga::Expression::AccessIndex {
+                    base: orig,
+                    index: lane,
+                },
                 naga::Span::UNDEFINED,
             );
             first_new.get_or_insert(c);
@@ -4418,13 +4654,19 @@ pub fn apply_fragment_color_scale(module: &mut naga::Module, scale: [f32; 3]) {
             ));
         }
         new_components[idx] = func.expressions.append(
-            naga::Expression::Compose { ty: vec_ty, components: lanes },
+            naga::Expression::Compose {
+                ty: vec_ty,
+                components: lanes,
+            },
             naga::Span::UNDEFINED,
         );
     }
     let Some(first) = first_new else { return };
     let new_ret = func.expressions.append(
-        naga::Expression::Compose { ty: result_ty, components: new_components },
+        naga::Expression::Compose {
+            ty: result_ty,
+            components: new_components,
+        },
         naga::Span::UNDEFINED,
     );
     // Literals are always in scope; an `Emit` over them is rejected, so
@@ -4432,9 +4674,7 @@ pub fn apply_fragment_color_scale(module: &mut naga::Module, scale: [f32; 3]) {
     let emit_handles: Vec<naga::Handle<naga::Expression>> = func
         .expressions
         .iter()
-        .filter(|(h, e)| {
-            h.index() >= first.index() && !matches!(e, naga::Expression::Literal(_))
-        })
+        .filter(|(h, e)| h.index() >= first.index() && !matches!(e, naga::Expression::Literal(_)))
         .map(|(h, _)| h)
         .collect();
     let mut emits = Vec::new();
@@ -4446,7 +4686,9 @@ pub fn apply_fragment_color_scale(module: &mut naga::Module, scale: [f32; 3]) {
             i += 1;
             end = emit_handles[i];
         }
-        emits.push(naga::Statement::Emit(naga::Range::new_from_bounds(start, end)));
+        emits.push(naga::Statement::Emit(naga::Range::new_from_bounds(
+            start, end,
+        )));
         i += 1;
     }
     replace_return_value_with(&mut func.body, ret_handle, new_ret, emits);
@@ -4485,7 +4727,9 @@ fn replace_return_value_with(
                     }
                 }
             }
-            naga::Statement::Loop { body, continuing, .. } => {
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
                 if replace_return_value_with(body, old, new, before.clone())
                     || replace_return_value_with(continuing, old, new, before.clone())
                 {
@@ -4540,9 +4784,10 @@ fn find_return_value(block: &naga::Block) -> Option<naga::Handle<naga::Expressio
                     }
                 }
             }
-            naga::Statement::Loop { body, continuing, .. } => {
-                if let Some(h) = find_return_value(body).or_else(|| find_return_value(continuing))
-                {
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                if let Some(h) = find_return_value(body).or_else(|| find_return_value(continuing)) {
                     return Some(h);
                 }
             }
@@ -4588,7 +4833,9 @@ fn replace_return_value(
                     }
                 }
             }
-            naga::Statement::Loop { body, continuing, .. } => {
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
                 if replace_return_value(body, old, new, emit.clone())
                     || replace_return_value(continuing, old, new, emit.clone())
                 {
@@ -4676,18 +4923,17 @@ pub fn apply_lod_bias(module: &mut naga::Module, bias_by_binding: &[(u32, f32)])
     // `sampler2D`/`samplerCube` split -- `fragment_binding` is always
     // the texture half, glsl.rs's "tex"/"samp" naming) this bias could
     // possibly apply to, keyed by its own `GlobalVariable` handle.
-    let bias_by_global: std::collections::HashMap<naga::Handle<naga::GlobalVariable>, f32> =
-        module
-            .global_variables
-            .iter()
-            .filter_map(|(handle, gv)| {
-                let binding = gv.binding.as_ref()?;
-                bias_by_binding
-                    .iter()
-                    .find(|&&(b, bias)| b == binding.binding && bias != 0.0)
-                    .map(|&(_, bias)| (handle, bias))
-            })
-            .collect();
+    let bias_by_global: std::collections::HashMap<naga::Handle<naga::GlobalVariable>, f32> = module
+        .global_variables
+        .iter()
+        .filter_map(|(handle, gv)| {
+            let binding = gv.binding.as_ref()?;
+            bias_by_binding
+                .iter()
+                .find(|&&(b, bias)| b == binding.binding && bias != 0.0)
+                .map(|&(_, bias)| (handle, bias))
+        })
+        .collect();
     if bias_by_global.is_empty() {
         return;
     }
@@ -5069,7 +5315,11 @@ mod tests {
         ] {
             assert!(out.contains(leaf), "{leaf} in {out}");
         }
-        assert!(matches!(compile(src, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(src, ShaderStage::Fragment));
+        assert!(
+            matches!(compile(src, ShaderStage::Fragment), CompileResult::Ok(_)),
+            "{:?}",
+            compile(src, ShaderStage::Fragment)
+        );
     }
 
     #[test]
@@ -5083,7 +5333,13 @@ mod tests {
 
     #[test]
     fn geometric_built_ins_accept_scalar_floats() {
-        for call in ["dot(a, b)", "normalize(a)", "faceforward(a, b, c)", "reflect(a, b)", "refract(a, b, 0.5)"] {
+        for call in [
+            "dot(a, b)",
+            "normalize(a)",
+            "faceforward(a, b, c)",
+            "reflect(a, b)",
+            "refract(a, b, 0.5)",
+        ] {
             let src = format!(
                 "precision mediump float;\nuniform float a;\nuniform float b;\nuniform float c;\n\
                  void main() {{ gl_FragColor = vec4({call}, 0.0, 0.0, 1.0); }}\n"
@@ -5096,7 +5352,10 @@ mod tests {
     fn lowered(src: &str, stage: ShaderStage) -> String {
         use glsl_lang::ast::TranslationUnit;
         use glsl_lang::parse::{DefaultParse, ParseOptions};
-        let options = ParseOptions { default_version: 100, ..Default::default() };
+        let options = ParseOptions {
+            default_version: 100,
+            ..Default::default()
+        };
         let (tu, _, _) = TranslationUnit::parse_with_options(src, &options).unwrap();
         let (error, rewrites) = super::super::glsl_check::check_with_rewrites(&tu, stage);
         assert_eq!(error, None);
@@ -5124,7 +5383,10 @@ mod tests {
                    void main() { bool b = (f(), u == se && f()); gl_FragColor = vec4(b ? 1.0 : 0.0); }\n";
         let out = lowered(src, ShaderStage::Fragment);
         assert!(out.contains("if (_c3d_sc0) { _c3d_sc0 = f(); }"), "{out}");
-        assert!(out.contains("bool b = (_c3d_sc0)") || out.contains("bool b = _c3d_sc0"), "{out}");
+        assert!(
+            out.contains("bool b = (_c3d_sc0)") || out.contains("bool b = _c3d_sc0"),
+            "{out}"
+        );
         let hoist = out.find("f(); bool _c3d_sc0 = u == se;").expect(&out);
         assert!(hoist < out.find("bool b").unwrap(), "{out}");
     }
@@ -5172,24 +5434,39 @@ mod tests {
         let src = "precision mediump float;\nattribute highp vec4 p;\nattribute float in0;\nvarying float out0;\n\
                    float func(float f) { if (f > 0.0) return -f; }\n\
                    void main() { out0 = func(in0); gl_Position = p; }\n";
-        let CompileResult::Ok(module) = compile(src, ShaderStage::Vertex) else { panic!("compile") };
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .expect("a missing return must not leave an invalid function");
+        let CompileResult::Ok(module) = compile(src, ShaderStage::Vertex) else {
+            panic!("compile")
+        };
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("a missing return must not leave an invalid function");
     }
 
     #[test]
     fn varyings_of_the_same_name_must_have_the_same_type() {
-        let vs = |ty: &str| format!("attribute highp vec4 p;\nvarying mediump {ty} v;\nvoid main() {{ gl_Position = p; v = {ty}(1.0); }}\n");
+        let vs = |ty: &str| {
+            format!("attribute highp vec4 p;\nvarying mediump {ty} v;\nvoid main() {{ gl_Position = p; v = {ty}(1.0); }}\n")
+        };
         let fs = |ty: &str| {
-            let read = if ty == "float" { "vec4(v)" } else { "vec4(v, v)" };
+            let read = if ty == "float" {
+                "vec4(v)"
+            } else {
+                "vec4(v, v)"
+            };
             format!("varying mediump {ty} v;\nvoid main() {{ gl_FragColor = {read}; }}\n")
         };
         let m = |src: String, stage| match compile(&src, stage) {
             CompileResult::Ok(m) => m,
             CompileResult::Err(e) => panic!("{e}"),
         };
-        let (v1, f1, f2) = (m(vs("float"), ShaderStage::Vertex), m(fs("float"), ShaderStage::Fragment), m(fs("vec2"), ShaderStage::Fragment));
+        let (v1, f1, f2) = (
+            m(vs("float"), ShaderStage::Vertex),
+            m(fs("float"), ShaderStage::Fragment),
+            m(fs("vec2"), ShaderStage::Fragment),
+        );
         assert_eq!(varying_type_mismatch(&v1, &f1), None);
         assert!(varying_type_mismatch(&v1, &f2).is_some());
     }
@@ -5215,7 +5492,10 @@ mod tests {
             );
         }
         let ok = "varying mediump vec2 v;\nattribute vec4 a;\nvoid main() { v = a.xy; gl_Position = a; }";
-        assert!(matches!(compile(ok, ShaderStage::Vertex), CompileResult::Ok(_)));
+        assert!(matches!(
+            compile(ok, ShaderStage::Vertex),
+            CompileResult::Ok(_)
+        ));
     }
 
     /// The `gl_Max*` constants equal what the device's registers report.
@@ -5233,17 +5513,33 @@ mod tests {
     #[test]
     fn invariant_varyings_const_in_params_matrixcompmult_and_comment_tricks_compile() {
         let vs = "attribute vec4 p;\ninvariant varying float x0;\nvoid main() {\n/**/\nx0 = 1.0;\n/*/\nx0 = 0.0;\n/**/\ngl_Position = p; }\n";
-        assert!(matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)), "{:?}", compile(vs, ShaderStage::Vertex));
+        assert!(
+            matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)),
+            "{:?}",
+            compile(vs, ShaderStage::Vertex)
+        );
         let fs = "precision mediump float;\nvarying lowp float x0;\nuniform mat2 m;\nfloat f(const in float a) { return a + 1.0; }\nvoid main() { mat2 r = matrixCompMult(m, m); gl_FragColor = vec4(f(x0), r[0][0], 0.0, 1.0); }\n";
-        assert!(matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(fs, ShaderStage::Fragment));
+        assert!(
+            matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)),
+            "{:?}",
+            compile(fs, ShaderStage::Fragment)
+        );
     }
 
     #[test]
     fn the_full_preprocessor_handles_defines_in_functions_and_operator_macro_arguments() {
         let vs = "attribute vec4 p;\nvarying float o;\nvoid main() {\n#define VAL 4\no = 0.0;\n#if VAL >= 4\no = 1.0;\n#endif\ngl_Position = p; }\n";
-        assert!(matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)), "{:?}", compile(vs, ShaderStage::Vertex));
+        assert!(
+            matches!(compile(vs, ShaderStage::Vertex), CompileResult::Ok(_)),
+            "{:?}",
+            compile(vs, ShaderStage::Vertex)
+        );
         let fs = "precision mediump float;\n#define FOO(a, b) (1 a 9) b 2\nvoid main() { float x = float(FOO(+, *)); gl_FragColor = vec4(x / 30.0); }\n";
-        assert!(matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(fs, ShaderStage::Fragment));
+        assert!(
+            matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)),
+            "{:?}",
+            compile(fs, ShaderStage::Fragment)
+        );
     }
 
     #[test]
@@ -5304,14 +5600,21 @@ mod tests {
 
     #[test]
     fn a_malformed_defined_does_not_panic() {
-        for bad in ["#if defined\n#endif\n", "#if defined(\n#endif\n", "#if defined 3\n#endif\n", "#if\n#endif\n"] {
+        for bad in [
+            "#if defined\n#endif\n",
+            "#if defined(\n#endif\n",
+            "#if defined 3\n#endif\n",
+            "#if\n#endif\n",
+        ] {
             assert!(preprocess(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
     fn no_short_if_expression_panics_the_preprocessor() {
-        let toks = ["defined", "(", ")", "1", "X", "!", "&&", "||", "+", "?", ":", "0x", "-", "~", "/", "0"];
+        let toks = [
+            "defined", "(", ")", "1", "X", "!", "&&", "||", "+", "?", ":", "0x", "-", "~", "/", "0",
+        ];
         for a in toks {
             for b in toks {
                 for c in toks {
@@ -5330,16 +5633,28 @@ mod tests {
                    uniform S many[2];\n\
                    void main() { gl_FragColor = one.v + many[1].v + vec4(one.a[1] + many[0].a[0]); }\n";
         let out = rewrite_to_core_profile(src, ShaderStage::Fragment);
-        for leaf in ["c3d_s__one__a", "c3d_s__one__v", "c3d_s__many__ix0__a", "c3d_s__many__ix1__v"] {
+        for leaf in [
+            "c3d_s__one__a",
+            "c3d_s__one__v",
+            "c3d_s__many__ix0__a",
+            "c3d_s__many__ix1__v",
+        ] {
             assert!(out.contains(leaf), "{leaf} in {out}");
         }
-        assert!(matches!(compile(src, ShaderStage::Fragment), CompileResult::Ok(_)), "{:?}", compile(src, ShaderStage::Fragment));
+        assert!(
+            matches!(compile(src, ShaderStage::Fragment), CompileResult::Ok(_)),
+            "{:?}",
+            compile(src, ShaderStage::Fragment)
+        );
     }
 
     #[test]
     fn es100_reserved_operators_and_stage_rules_are_rejected() {
         let ok = "precision mediump float;\nvoid main() { bool b = true && false || true ^^ false; gl_FragColor = vec4(1.0); } // % & | << >>\n";
-        assert!(matches!(compile(ok, ShaderStage::Fragment), CompileResult::Ok(_)));
+        assert!(matches!(
+            compile(ok, ShaderStage::Fragment),
+            CompileResult::Ok(_)
+        ));
         for bad in [
             "void main() { int i = 5 % 2; gl_FragColor = vec4(1.0); }",
             "void main() { int i = 1 << 2; gl_FragColor = vec4(1.0); }",
@@ -5359,10 +5674,7 @@ mod tests {
     fn texture_calls_get_a_vflip_wrapped_coordinate() {
         let src = "precision mediump float;\nuniform sampler2D tex;\nvarying vec2 uv;\nvoid main() { gl_FragColor = texture2D(tex, uv * 2.0); }\n";
         let out = rewrite_to_core_profile(src, ShaderStage::Fragment);
-        assert!(
-            out.contains("c3d_vf(uv * 2.0, c3d_vflip[0][0])"),
-            "{out}"
-        );
+        assert!(out.contains("c3d_vf(uv * 2.0, c3d_vflip[0][0])"), "{out}");
     }
 
     #[test]
@@ -5408,7 +5720,10 @@ mod tests {
         for (src, stage) in [(frag, ShaderStage::Fragment), (vert, ShaderStage::Vertex)] {
             let result = compile_cube(src, stage, true);
             let CompileResult::Ok(module) = result else {
-                panic!("{result:?}\n{}", rewrite_to_core_profile_cube(src, stage, true))
+                panic!(
+                    "{result:?}\n{}",
+                    rewrite_to_core_profile_cube(src, stage, true)
+                )
             };
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
@@ -5420,7 +5735,11 @@ mod tests {
                 gv.name.as_deref() == Some("cube_tex")
                     && matches!(
                         module.types[gv.ty].inner,
-                        naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. }
+                        naga::TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: true,
+                            ..
+                        }
                     )
             });
             assert!(arrayed, "cube_tex must be a 2D-array image");
@@ -5437,14 +5756,20 @@ mod tests {
         for cube_as_array in [false, true] {
             let result = compile_cube(frag, ShaderStage::Fragment, cube_as_array);
             let CompileResult::Ok(mut module) = result else {
-                panic!("{result:?}\n{}", rewrite_to_core_profile_cube(frag, ShaderStage::Fragment, cube_as_array))
+                panic!(
+                    "{result:?}\n{}",
+                    rewrite_to_core_profile_cube(frag, ShaderStage::Fragment, cube_as_array)
+                )
             };
             apply_lod_threshold(&mut module, &[]);
             let leftover = module.functions.iter().map(|(_, f)| &f.expressions)
                 .chain(module.entry_points.iter().map(|e| &e.function.expressions))
                 .flat_map(|a| a.iter())
                 .any(|(_, e)| matches!(e, naga::Expression::Literal(naga::Literal::F32(v)) if *v >= LOD_THRESHOLD_SENTINEL));
-            assert!(!leftover, "a placeholder literal survived apply_lod_threshold");
+            assert!(
+                !leftover,
+                "a placeholder literal survived apply_lod_threshold"
+            );
         }
     }
 
@@ -5561,7 +5886,10 @@ mod tests {
     #[test]
     fn rewrites_attribute_and_varying_by_stage() {
         let v = rewrite_to_core_profile("attribute vec4 a; varying vec4 v;", ShaderStage::Vertex);
-        assert_eq!(v, "layout(location = 0) in vec4 a; layout(location = 0) out vec4 v;");
+        assert_eq!(
+            v,
+            "layout(location = 0) in vec4 a; layout(location = 0) out vec4 v;"
+        );
         let f = rewrite_to_core_profile("varying vec4 v;", ShaderStage::Fragment);
         assert_eq!(f, "layout(location = 0) in vec4 v;");
     }
@@ -5584,8 +5912,14 @@ mod tests {
     fn a_uniform_declarator_list_gets_one_binding_per_name() {
         let src = "uniform mediump int a, b, c;\nuniform float f[2], g;\nvoid main() { gl_FragColor = vec4(float(a + b + c) + f[1] + g); }\n";
         let split = split_uniform_declarators(src);
-        assert!(split.contains("uniform mediump int a; uniform mediump int b; uniform mediump int c;"), "{split}");
-        assert!(split.contains("uniform float f[2]; uniform float g;"), "{split}");
+        assert!(
+            split.contains("uniform mediump int a; uniform mediump int b; uniform mediump int c;"),
+            "{split}"
+        );
+        assert!(
+            split.contains("uniform float f[2]; uniform float g;"),
+            "{split}"
+        );
         let result = compile(src, ShaderStage::Fragment);
         assert!(matches!(result, CompileResult::Ok(_)), "{result:?}");
     }
@@ -5612,7 +5946,11 @@ mod tests {
         let mut all: Vec<u32> = locs.iter().map(|l| l.1).collect();
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), 5, "every element and `after` get distinct locations: {locs:?}");
+        assert_eq!(
+            all.len(),
+            5,
+            "every element and `after` get distinct locations: {locs:?}"
+        );
     }
 
     #[test]
@@ -5692,9 +6030,12 @@ mod tests {
         let CompileResult::Ok(m) = compile(fs, ShaderStage::Fragment) else {
             panic!("{:?}", compile(fs, ShaderStage::Fragment));
         };
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&m)
-            .expect("the narrowed conversions must validate");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .expect("the narrowed conversions must validate");
     }
 
     /// `#if` text is guest-supplied: unbounded unary/paren/ternary nesting
@@ -5713,16 +6054,30 @@ mod tests {
         }
         src.push_str("void main() { gl_FragColor = vec4(A30); }\n");
         let start = std::time::Instant::now();
-        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
+        assert!(matches!(
+            compile(&src, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "took {:?}",
+            start.elapsed()
+        );
         // The same through a function-like macro's arguments.
         let call = format!("{}1.0{}", "F(".repeat(40), ")".repeat(40));
         let src = format!(
             "precision mediump float;\n#define F(x) x + x\nvoid main() {{ gl_FragColor = vec4({call}); }}\n"
         );
         let start = std::time::Instant::now();
-        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
+        assert!(matches!(
+            compile(&src, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 
     /// Macros can multiply a short source into a deep nest of operators or
@@ -5734,12 +6089,26 @@ mod tests {
         src.push_str(&format!("#define N2 {}\n", "N1 ".repeat(64)));
         src.push_str("void main() { gl_FragColor = vec4(N2 1.0); }\n");
         assert!(src.len() < 128 * 1024);
-        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(matches!(
+            compile(&src, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
         let mut src = String::from("precision mediump float;\n#define P0 (\n#define Q0 )\n");
-        src.push_str(&format!("#define P1 {}\n#define Q1 {}\n", "P0 ".repeat(4096), "Q0 ".repeat(4096)));
-        src.push_str(&format!("#define P2 {}\n#define Q2 {}\n", "P1 ".repeat(8), "Q1 ".repeat(8)));
+        src.push_str(&format!(
+            "#define P1 {}\n#define Q1 {}\n",
+            "P0 ".repeat(4096),
+            "Q0 ".repeat(4096)
+        ));
+        src.push_str(&format!(
+            "#define P2 {}\n#define Q2 {}\n",
+            "P1 ".repeat(8),
+            "Q1 ".repeat(8)
+        ));
         src.push_str("void main() { gl_FragColor = vec4(P2 1.0 Q2); }\n");
-        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(matches!(
+            compile(&src, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
     }
 
     /// A body that repeats a parameter multiplies an already-expanded
@@ -5754,8 +6123,15 @@ mod tests {
         src.push_str(&format!("#define D(x) {}\n", "x ".repeat(1500)));
         src.push_str("void main() { gl_FragColor = vec4(D(A15)); }\n");
         let start = std::time::Instant::now();
-        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
+        assert!(matches!(
+            compile(&src, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 
     /// The `##` path copies an argument per use too, and rescanning a long
@@ -5769,15 +6145,26 @@ mod tests {
         src.push_str(&format!("#define D(x) {}\n", "x##q ".repeat(1500)));
         src.push_str("void main() { gl_FragColor = vec4(D(A14)); }\n");
         let start = std::time::Instant::now();
-        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "paste took {:?}", start.elapsed());
+        assert!(matches!(
+            compile(&src, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "paste took {:?}",
+            start.elapsed()
+        );
 
         let mut src = String::from("precision mediump float;\n#define P0 1.0\n");
         src.push_str(&format!("#define P1 {}\n", "P0 ".repeat(20_000)));
         src.push_str("void main() { gl_FragColor = vec4(P1); }\n");
         let start = std::time::Instant::now();
         let _ = compile(&src, ShaderStage::Fragment);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5), "rescan took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "rescan took {:?}",
+            start.elapsed()
+        );
 
         // Function-like macro names clone the lookahead iterator too.
         let mut src = String::from("precision mediump float;\n#define F(x) x\n");
@@ -5785,7 +6172,11 @@ mod tests {
         src.push_str("void main() { gl_FragColor = vec4(BIG); }\n");
         let start = std::time::Instant::now();
         let _ = compile(&src, ShaderStage::Fragment);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5), "F rescan took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "F rescan took {:?}",
+            start.elapsed()
+        );
     }
 
     /// Nested structs with two members each double the compile work per
@@ -5798,15 +6189,34 @@ mod tests {
         }
         src.push_str("void main() { S28 v; gl_FragColor = vec4(0.0); }\n");
         let start = std::time::Instant::now();
-        assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
-        let chain = format!("precision mediump float;\nvoid main() {{ gl_FragColor = vec4(1.0{}); }}\n", "+1.0".repeat(25_000));
-        assert!(matches!(compile(&chain, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(matches!(
+            compile(&src, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
+        let chain = format!(
+            "precision mediump float;\nvoid main() {{ gl_FragColor = vec4(1.0{}); }}\n",
+            "+1.0".repeat(25_000)
+        );
+        assert!(matches!(
+            compile(&chain, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
         let big_array = "precision mediump float;\nvoid main() { float a[100000000]; gl_FragColor = vec4(a[1]); }\n";
-        assert!(matches!(compile(big_array, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(matches!(
+            compile(big_array, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
         for size in ["0x7FFFFFFF", "(100000000)", "100000*1000"] {
             let src = format!("precision mediump float;\nvoid main() {{ float a[{size}]; gl_FragColor = vec4(a[1]); }}\n");
-            assert!(matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)), "{size}");
+            assert!(
+                matches!(compile(&src, ShaderStage::Fragment), CompileResult::Err(_)),
+                "{size}"
+            );
         }
         // Several declarators each count their own array size, and a pile of
         // `struct` words must not make the scan quadratic.
@@ -5815,26 +6225,41 @@ mod tests {
         let many = format!("{}{{", "struct ".repeat(500_000));
         let start = std::time::Instant::now();
         assert!(complexity_exceeded(&many, 20_000).is_none());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
         // A struct that contains itself (or a cycle) is refused, not a hang.
         for cyc in [
             "struct S { S a; S b; };",
             "struct A { B x; B y; }; struct B { A x; A y; };",
         ] {
-            let src = format!("precision mediump float;\n{cyc}\nvoid main() {{ gl_FragColor = vec4(0.0); }}\n");
+            let src = format!(
+                "precision mediump float;\n{cyc}\nvoid main() {{ gl_FragColor = vec4(0.0); }}\n"
+            );
             let start = std::time::Instant::now();
             let _ = compile(&src, ShaderStage::Fragment);
             assert!(start.elapsed() < std::time::Duration::from_secs(5), "{cyc}");
         }
         // A `struct T x;` use ahead of the definitions does not hide them.
-        let mut hidden = String::from("precision mediump float;\nstruct Q q;\nstruct S0 { float a; float b; };\n");
+        let mut hidden = String::from(
+            "precision mediump float;\nstruct Q q;\nstruct S0 { float a; float b; };\n",
+        );
         for i in 1..=28 {
             hidden.push_str(&format!("struct S{i} {{ S{} a; S{} b; }};\n", i - 1, i - 1));
         }
         hidden.push_str("void main() { gl_FragColor = vec4(0.0); }\n");
         let start = std::time::Instant::now();
-        assert!(matches!(compile(&hidden, ShaderStage::Fragment), CompileResult::Err(_)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert!(matches!(
+            compile(&hidden, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
         // Ordinary shaders with structs are unaffected.
         let ok = "precision mediump float;\nstruct L { vec3 dir; float k[4]; };\nuniform L light;\nvoid main() { gl_FragColor = vec4(light.dir, light.k[1]); }\n";
         assert!(compile(ok, ShaderStage::Fragment).is_ok());
@@ -5861,14 +6286,21 @@ mod tests {
             let _ = compile(&wrap(expr), ShaderStage::Fragment);
         }
         let huge = wrap("1.0".to_string()) + &" ".repeat(300 * 1024);
-        assert!(matches!(compile(&huge, ShaderStage::Fragment), CompileResult::Err(_)));
+        assert!(matches!(
+            compile(&huge, ShaderStage::Fragment),
+            CompileResult::Err(_)
+        ));
     }
 
     #[test]
     fn a_deeply_nested_if_expression_is_an_error_not_a_stack_overflow() {
         let bang = format!("#if {}1\n#endif\n", "!".repeat(200_000));
         assert!(preprocess(&bang).is_err());
-        let paren = format!("#if {}1{}\n#endif\n", "(".repeat(200_000), ")".repeat(200_000));
+        let paren = format!(
+            "#if {}1{}\n#endif\n",
+            "(".repeat(200_000),
+            ")".repeat(200_000)
+        );
         assert!(preprocess(&paren).is_err());
         let ternary = format!("#if {}1\n#endif\n", "1?".repeat(200_000));
         assert!(preprocess(&ternary).is_err());
@@ -5888,26 +6320,32 @@ mod tests {
         // naga puts the do-while condition at the end of the loop body, so
         // `continue` would skip it; the loop is recast as a while.
         let fs = "precision mediump float;\nvarying vec4 v;\nuniform int n;\nvoid main() {\n vec4 res = v;\n int i = 0;\n do { res = res.yzwx; continue; } while (++i < n);\n gl_FragColor = res;\n}\n";
-        let rewritten = apply_source_rewrites(
-            fs,
-            &{
-                use glsl_lang::parse::{DefaultParse, ParseOptions};
-                let (tu, _, _) = glsl_lang::ast::TranslationUnit::parse_with_options(
-                    fs,
-                    &ParseOptions { default_version: 100, ..Default::default() },
-                )
-                .unwrap();
-                super::super::glsl_check::check_with_rewrites(&tu, ShaderStage::Fragment).1
-            },
+        let rewritten = apply_source_rewrites(fs, &{
+            use glsl_lang::parse::{DefaultParse, ParseOptions};
+            let (tu, _, _) = glsl_lang::ast::TranslationUnit::parse_with_options(
+                fs,
+                &ParseOptions {
+                    default_version: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            super::super::glsl_check::check_with_rewrites(&tu, ShaderStage::Fragment).1
+        });
+        assert!(
+            rewritten.contains("if (!_c3d_dw0) { if (!(++i < n)) { break; } } _c3d_dw0 = false;"),
+            "{rewritten}"
         );
-        assert!(rewritten.contains("if (!_c3d_dw0) { if (!(++i < n)) { break; } } _c3d_dw0 = false;"), "{rewritten}");
         assert!(!rewritten.contains("do "), "{rewritten}");
         let CompileResult::Ok(m) = compile(fs, ShaderStage::Fragment) else {
             panic!("{:?}", compile(fs, ShaderStage::Fragment));
         };
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&m)
-            .expect("validates");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .expect("validates");
     }
 
     #[test]
@@ -5921,40 +6359,61 @@ mod tests {
     #[test]
     fn a_function_called_through_a_forward_declaration_validates() {
         let fs = "precision mediump float;\nbool same(float a, float b);\nfloat f(float a, float b) { return same(a, b) ? 1.0 : 0.0; }\nvoid main() { gl_FragColor = vec4(f(1.0, 2.0)); }\nbool same(float a, float b) { return a == b; }\n";
-        let CompileResult::Ok(m) = compile(fs, ShaderStage::Fragment) else { panic!("rejected") };
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&m)
-            .expect("callee must precede caller");
+        let CompileResult::Ok(m) = compile(fs, ShaderStage::Fragment) else {
+            panic!("rejected")
+        };
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .expect("callee must precede caller");
     }
 
     #[test]
     fn a_fragment_varying_the_vertex_stage_never_writes_is_dropped() {
         let vs = "attribute vec4 p;\nvoid main() { gl_Position = p; }\n";
         let fs = "precision mediump float;\nvarying float var;\nvarying float other;\nvoid main() { gl_FragColor = vec4(var, other, 0.0, 1.0); }\n";
-        let (CompileResult::Ok(vs), CompileResult::Ok(mut fs)) =
-            (compile(vs, ShaderStage::Vertex), compile(fs, ShaderStage::Fragment))
-        else {
+        let (CompileResult::Ok(vs), CompileResult::Ok(mut fs)) = (
+            compile(vs, ShaderStage::Vertex),
+            compile(fs, ShaderStage::Fragment),
+        ) else {
             panic!("compile failed");
         };
         align_varyings(&vs, &mut fs);
-        assert!(fs.entry_points[0].function.arguments.iter().all(|a| a.binding.is_none()
-            || !matches!(a.binding, Some(naga::Binding::Location { .. }))));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&fs)
-            .expect("fragment module must validate after the inputs are dropped");
+        assert!(fs.entry_points[0]
+            .function
+            .arguments
+            .iter()
+            .all(|a| a.binding.is_none()
+                || !matches!(a.binding, Some(naga::Binding::Location { .. }))));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&fs)
+        .expect("fragment module must validate after the inputs are dropped");
     }
 
     #[test]
     fn a_bare_declaration_body_gets_its_own_scope() {
         use glsl_lang::parse::{DefaultParse, ParseOptions};
         let fs = "precision mediump float;\nint a = 1;\nvoid main() {\n  if (true)\n    int a = 42;\n  gl_FragColor = vec4(float(a));\n}\n";
-        let options = ParseOptions { default_version: 100, ..Default::default() };
-        let tu = glsl_lang::ast::TranslationUnit::parse_with_options(fs, &options).unwrap().0;
+        let options = ParseOptions {
+            default_version: 100,
+            ..Default::default()
+        };
+        let tu = glsl_lang::ast::TranslationUnit::parse_with_options(fs, &options)
+            .unwrap()
+            .0;
         let (error, r) = super::super::glsl_check::check_with_rewrites(&tu, ShaderStage::Fragment);
         assert!(error.is_none(), "{error:?}");
         let rewritten = apply_source_rewrites(fs, &r);
         assert!(rewritten.contains("{ int a = 42; }"), "{rewritten}");
-        assert!(matches!(compile(fs, ShaderStage::Fragment), CompileResult::Ok(_)));
+        assert!(matches!(
+            compile(fs, ShaderStage::Fragment),
+            CompileResult::Ok(_)
+        ));
     }
 
     #[test]
@@ -5995,13 +6454,18 @@ mod tests {
     fn many_uniforms_share_one_binding_in_either_stage() {
         // Metal refuses a vertex stage with 15 separate uniform buffers.
         let decls: String = (0..40).map(|i| format!("uniform float u{i};\n")).collect();
-        let sum: String = (0..40).map(|i| format!("u{i}")).collect::<Vec<_>>().join(" + ");
+        let sum: String = (0..40)
+            .map(|i| format!("u{i}"))
+            .collect::<Vec<_>>()
+            .join(" + ");
         for stage in [ShaderStage::Vertex, ShaderStage::Fragment] {
             let src = match stage {
                 ShaderStage::Vertex => format!("attribute vec4 p;\n{decls}void main() {{ gl_Position = p * ({sum}); }}\n"),
                 _ => format!("precision mediump float;\n{decls}void main() {{ gl_FragColor = vec4({sum}); }}\n"),
             };
-            let CompileResult::Ok(module) = compile(&src, stage) else { panic!("rejected") };
+            let CompileResult::Ok(module) = compile(&src, stage) else {
+                panic!("rejected")
+            };
             let uniform_globals = module
                 .global_variables
                 .iter()
@@ -6013,7 +6477,10 @@ mod tests {
 
     #[test]
     fn separate_fragment_uniform_bindings_use_the_disjoint_range() {
-        let out = inject_separate_uniform_bindings("uniform vec4 a; uniform vec4 b;", ShaderStage::Fragment);
+        let out = inject_separate_uniform_bindings(
+            "uniform vec4 a; uniform vec4 b;",
+            ShaderStage::Fragment,
+        );
         assert_eq!(
             out,
             format!(
@@ -6025,7 +6492,10 @@ mod tests {
 
     #[test]
     fn a_fragment_stage_block_uses_the_fragment_block_binding() {
-        let out = inject_uniform_bindings("uniform vec4 a; uniform mediump float b[2];", ShaderStage::Fragment);
+        let out = inject_uniform_bindings(
+            "uniform vec4 a; uniform mediump float b[2];",
+            ShaderStage::Fragment,
+        );
         assert_eq!(
             out,
             format!("layout(std140, binding = {FRAGMENT_BLOCK_BINDING}) uniform {UNIFORM_BLOCK_NAME} {{ vec4 a; float b[2]; }};\n ")
@@ -6257,7 +6727,13 @@ mod clip_control_remap_tests {
                 .expressions
                 .iter()
                 .filter(|(_, e)| {
-                    matches!(e, naga::Expression::Binary { op: naga::BinaryOperator::Subtract, .. })
+                    matches!(
+                        e,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Subtract,
+                            ..
+                        }
+                    )
                 })
                 .count();
             assert_eq!(subtracts, 1);
@@ -6397,7 +6873,6 @@ mod lod_bias_tests {
     }
 }
 
-
 #[cfg(test)]
 mod version_directive_tests {
     use super::*;
@@ -6500,8 +6975,7 @@ mod derivative_tests {
              is advertised to guests"
         );
         assert!(
-            compile(&fs.replace(": enable", ": require"), ShaderStage::Fragment)
-                .is_ok(),
+            compile(&fs.replace(": enable", ": require"), ShaderStage::Fragment).is_ok(),
             "the `require` spelling of the directive must compile too"
         );
     }
@@ -6513,13 +6987,26 @@ mod derivative_tests {
             float both(sampler2D m1, sampler2D m2, vec2 p) { return pick(m1, p) + pick(m2, p); }\n\
             void main() { gl_FragColor = vec4(both(a, b, uv), pick(b, uv), 0.0, 1.0); }\n";
         let out = rewrite_sampler_params(src);
-        assert!(out.contains("pick(texture2D map_tex, sampler map_samp, vec2 p)"), "{out}");
-        assert!(out.contains("pick( a_tex, a_samp,") || out.contains("both( a_tex, a_samp"), "{out}");
+        assert!(
+            out.contains("pick(texture2D map_tex, sampler map_samp, vec2 p)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pick( a_tex, a_samp,") || out.contains("both( a_tex, a_samp"),
+            "{out}"
+        );
         let CompileResult::Ok(m) = compile(src, ShaderStage::Fragment) else {
             panic!("a sampler parameter must compile")
         };
-        let names: Vec<_> = m.global_variables.iter().filter_map(|(_, g)| g.name.clone()).collect();
-        assert!(names.iter().any(|n| n == "a_tex") && names.iter().any(|n| n == "b_samp"), "{names:?}");
+        let names: Vec<_> = m
+            .global_variables
+            .iter()
+            .filter_map(|(_, g)| g.name.clone())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "a_tex") && names.iter().any(|n| n == "b_samp"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -6538,11 +7025,16 @@ mod derivative_tests {
             .arguments
             .iter()
             .filter_map(|a| match (&a.name, &a.binding) {
-                (Some(n), Some(naga::Binding::Location { location, .. })) => Some((n.clone(), *location)),
+                (Some(n), Some(naga::Binding::Location { location, .. })) => {
+                    Some((n.clone(), *location))
+                }
                 _ => None,
             })
             .collect();
-        assert!(locs.contains(&("a".to_string(), 0)) && locs.contains(&("b".to_string(), 1)), "{locs:?}");
+        assert!(
+            locs.contains(&("a".to_string(), 0)) && locs.contains(&("b".to_string(), 1)),
+            "{locs:?}"
+        );
     }
 
     #[test]
@@ -6563,12 +7055,14 @@ mod derivative_tests {
         };
     }
 
-
     #[test]
     fn matrix_attributes_and_varyings_split_into_column_vectors() {
         let vs = "attribute mat3 m;\nvarying mat3 v;\nvoid main() { v = m; gl_Position = vec4(m[0], 1.0); }\n";
         let out = rewrite_to_core_profile(vs, ShaderStage::Vertex);
-        assert!(out.contains("c3d_m3_m_0") && out.contains("c3d_m3_m_2"), "{out}");
+        assert!(
+            out.contains("c3d_m3_m_0") && out.contains("c3d_m3_m_2"),
+            "{out}"
+        );
         assert!(out.contains("c3d_matrix_main"), "{out}");
         assert!(!out.contains("attribute mat3"), "{out}");
         let fs = "precision mediump float;\nvarying mat3 v;\nvoid main() { gl_FragColor = vec4(v[1], 1.0); }\n";
@@ -6578,7 +7072,10 @@ mod derivative_tests {
 
     #[test]
     fn matrix_column_names_decode() {
-        assert_eq!(decode_matrix_column("c3d_m4_a_in0_2"), Some(("a_in0", 4, 2)));
+        assert_eq!(
+            decode_matrix_column("c3d_m4_a_in0_2"),
+            Some(("a_in0", 4, 2))
+        );
         assert_eq!(decode_matrix_column("c3d_m2_m_1"), Some(("m", 2, 1)));
         assert_eq!(decode_matrix_column("c3d_m2_m_2"), None);
         assert_eq!(decode_matrix_column("position"), None);
@@ -6633,13 +7130,17 @@ mod derivative_tests {
                         let inner = inner.trim_start_matches('{').trim_end_matches('}');
                         for stmt in inner.split(';') {
                             let stmt = stmt.trim();
-                            let Some((kind, rest)) = stmt.split_once(' ') else { continue };
+                            let Some((kind, rest)) = stmt.split_once(' ') else {
+                                continue;
+                            };
                             let decl = rest.split('=').next().unwrap_or("").trim();
                             if decl.contains('.') {
                                 continue; // a struct member's value, not a declaration
                             }
                             match kind {
-                                "input" | "uniform" => decls.push_str(&format!("uniform {decl};\n")),
+                                "input" | "uniform" => {
+                                    decls.push_str(&format!("uniform {decl};\n"))
+                                }
                                 "output" => decls.push_str(&format!("{decl};\n")),
                                 _ => {}
                             }
@@ -6659,13 +7160,17 @@ mod derivative_tests {
                         let inner = inner.trim_start_matches('{').trim_end_matches('}');
                         for stmt in inner.split(';') {
                             let stmt = stmt.trim();
-                            let Some((kind, rest)) = stmt.split_once(' ') else { continue };
+                            let Some((kind, rest)) = stmt.split_once(' ') else {
+                                continue;
+                            };
                             let decl = rest.split('=').next().unwrap_or("").trim();
                             if decl.contains('.') {
                                 continue; // a struct member's value, not a declaration
                             }
                             match kind {
-                                "input" | "uniform" => decls.push_str(&format!("uniform {decl};\n")),
+                                "input" | "uniform" => {
+                                    decls.push_str(&format!("uniform {decl};\n"))
+                                }
                                 "output" => decls.push_str(&format!("{decl};\n")),
                                 _ => {}
                             }
@@ -6706,7 +7211,11 @@ mod derivative_tests {
                         } else {
                             ("gl_FragColor", "gl_FragColor = vec4(1.0);")
                         };
-                        let head = if vertex { "attribute highp vec4 dEQP_Position;\n" } else { "" };
+                        let head = if vertex {
+                            "attribute highp vec4 dEQP_Position;\n"
+                        } else {
+                            ""
+                        };
                         src.replace("${POSITION_FRAG_COLOR}", pos)
                             .replace("${DECLARATIONS}", &format!("{head}{decls}"))
                             .replace("${VERTEX_DECLARATIONS}", &format!("{head}{decls}"))
@@ -6717,7 +7226,10 @@ mod derivative_tests {
                             .replace("${FRAGMENT_OUTPUT}", out)
                     };
                     let templated = false;
-                    if !templated && (expect == "compile_fail" || expect.is_empty()) && !blocks.is_empty() {
+                    if !templated
+                        && (expect == "compile_fail" || expect.is_empty())
+                        && !blocks.is_empty()
+                    {
                         // A case with a `both` block is judged per stage; one with
                         // separate vertex and fragment blocks is judged as a pair.
                         let paired = blocks.iter().all(|(k, _)| k != "both");
@@ -6733,7 +7245,13 @@ mod derivative_tests {
                                 let r = compile(&src, st);
                                 if let CompileResult::Err(e) = &r {
                                     if first_error.is_empty() {
-                                        first_error = e.lines().next().unwrap_or("").chars().take(110).collect();
+                                        first_error = e
+                                            .lines()
+                                            .next()
+                                            .unwrap_or("")
+                                            .chars()
+                                            .take(110)
+                                            .collect();
                                     }
                                 }
                                 (stage, matches!(r, CompileResult::Ok(_)))
@@ -6776,15 +7294,21 @@ mod derivative_tests {
     #[test]
     #[ignore]
     fn shader_file_list_compiles() {
-        let list = std::fs::read_to_string(std::env::var("SHADER_FILE_LIST").expect("set SHADER_FILE_LIST")).unwrap();
+        let list = std::fs::read_to_string(
+            std::env::var("SHADER_FILE_LIST").expect("set SHADER_FILE_LIST"),
+        )
+        .unwrap();
         let (mut ok, mut bad) = (0, 0);
         for path in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let stage = if path.ends_with(".vert") || path.ends_with(".vsh") || path.ends_with(".vs") {
-                ShaderStage::Vertex
-            } else {
-                ShaderStage::Fragment
+            let stage =
+                if path.ends_with(".vert") || path.ends_with(".vsh") || path.ends_with(".vs") {
+                    ShaderStage::Vertex
+                } else {
+                    ShaderStage::Fragment
+                };
+            let Ok(src) = std::fs::read_to_string(path) else {
+                continue;
             };
-            let Ok(src) = std::fs::read_to_string(path) else { continue };
             match compile(&src, stage) {
                 CompileResult::Ok(_) => ok += 1,
                 CompileResult::Err(e) => {
@@ -6801,9 +7325,11 @@ mod derivative_tests {
     fn print_rewritten_file() {
         let path = std::env::var("SHADER_FILE").expect("set SHADER_FILE");
         let src = std::fs::read_to_string(&path).unwrap();
-        let stage = if path.ends_with(".vert") { ShaderStage::Vertex } else { ShaderStage::Fragment };
+        let stage = if path.ends_with(".vert") {
+            ShaderStage::Vertex
+        } else {
+            ShaderStage::Fragment
+        };
         println!("{}", rewrite_to_core_profile(&src, stage));
     }
 }
-
-

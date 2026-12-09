@@ -5323,7 +5323,10 @@ fn c3d_board_toggles_and_round_trips() {
 #[test]
 fn the_c3d_row_is_greyed_on_a_24_bit_cpu_and_cycling_to_one_unfits_it() {
     let mut s = MachineSetup::default();
-    assert_eq!(s.disabled_reason(LauncherField::C3d), Some("needs 32-bit CPU"));
+    assert_eq!(
+        s.disabled_reason(LauncherField::C3d),
+        Some("needs 32-bit CPU")
+    );
     s.cpu = CpuModel::M68030;
     assert_eq!(s.disabled_reason(LauncherField::C3d), None);
     s.cycle(LauncherField::C3d, true);
@@ -5335,7 +5338,10 @@ fn the_c3d_row_is_greyed_on_a_24_bit_cpu_and_cycling_to_one_unfits_it() {
         s.cycle(LauncherField::Cpu, true);
     }
     assert!(!s.cpu.has_32bit_bus());
-    assert!(!s.toggle_value(LauncherField::C3d), "unfitted with the CPU change");
+    assert!(
+        !s.toggle_value(LauncherField::C3d),
+        "unfitted with the CPU change"
+    );
 }
 
 #[test]

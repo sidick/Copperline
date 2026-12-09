@@ -130,9 +130,7 @@
 
 use super::dispatch::{Context, RenderOp};
 use super::proto;
-use super::render::{
-    probe_bc_compression_supported, MemLoc, Memory, RenderError, Renderer,
-};
+use super::render::{probe_bc_compression_supported, MemLoc, Memory, RenderError, Renderer};
 use super::ring::{self, DeviceConfig};
 use super::state;
 use super::trace::TraceWriter;
@@ -772,7 +770,9 @@ impl RollingCapture {
         let mut base: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
         for record in &self.records {
             base.entry(record.context).or_insert_with(|| {
-                record.ring_tail.saturating_sub(record.ring_bytes.len() as u32)
+                record
+                    .ring_tail
+                    .saturating_sub(record.ring_bytes.len() as u32)
             });
         }
         for record in &self.records {
@@ -843,7 +843,9 @@ fn logical_tail_after(old: u32, appended: usize) -> io::Result<u32> {
         .ok()
         .and_then(|n| old.checked_add(n))
         .ok_or_else(|| {
-            io::Error::other("trace capture exceeds the container's 4 GiB ring offset for one context")
+            io::Error::other(
+                "trace capture exceeds the container's 4 GiB ring offset for one context",
+            )
         })
 }
 
@@ -905,11 +907,7 @@ pub fn device_config_for_caps(caps0: u32, aperture_size: u32, bc_supported: bool
         // read, never "advertised, then rejected at TEX_IMAGE
         // time".
         texfmt_supported: DeviceConfig::default().texfmt_supported
-            | if bc_supported {
-                0x7 << 23
-            } else {
-                0
-            },
+            | if bc_supported { 0x7 << 23 } else { 0 },
         ..DeviceConfig::default()
     }
 }
@@ -1023,7 +1021,11 @@ impl C3dBoard {
     /// kept as one function so the register value and the decoder's own
     /// idea of what is legal can never drift apart.
     fn device_config(&self) -> DeviceConfig {
-        device_config_for_caps(self.caps0, self.aperture_size(), self.bc_compression_supported)
+        device_config_for_caps(
+            self.caps0,
+            self.aperture_size(),
+            self.bc_compression_supported,
+        )
     }
 
     /// A free function over just the two fields it needs (rather than a
@@ -1374,8 +1376,7 @@ impl C3dBoard {
             // to the `_` arm's no-op when the guard fails is exactly a
             // discarded write, the same as every other gated case here.
             SHARE_GROUP
-                if self.caps0 & proto::CAP_SHARED_CONTEXTS != 0
-                    && !self.contexts[n].decoded =>
+                if self.caps0 & proto::CAP_SHARED_CONTEXTS != 0 && !self.contexts[n].decoded =>
             {
                 let previous = self.contexts[n].ctx.state.share_group();
                 if value == 0 {
@@ -1542,9 +1543,8 @@ impl C3dBoard {
         );
         {
             let slot = &mut self.contexts[n];
-            slot.decoded |= slot.ctx.ring_head != old_head
-                || slot.ctx.error_code != 0
-                || slot.ctx.halted;
+            slot.decoded |=
+                slot.ctx.ring_head != old_head || slot.ctx.error_code != 0 || slot.ctx.halted;
         }
         self.check_trace_trigger(n);
 
@@ -1854,12 +1854,10 @@ impl C3dBoard {
         let Some(ctx) = self.contexts.get(n) else {
             return;
         };
-        let fired = ctx
-            .ctx
-            .state
-            .texture_units
-            .iter()
-            .any(|u| u.bound_texture == trigger.texture_id || u.bound_cube == trigger.texture_id);
+        let fired =
+            ctx.ctx.state.texture_units.iter().any(|u| {
+                u.bound_texture == trigger.texture_id || u.bound_cube == trigger.texture_id
+            });
         if !fired {
             return;
         }
@@ -2365,7 +2363,10 @@ mod tests {
         let mut mem = dummy_mem();
         let mut h = host(&mut mem);
         let base = b.aperture_offset;
-        for (i, v) in [0x11u32, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88].iter().enumerate() {
+        for (i, v) in [0x11u32, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+            .iter()
+            .enumerate()
+        {
             b.write(base + i as u32, 1, *v, &mut h);
         }
         assert_eq!(b.read(base + 2, 4, &mut h), 0x3344_5566);
@@ -2551,8 +2552,16 @@ mod tests {
         let mut mem = dummy_mem();
         let mut h = host(&mut mem);
         let reg = b.read(greg::TEXFMT_SUPPORTED, 4, &mut h);
-        assert_ne!(reg & (1 << 26), 0, "DEPTH_STENCIL must be advertised: {reg:#x}");
-        assert_ne!(reg & (1 << 12), 0, "DEPTH must still be advertised: {reg:#x}");
+        assert_ne!(
+            reg & (1 << 26),
+            0,
+            "DEPTH_STENCIL must be advertised: {reg:#x}"
+        );
+        assert_ne!(
+            reg & (1 << 12),
+            0,
+            "DEPTH must still be advertised: {reg:#x}"
+        );
     }
 
     /// `[c3d] mask_caps`'s contract: a masked bit reads clear in `CAPS0`,
@@ -3813,7 +3822,8 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        b.trace_start(Some(path.clone()), None).expect("arm capture");
+        b.trace_start(Some(path.clone()), None)
+            .expect("arm capture");
         // A zero-length command is E_BAD_LENGTH, which halts the context.
         let bad_opcode = (proto::OP_FENCE as u32) << 16;
         let fence = [((proto::OP_FENCE as u32) << 16) | 2, 1];
@@ -3889,7 +3899,10 @@ mod tests {
             }
         }
         let (tail, len) = first_tail.expect("a ring section");
-        assert_eq!(tail, len, "the first retained section starts at logical offset 0");
+        assert_eq!(
+            tail, len,
+            "the first retained section starts at logical offset 0"
+        );
         assert_eq!(
             ids_seen,
             vec![2, 3],
@@ -4254,7 +4267,12 @@ mod tests {
         submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &fence_sync_create_cmd(1));
         // Disable the ring, resize it (head and tail go back to 0), and
         // try to join a group.
-        b.write(context_page(0) + creg::CONTROL, 4, CTX_CONTROL_ALLOC, &mut h);
+        b.write(
+            context_page(0) + creg::CONTROL,
+            4,
+            CTX_CONTROL_ALLOC,
+            &mut h,
+        );
         b.write(context_page(0) + creg::RING_SIZE, 4, 0x1000, &mut h);
         assert_eq!(b.read(context_page(0) + creg::RING_HEAD, 4, &mut h), 0);
         b.write(context_page(0) + creg::SHARE_GROUP, 4, 5, &mut h);
@@ -4272,7 +4290,12 @@ mod tests {
         let mut b = board();
         let mut mem = dummy_mem();
         let mut h = host(&mut mem);
-        b.write(context_page(0) + creg::CONTROL, 4, CTX_CONTROL_ALLOC, &mut h);
+        b.write(
+            context_page(0) + creg::CONTROL,
+            4,
+            CTX_CONTROL_ALLOC,
+            &mut h,
+        );
         b.write(context_page(0) + creg::RING_SIZE, 4, 0x1000, &mut h);
         for bad in [RING_SIZE_LIMIT + 4, 0x7FFF_FFFF, 0xFFFF_FFFF] {
             b.write(context_page(0) + creg::RING_SIZE, 4, bad, &mut h);
@@ -4282,7 +4305,12 @@ mod tests {
                 "RING_SIZE {bad:#x} must leave the previous size in place"
             );
         }
-        b.write(context_page(0) + creg::RING_SIZE, 4, RING_SIZE_LIMIT, &mut h);
+        b.write(
+            context_page(0) + creg::RING_SIZE,
+            4,
+            RING_SIZE_LIMIT,
+            &mut h,
+        );
         assert_eq!(
             b.read(context_page(0) + creg::RING_SIZE, 4, &mut h),
             RING_SIZE_LIMIT
@@ -4315,13 +4343,19 @@ mod tests {
             eprintln!("skipping: no wgpu adapter available");
             return;
         }
-        assert!(!b.int2_line(), "the fence is held back until the write lands");
+        assert!(
+            !b.int2_line(),
+            "the fence is held back until the write lands"
+        );
         // Two drains: the queued write becomes ready, then the fence completes.
         let writes = b.take_pending_dma_writes();
         assert_eq!(writes.len(), 1);
         assert!(!b.int2_line());
         b.take_pending_dma_writes();
-        assert!(b.int2_line(), "completing the fence must raise its interrupt");
+        assert!(
+            b.int2_line(),
+            "completing the fence must raise its interrupt"
+        );
     }
 
     /// The fence interrupt is an event, compared unsigned, and only
@@ -4348,7 +4382,11 @@ mod tests {
         };
         assert_eq!(run(0, 1), (true, false), "raised once, stays cleared");
         assert_eq!(run(0, 0xFFFF_FFFF), (false, false), "unsigned compare");
-        assert_eq!(run(proto::CAP_IRQ, 1), (false, false), "no CAP_IRQ, no INT2");
+        assert_eq!(
+            run(proto::CAP_IRQ, 1),
+            (false, false),
+            "no CAP_IRQ, no INT2"
+        );
     }
 
     /// Share-group bookkeeping dies with its last member: a guest cycling
@@ -4376,17 +4414,29 @@ mod tests {
         let mut b = board();
         let mut mem = dummy_mem();
         let mut h = host(&mut mem);
-        b.write(context_page(0) + creg::CONTROL, 4, CTX_CONTROL_ALLOC | CTX_CONTROL_ENABLE, &mut h);
+        b.write(
+            context_page(0) + creg::CONTROL,
+            4,
+            CTX_CONTROL_ALLOC | CTX_CONTROL_ENABLE,
+            &mut h,
+        );
         for group in [1, 2, 3, 0, 4] {
             b.write(context_page(0) + creg::SHARE_GROUP, 4, group, &mut h);
         }
         assert_eq!(b.share_groups.len(), 1, "only the group still in use");
         assert!(b.share_groups.contains_key(&4));
 
-        b.trace_arm_on_texture_bind(42, Some(std::env::temp_dir().join("c3d-never.c3dtrace")), None);
+        b.trace_arm_on_texture_bind(
+            42,
+            Some(std::env::temp_dir().join("c3d-never.c3dtrace")),
+            None,
+        );
         assert!(b.trace_trigger_pending().is_some());
         assert!(b.trace_stop().is_none(), "nothing was capturing");
-        assert!(b.trace_trigger_pending().is_none(), "stop cancels the trigger");
+        assert!(
+            b.trace_trigger_pending().is_none(),
+            "stop cancels the trigger"
+        );
     }
 
     /// A device resource limit tripped in the renderer surfaces to the guest
@@ -4443,10 +4493,14 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&first);
-        b.trace_start(Some(first.clone()), None).expect("arm capture");
+        b.trace_start(Some(first.clone()), None)
+            .expect("arm capture");
         assert!(b.trace_status().is_some());
         b.trace_arm_on_texture_bind(9, None, None);
-        assert!(b.trace_status().is_none(), "arming replaced the running capture");
+        assert!(
+            b.trace_status().is_none(),
+            "arming replaced the running capture"
+        );
         assert!(b.trace_trigger_pending().is_some());
         let _ = std::fs::remove_file(&first);
     }
@@ -4464,10 +4518,12 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        b.trace_start(Some(path.clone()), Some(1 << 20)).expect("rolling");
+        b.trace_start(Some(path.clone()), Some(1 << 20))
+            .expect("rolling");
         let mut tail = 0u32;
         submit_doorbell(&mut b, &mut h, &mut tail, &fence_cmd(1));
-        b.trace_start(Some(path.clone()), None).expect("direct, same path");
+        b.trace_start(Some(path.clone()), None)
+            .expect("direct, same path");
         let status = b.trace_stop().expect("running");
         assert_eq!(status.rings, 0, "the new capture saw nothing");
         let bytes = std::fs::read(&path).expect("read");
@@ -4521,10 +4577,20 @@ mod tests {
             return;
         }
         b.take_pending_dma_writes(); // fence 5 is now "ready", not complete
-        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &[opcode_len(proto::OP_FENCE, 2), 6]);
+        submit_doorbell_n(
+            &mut b,
+            &mut h,
+            0,
+            0,
+            &mut tail,
+            &[opcode_len(proto::OP_FENCE, 2), 6],
+        );
         b.take_pending_dma_writes();
         b.take_pending_dma_writes();
-        assert_eq!(b.read(context_page(0) + creg::FENCE_COMPLETED, 4, &mut h), 6);
+        assert_eq!(
+            b.read(context_page(0) + creg::FENCE_COMPLETED, 4, &mut h),
+            6
+        );
     }
 
     /// Idle unless a guest-address write or its held-back fence is waiting
@@ -4583,11 +4649,22 @@ mod tests {
             eprintln!("skipping: no wgpu adapter available");
             return;
         }
-        submit_doorbell_n(&mut b, &mut h, 0, 0, &mut tail, &[opcode_len(proto::OP_FENCE, 2), 2]);
+        submit_doorbell_n(
+            &mut b,
+            &mut h,
+            0,
+            0,
+            &mut tail,
+            &[opcode_len(proto::OP_FENCE, 2), 2],
+        );
         let completed = |b: &mut C3dBoard, h: &mut DeviceHost| {
             b.read(context_page(0) + creg::FENCE_COMPLETED, 4, h)
         };
-        assert_eq!(completed(&mut b, &mut h), 0, "both fences wait for the write");
+        assert_eq!(
+            completed(&mut b, &mut h),
+            0,
+            "both fences wait for the write"
+        );
         b.take_pending_dma_writes();
         b.take_pending_dma_writes();
         assert_eq!(completed(&mut b, &mut h), 2);

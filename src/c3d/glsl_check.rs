@@ -78,10 +78,20 @@ struct E {
 
 impl E {
     fn value(ty: Ty) -> E {
-        E { ty, ce: false, lv: false, readonly: false }
+        E {
+            ty,
+            ce: false,
+            lv: false,
+            readonly: false,
+        }
     }
     fn constant(ty: Ty) -> E {
-        E { ty, ce: true, lv: false, readonly: false }
+        E {
+            ty,
+            ce: true,
+            lv: false,
+            readonly: false,
+        }
     }
     fn unknown() -> E {
         E::value(Ty::Unknown)
@@ -129,24 +139,119 @@ struct Quals {
 }
 
 const BUILTIN_FUNCTIONS: &[&str] = &[
-    "radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan", "pow", "exp", "log", "exp2",
-    "log2", "sqrt", "inversesqrt", "abs", "sign", "floor", "ceil", "fract", "mod", "min", "max",
-    "clamp", "mix", "step", "smoothstep", "length", "distance", "dot", "cross", "normalize",
-    "faceforward", "reflect", "refract", "matrixCompMult", "lessThan", "lessThanEqual",
-    "greaterThan", "greaterThanEqual", "equal", "notEqual", "any", "all", "not", "texture2D",
-    "texture2DProj", "texture2DLod", "texture2DProjLod", "textureCube", "textureCubeLod", "dFdx",
-    "dFdy", "fwidth", "texture2DLodEXT", "texture2DProjLodEXT", "textureCubeLodEXT",
-    "texture2DGradEXT", "texture2DProjGradEXT", "textureCubeGradEXT",
+    "radians",
+    "degrees",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "pow",
+    "exp",
+    "log",
+    "exp2",
+    "log2",
+    "sqrt",
+    "inversesqrt",
+    "abs",
+    "sign",
+    "floor",
+    "ceil",
+    "fract",
+    "mod",
+    "min",
+    "max",
+    "clamp",
+    "mix",
+    "step",
+    "smoothstep",
+    "length",
+    "distance",
+    "dot",
+    "cross",
+    "normalize",
+    "faceforward",
+    "reflect",
+    "refract",
+    "matrixCompMult",
+    "lessThan",
+    "lessThanEqual",
+    "greaterThan",
+    "greaterThanEqual",
+    "equal",
+    "notEqual",
+    "any",
+    "all",
+    "not",
+    "texture2D",
+    "texture2DProj",
+    "texture2DLod",
+    "texture2DProjLod",
+    "textureCube",
+    "textureCubeLod",
+    "dFdx",
+    "dFdy",
+    "fwidth",
+    "texture2DLodEXT",
+    "texture2DProjLodEXT",
+    "textureCubeLodEXT",
+    "texture2DGradEXT",
+    "texture2DProjGradEXT",
+    "textureCubeGradEXT",
 ];
 
 /// Words reserved for future use in GLSL ES 1.00 (spec section 3.6).
 pub const RESERVED_WORDS: &[&str] = &[
-    "asm", "class", "union", "enum", "typedef", "template", "this", "packed", "goto", "switch",
-    "default", "inline", "noinline", "volatile", "public", "static", "extern", "external",
-    "interface", "flat", "long", "short", "double", "half", "fixed", "unsigned", "superp", "input",
-    "output", "hvec2", "hvec3", "hvec4", "dvec2", "dvec3", "dvec4", "fvec2", "fvec3", "fvec4",
-    "sampler1D", "sampler3D", "sampler1DShadow", "sampler2DShadow", "sampler2DRect",
-    "sampler3DRect", "sampler2DRectShadow", "sizeof", "cast", "namespace", "using",
+    "asm",
+    "class",
+    "union",
+    "enum",
+    "typedef",
+    "template",
+    "this",
+    "packed",
+    "goto",
+    "switch",
+    "default",
+    "inline",
+    "noinline",
+    "volatile",
+    "public",
+    "static",
+    "extern",
+    "external",
+    "interface",
+    "flat",
+    "long",
+    "short",
+    "double",
+    "half",
+    "fixed",
+    "unsigned",
+    "superp",
+    "input",
+    "output",
+    "hvec2",
+    "hvec3",
+    "hvec4",
+    "dvec2",
+    "dvec3",
+    "dvec4",
+    "fvec2",
+    "fvec3",
+    "fvec4",
+    "sampler1D",
+    "sampler3D",
+    "sampler1DShadow",
+    "sampler2DShadow",
+    "sampler2DRect",
+    "sampler3DRect",
+    "sampler2DRectShadow",
+    "sizeof",
+    "cast",
+    "namespace",
+    "using",
 ];
 
 struct Checker {
@@ -355,7 +460,14 @@ impl Checker {
 
     fn declare_builtins(&mut self) {
         let int_const = |s: &mut Checker, n: &str| {
-            s.scopes[0].insert(n.into(), Sym { ty: Ty::Scalar(B::Int), ce: true, readonly: true });
+            s.scopes[0].insert(
+                n.into(),
+                Sym {
+                    ty: Ty::Scalar(B::Int),
+                    ce: true,
+                    readonly: true,
+                },
+            );
         };
         for n in [
             "gl_MaxVertexAttribs",
@@ -371,7 +483,10 @@ impl Checker {
         }
         let v4 = Ty::Vec(B::Float, 4);
         let globals: &[(&str, Ty, bool)] = match self.stage {
-            ShaderStage::Vertex => &[("gl_Position", Ty::Vec(B::Float, 4), false), ("gl_PointSize", Ty::Scalar(B::Float), false)],
+            ShaderStage::Vertex => &[
+                ("gl_Position", Ty::Vec(B::Float, 4), false),
+                ("gl_PointSize", Ty::Scalar(B::Float), false),
+            ],
             _ => &[
                 ("gl_FragCoord", Ty::Vec(B::Float, 4), true),
                 ("gl_FrontFacing", Ty::Scalar(B::Bool), true),
@@ -380,21 +495,39 @@ impl Checker {
             ],
         };
         for (n, ty, ro) in globals {
-            self.scopes[0].insert((*n).into(), Sym { ty: ty.clone(), ce: false, readonly: *ro });
+            self.scopes[0].insert(
+                (*n).into(),
+                Sym {
+                    ty: ty.clone(),
+                    ce: false,
+                    readonly: *ro,
+                },
+            );
         }
         if self.stage != ShaderStage::Vertex {
             self.scopes[0].insert(
                 "gl_FragData".into(),
-                Sym { ty: Ty::Array(Box::new(v4), None), ce: false, readonly: false },
+                Sym {
+                    ty: Ty::Array(Box::new(v4), None),
+                    ce: false,
+                    readonly: false,
+                },
             );
         }
         self.structs.insert(
             "gl_DepthRangeParameters".into(),
-            ["near", "far", "diff"].iter().map(|n| ((*n).into(), Ty::Scalar(B::Float))).collect(),
+            ["near", "far", "diff"]
+                .iter()
+                .map(|n| ((*n).into(), Ty::Scalar(B::Float)))
+                .collect(),
         );
         self.scopes[0].insert(
             "gl_DepthRange".into(),
-            Sym { ty: Ty::Struct("gl_DepthRangeParameters".into()), ce: false, readonly: true },
+            Sym {
+                ty: Ty::Struct("gl_DepthRangeParameters".into()),
+                ce: false,
+                readonly: true,
+            },
         );
     }
 
@@ -458,9 +591,11 @@ impl Checker {
             }
         };
         if spec.name.is_some()
-            && (self.funcs.contains_key(&name) || self.scopes.last().is_some_and(|s| s.contains_key(&name))) {
-                self.fail(format!("'{name}' redeclared as a structure"));
-            }
+            && (self.funcs.contains_key(&name)
+                || self.scopes.last().is_some_and(|s| s.contains_key(&name)))
+        {
+            self.fail(format!("'{name}' redeclared as a structure"));
+        }
         let mut fields = Vec::new();
         for f in &spec.fields {
             let base = self.ty_of_spec(&f.ty);
@@ -532,7 +667,9 @@ impl Checker {
 
     fn declare_var(&mut self, name: &str, sym: Sym) {
         if name.starts_with("gl_") {
-            self.fail(format!("'{name}': identifiers starting with 'gl_' are reserved"));
+            self.fail(format!(
+                "'{name}': identifiers starting with 'gl_' are reserved"
+            ));
             return;
         }
         if RESERVED_WORDS.contains(&name) {
@@ -540,7 +677,9 @@ impl Checker {
             return;
         }
         if self.scopes.len() == 1 && self.funcs.contains_key(name) {
-            self.fail(format!("'{name}': redeclared as a variable, a function of that name exists"));
+            self.fail(format!(
+                "'{name}': redeclared as a variable, a function of that name exists"
+            ));
             return;
         }
         let scope = self.scopes.last_mut().expect("scope stack is never empty");
@@ -570,7 +709,9 @@ impl Checker {
                     return;
                 }
                 if self.in_function && (q.uniform || q.attribute || q.varying) {
-                    self.fail("a uniform, attribute or varying may only be declared at global scope");
+                    self.fail(
+                        "a uniform, attribute or varying may only be declared at global scope",
+                    );
                     return;
                 }
                 let base = self.ty_of_spec(&head.ty.ty);
@@ -595,7 +736,9 @@ impl Checker {
         let mut ce = false;
         if let Some(init) = init {
             if q.uniform || q.attribute || q.varying {
-                self.fail(format!("'{name}': a uniform, attribute or varying cannot be initialized"));
+                self.fail(format!(
+                    "'{name}': a uniform, attribute or varying cannot be initialized"
+                ));
                 return;
             }
             if let InitializerData::Simple(e) = &**init {
@@ -612,7 +755,9 @@ impl Checker {
                     return;
                 }
                 if q.konst && !v.ce {
-                    self.fail(format!("'{name}': a const must be initialized with a constant expression"));
+                    self.fail(format!(
+                        "'{name}': a const must be initialized with a constant expression"
+                    ));
                     return;
                 }
                 ce = q.konst && v.ce;
@@ -630,7 +775,9 @@ impl Checker {
 
     fn same_type(&self, a: &Ty, b: &Ty) -> bool {
         match (a, b) {
-            (Ty::Array(x, n), Ty::Array(y, m)) => self.same_type(x, y) && (n == m || n.is_none() || m.is_none()),
+            (Ty::Array(x, n), Ty::Array(y, m)) => {
+                self.same_type(x, y) && (n == m || n.is_none() || m.is_none())
+            }
             _ => a == b,
         }
     }
@@ -642,7 +789,9 @@ impl Checker {
                 let ty = self.with_array(base, d.ident.array_spec.as_ref());
                 (q.as_ref(), ty, Some(d.ident.ident.as_str().to_string()))
             }
-            FunctionParameterDeclarationData::Unnamed(q, ts) => (q.as_ref(), self.ty_of_spec(ts), None),
+            FunctionParameterDeclarationData::Unnamed(q, ts) => {
+                (q.as_ref(), self.ty_of_spec(ts), None)
+            }
         };
         let quals = self.quals(q);
         if quals.storage_after_precision {
@@ -657,16 +806,29 @@ impl Checker {
         if matches!(&ty, Ty::Array(_, None)) {
             self.fail("an array parameter needs a size");
         }
-        (name, Param { ty, pq: quals.pq.unwrap_or(PQ::In), konst: quals.konst })
+        (
+            name,
+            Param {
+                ty,
+                pq: quals.pq.unwrap_or(PQ::In),
+                konst: quals.konst,
+            },
+        )
     }
 
     /// Registers a function's signature; returns its parameters (with names)
     /// for the definition to declare.
-    fn function_prototype(&mut self, p: &FunctionPrototype, defining: bool) -> Vec<(Option<String>, Param)> {
+    fn function_prototype(
+        &mut self,
+        p: &FunctionPrototype,
+        defining: bool,
+    ) -> Vec<(Option<String>, Param)> {
         let name = p.name.as_str().to_string();
         let rq = self.quals(p.ty.qualifier.as_ref());
         if rq.uniform || rq.attribute || rq.varying {
-            self.fail(format!("'{name}': a function return type cannot have a storage qualifier"));
+            self.fail(format!(
+                "'{name}': a function return type cannot have a storage qualifier"
+            ));
         }
         let ret = {
             let base = self.ty_of_spec(&p.ty.ty);
@@ -696,7 +858,9 @@ impl Checker {
             }
         }
         if name.starts_with("gl_") {
-            self.fail(format!("'{name}': identifiers starting with 'gl_' are reserved"));
+            self.fail(format!(
+                "'{name}': identifiers starting with 'gl_' are reserved"
+            ));
         }
         if self.scopes[0].contains_key(&name) || self.structs.contains_key(&name) {
             self.fail(format!("'{name}': redeclared as a function"));
@@ -708,15 +872,22 @@ impl Checker {
         let mut problem: Option<String> = None;
         {
             let overloads = self.funcs.entry(name.clone()).or_default();
-            let same = overloads
-                .iter_mut()
-                .find(|f| f.params.len() == sig.len() && f.params.iter().zip(&sig).all(|(a, b)| a.ty == b.ty));
+            let same = overloads.iter_mut().find(|f| {
+                f.params.len() == sig.len() && f.params.iter().zip(&sig).all(|(a, b)| a.ty == b.ty)
+            });
             match same {
                 Some(f) => {
                     if f.ret != ret {
                         problem = Some(format!("'{name}': overload differs only in return type"));
-                    } else if f.params.iter().zip(&sig).any(|(a, b)| a.pq != b.pq || a.konst != b.konst) {
-                        problem = Some(format!("'{name}': parameter qualifiers differ from the earlier declaration"));
+                    } else if f
+                        .params
+                        .iter()
+                        .zip(&sig)
+                        .any(|(a, b)| a.pq != b.pq || a.konst != b.konst)
+                    {
+                        problem = Some(format!(
+                            "'{name}': parameter qualifiers differ from the earlier declaration"
+                        ));
                     } else if defining {
                         if f.defined {
                             problem = Some(format!("'{name}': function redefined"));
@@ -724,7 +895,11 @@ impl Checker {
                         f.defined = true;
                     }
                 }
-                None => overloads.push(Func { ret, params: sig, defined: defining }),
+                None => overloads.push(Func {
+                    ret,
+                    params: sig,
+                    defined: defining,
+                }),
             }
         }
         if let Some(msg) = problem {
@@ -743,10 +918,7 @@ impl Checker {
         if self.err.is_some() {
             return;
         }
-        let ret = {
-            
-            self.ty_of_spec(&f.prototype.ty.ty)
-        };
+        let ret = { self.ty_of_spec(&f.prototype.ty.ty) };
         self.push();
         self.in_function = true;
         self.ret = Some(ret);
@@ -754,7 +926,14 @@ impl Checker {
             if let Some(name) = name {
                 // A `const` parameter is read-only but not a constant
                 // expression.
-                self.declare_var(&name, Sym { ty: p.ty, ce: false, readonly: p.konst });
+                self.declare_var(
+                    &name,
+                    Sym {
+                        ty: p.ty,
+                        ce: false,
+                        readonly: p.konst,
+                    },
+                );
             }
         }
         // The body is a block nested inside the parameters' scope, so a
@@ -779,7 +958,10 @@ impl Checker {
         self.statement_inner(s);
         let seen: Vec<AliasSeen> = self.alias_seen.drain(mark..).collect();
         if let (true, Some(span), false) = (
-            matches!(&**s, StatementData::Declaration(_) | StatementData::Expression(_)),
+            matches!(
+                &**s,
+                StatementData::Declaration(_) | StatementData::Expression(_)
+            ),
             s.span,
             seen.is_empty(),
         ) {
@@ -787,7 +969,13 @@ impl Checker {
             let stmt = (usize::from(r.start()), usize::from(r.end()));
             if !self.bare_declarations.iter().any(|b| b.0 == stmt.0) {
                 for a in seen {
-                    self.alias_copies.push(AliasCopy { stmt, arg: a.arg, name: a.name, ty: a.ty, len: a.len });
+                    self.alias_copies.push(AliasCopy {
+                        stmt,
+                        arg: a.arg,
+                        name: a.name,
+                        ty: a.ty,
+                        len: a.len,
+                    });
                 }
             }
         }
@@ -798,7 +986,9 @@ impl Checker {
             StatementData::Declaration(d) => {
                 self.declaration(d);
                 if let DeclarationData::InitDeclaratorList(list) = &**d {
-                    if let (true, Some(init)) = (list.tail.is_empty(), list.head.initializer.as_ref()) {
+                    if let (true, Some(init)) =
+                        (list.tail.is_empty(), list.head.initializer.as_ref())
+                    {
                         if let InitializerData::Simple(e) = &**init {
                             self.hoist_short_circuit(s, e);
                         }
@@ -864,26 +1054,45 @@ impl Checker {
                 out.push(e);
             }
         }
-        let range = |e: &Expr| e.span.map(|s| (usize::from(s.range().start()), usize::from(s.range().end())));
-        let (Some(st), Some(whole)) = (stmt.span, range(e)) else { return };
+        let range = |e: &Expr| {
+            e.span
+                .map(|s| (usize::from(s.range().start()), usize::from(s.range().end())))
+        };
+        let (Some(st), Some(whole)) = (stmt.span, range(e)) else {
+            return;
+        };
         let stmt_start = usize::from(st.range().start());
         if self.bare_declarations.iter().any(|b| b.0 == stmt_start) {
             return;
         }
         let mut parts = Vec::new();
         flatten(e, &mut parts);
-        let Some((last, lefts)) = parts.split_last() else { return };
-        let Some(last_range) = range(last) else { return };
-        let Some(seen) = self.sc_seen.iter().find(|s| s.whole == last_range).cloned() else { return };
+        let Some((last, lefts)) = parts.split_last() else {
+            return;
+        };
+        let Some(last_range) = range(last) else {
+            return;
+        };
+        let Some(seen) = self.sc_seen.iter().find(|s| s.whole == last_range).cloned() else {
+            return;
+        };
         let lefts: Option<Vec<_>> = lefts.iter().map(|l| range(l)).collect();
         let Some(lefts) = lefts else { return };
-        self.short_circuits.push(ShortCircuit { stmt_start, expr: whole, lefts, lhs: seen.lhs, rhs: seen.rhs, or: seen.or });
+        self.short_circuits.push(ShortCircuit {
+            stmt_start,
+            expr: whole,
+            lefts,
+            lhs: seen.lhs,
+            rhs: seen.rhs,
+            or: seen.or,
+        });
     }
 
     fn note_bare_declaration(&mut self, s: &Statement) {
         if let (StatementData::Declaration(_), Some(span)) = (&**s, s.span) {
             let r = span.range();
-            self.bare_declarations.push((usize::from(r.start()), usize::from(r.end())));
+            self.bare_declarations
+                .push((usize::from(r.start()), usize::from(r.end())));
         }
     }
 
@@ -918,13 +1127,24 @@ impl Checker {
                 if let InitializerData::Simple(e) = &**init {
                     let v = self.expr(e);
                     if self.err.is_none() && v.ty != Ty::Unknown && t != Ty::Unknown && v.ty != t {
-                        self.fail(format!("cannot convert from '{}' to '{}'", v.ty.name(), t.name()));
+                        self.fail(format!(
+                            "cannot convert from '{}' to '{}'",
+                            v.ty.name(),
+                            t.name()
+                        ));
                     }
                 }
                 if t != Ty::Scalar(B::Bool) && t != Ty::Unknown {
                     self.fail("a condition must be a bool");
                 }
-                self.declare_var(ident.as_str(), Sym { ty: t, ce: false, readonly: false });
+                self.declare_var(
+                    ident.as_str(),
+                    Sym {
+                        ty: t,
+                        ce: false,
+                        readonly: false,
+                    },
+                );
             }
         }
     }
@@ -946,8 +1166,13 @@ impl Checker {
                 if self.continues != continues {
                     if let (Some(s), Some(b), Some(c)) = (it.span, body.span, cond.span) {
                         let (s, b, c) = (s.range(), b.range(), c.range());
-                        let range = |r: std::ops::Range<_>| (usize::from(r.start), usize::from(r.end));
-                        self.do_whiles.push(DoWhile { stmt: range(s.start()..s.end()), body: range(b.start()..b.end()), cond: range(c.start()..c.end()) });
+                        let range =
+                            |r: std::ops::Range<_>| (usize::from(r.start), usize::from(r.end));
+                        self.do_whiles.push(DoWhile {
+                            stmt: range(s.start()..s.end()),
+                            body: range(b.start()..b.end()),
+                            cond: range(c.start()..c.end()),
+                        });
                     }
                 }
             }
@@ -987,8 +1212,15 @@ impl Checker {
                 }
                 if want == Ty::Void {
                     self.fail("a void function cannot return a value");
-                } else if want != Ty::Unknown && got.ty != Ty::Unknown && !self.same_type(&want, &got.ty) {
-                    self.fail(format!("cannot return '{}' from a '{}' function", got.ty.name(), want.name()));
+                } else if want != Ty::Unknown
+                    && got.ty != Ty::Unknown
+                    && !self.same_type(&want, &got.ty)
+                {
+                    self.fail(format!(
+                        "cannot return '{}' from a '{}' function",
+                        got.ty.name(),
+                        want.name()
+                    ));
                 }
             }
         }
@@ -997,7 +1229,10 @@ impl Checker {
     fn expect_bool(&mut self, e: &Expr, what: &str) {
         let v = self.expr(e);
         if self.err.is_none() && v.ty != Ty::Unknown && v.ty != Ty::Scalar(B::Bool) {
-            self.fail(format!("{what} must be a scalar bool, not '{}'", v.ty.name()));
+            self.fail(format!(
+                "{what} must be a scalar bool, not '{}'",
+                v.ty.name()
+            ));
         }
     }
 
@@ -1006,7 +1241,9 @@ impl Checker {
     /// Member paths of struct `name` whose values must match for two
     /// instances to be equal; nested structs are expanded.
     fn struct_leaves(&self, name: &str, prefix: &str, out: &mut Vec<String>) {
-        let Some(members) = self.structs.get(name) else { return };
+        let Some(members) = self.structs.get(name) else {
+            return;
+        };
         for (m, ty) in members {
             match ty {
                 Ty::Struct(n) => self.struct_leaves(n, &format!("{prefix}.{m}"), out),
@@ -1027,7 +1264,12 @@ impl Checker {
             ExprData::Variable(id) => {
                 let name = id.as_str();
                 match self.lookup(name) {
-                    Some(s) => E { ty: s.ty.clone(), ce: s.ce, lv: true, readonly: s.readonly },
+                    Some(s) => E {
+                        ty: s.ty.clone(),
+                        ce: s.ce,
+                        lv: true,
+                        readonly: s.readonly,
+                    },
                     None => {
                         if name.starts_with("gl_") || self.funcs.contains_key(name) {
                             E::unknown()
@@ -1056,7 +1298,10 @@ impl Checker {
                 let before = self.effects;
                 let b = self.expr(r);
                 if self.effects != before && matches!(&**op, BinaryOpData::And | BinaryOpData::Or) {
-                    let range = |e: &Expr| e.span.map(|s| (usize::from(s.range().start()), usize::from(s.range().end())));
+                    let range = |e: &Expr| {
+                        e.span
+                            .map(|s| (usize::from(s.range().start()), usize::from(s.range().end())))
+                    };
                     if let (Some(whole), Some(lhs), Some(rhs)) = (e.span, range(l), range(r)) {
                         let w = whole.range();
                         self.sc_seen.push(ScSeen {
@@ -1072,7 +1317,9 @@ impl Checker {
                 }
                 match binary(op, &a.ty, &b.ty) {
                     Ok(ty) => {
-                        if let (BinaryOpData::Equal | BinaryOpData::NonEqual, Ty::Struct(name)) = (&**op, &a.ty) {
+                        if let (BinaryOpData::Equal | BinaryOpData::NonEqual, Ty::Struct(name)) =
+                            (&**op, &a.ty)
+                        {
                             let mut leaves = Vec::new();
                             self.struct_leaves(name, "", &mut leaves);
                             let range = |n: &Expr| {
@@ -1090,10 +1337,19 @@ impl Checker {
                                 });
                             }
                         }
-                        E { ty, ce: a.ce && b.ce, lv: false, readonly: false }
+                        E {
+                            ty,
+                            ce: a.ce && b.ce,
+                            lv: false,
+                            readonly: false,
+                        }
                     }
                     Err(()) => {
-                        self.fail(format!("invalid operands '{}' and '{}' to a binary operator", a.ty.name(), b.ty.name()));
+                        self.fail(format!(
+                            "invalid operands '{}' and '{}' to a binary operator",
+                            a.ty.name(),
+                            b.ty.name()
+                        ));
                         E::unknown()
                     }
                 }
@@ -1102,14 +1358,23 @@ impl Checker {
                 let cond = self.expr(c);
                 self.last_cond_const = cond.ce;
                 if self.err.is_none() && cond.ty != Ty::Unknown && cond.ty != Ty::Scalar(B::Bool) {
-                    self.fail(format!("a ternary condition must be a scalar bool, not '{}'", cond.ty.name()));
+                    self.fail(format!(
+                        "a ternary condition must be a scalar bool, not '{}'",
+                        cond.ty.name()
+                    ));
                 }
                 let (x, y) = (self.expr(a), self.expr(b));
-                if self.err.is_none() && x.ty != Ty::Unknown && y.ty != Ty::Unknown && x.ty != y.ty {
+                if self.err.is_none() && x.ty != Ty::Unknown && y.ty != Ty::Unknown && x.ty != y.ty
+                {
                     self.fail("the two results of ?: must have the same type");
                 }
                 let cond_const = self.last_cond_const;
-                E { ty: x.ty, ce: cond_const && x.ce && y.ce, lv: false, readonly: false }
+                E {
+                    ty: x.ty,
+                    ce: cond_const && x.ce && y.ce,
+                    lv: false,
+                    readonly: false,
+                }
             }
             ExprData::Assignment(l, op, r) => {
                 self.effects += 1;
@@ -1134,13 +1399,21 @@ impl Checker {
                     Some(op) => match binary(op, &a.ty, &b.ty) {
                         Ok(t) => t,
                         Err(()) => {
-                            self.fail(format!("invalid operands '{}' and '{}' to a compound assignment", a.ty.name(), b.ty.name()));
+                            self.fail(format!(
+                                "invalid operands '{}' and '{}' to a compound assignment",
+                                a.ty.name(),
+                                b.ty.name()
+                            ));
                             return E::unknown();
                         }
                     },
                 };
                 if a.ty != Ty::Unknown && result != Ty::Unknown && !self.same_type(&a.ty, &result) {
-                    self.fail(format!("cannot convert from '{}' to '{}'", result.name(), a.ty.name()));
+                    self.fail(format!(
+                        "cannot convert from '{}' to '{}'",
+                        result.name(),
+                        a.ty.name()
+                    ));
                 }
                 E::value(a.ty)
             }
@@ -1163,7 +1436,12 @@ impl Checker {
                         Ty::Unknown
                     }
                 };
-                E { ty, ce: b.ce && i.ce, lv: b.lv, readonly: b.readonly }
+                E {
+                    ty,
+                    ce: b.ce && i.ce,
+                    lv: b.lv,
+                    readonly: b.readonly,
+                }
             }
             ExprData::Dot(base, field) => {
                 let b = self.expr(base);
@@ -1188,13 +1466,20 @@ impl Checker {
         if !v.lv {
             self.fail(format!("cannot {what} a value that is not an l-value"));
         } else if v.readonly {
-            self.fail(format!("cannot {what} a const, uniform, attribute or read-only variable"));
+            self.fail(format!(
+                "cannot {what} a const, uniform, attribute or read-only variable"
+            ));
         }
     }
 
     fn unary(&mut self, op: &UnaryOp, v: E) -> E {
         if self.err.is_some() || v.ty == Ty::Unknown {
-            return E { ty: Ty::Unknown, ce: v.ce, lv: false, readonly: false };
+            return E {
+                ty: Ty::Unknown,
+                ce: v.ce,
+                lv: false,
+                readonly: false,
+            };
         }
         match &**op {
             UnaryOpData::Inc | UnaryOpData::Dec => {
@@ -1209,13 +1494,23 @@ impl Checker {
                 if !matches!(v.ty.base(), Some(B::Int | B::Float)) {
                     self.fail(format!("cannot negate a '{}'", v.ty.name()));
                 }
-                E { ty: v.ty, ce: v.ce, lv: false, readonly: false }
+                E {
+                    ty: v.ty,
+                    ce: v.ce,
+                    lv: false,
+                    readonly: false,
+                }
             }
             UnaryOpData::Not => {
                 if v.ty != Ty::Scalar(B::Bool) {
                     self.fail(format!("'!' needs a scalar bool, not '{}'", v.ty.name()));
                 }
-                E { ty: Ty::Scalar(B::Bool), ce: v.ce, lv: false, readonly: false }
+                E {
+                    ty: Ty::Scalar(B::Bool),
+                    ce: v.ce,
+                    lv: false,
+                    readonly: false,
+                }
             }
             UnaryOpData::Complement => E::unknown(),
         }
@@ -1223,12 +1518,21 @@ impl Checker {
 
     fn select(&mut self, b: &E, field: &str) -> E {
         match &b.ty {
-            Ty::Unknown => E { ty: Ty::Unknown, ce: b.ce, lv: false, readonly: false },
+            Ty::Unknown => E {
+                ty: Ty::Unknown,
+                ce: b.ce,
+                lv: false,
+                readonly: false,
+            },
             Ty::Vec(base, n) => {
                 const SETS: [&str; 3] = ["xyzw", "rgba", "stpq"];
-                let set = SETS.iter().find(|s| field.chars().next().is_some_and(|c| s.contains(c)));
+                let set = SETS
+                    .iter()
+                    .find(|s| field.chars().next().is_some_and(|c| s.contains(c)));
                 let valid = set.is_some_and(|s| {
-                    field.chars().all(|c| s.find(c).is_some_and(|i| i < *n as usize))
+                    field
+                        .chars()
+                        .all(|c| s.find(c).is_some_and(|i| i < *n as usize))
                 }) && (1..=4).contains(&field.len());
                 if !valid {
                     self.fail(format!("'{field}': invalid vector swizzle"));
@@ -1236,13 +1540,29 @@ impl Checker {
                 }
                 let mut seen = std::collections::HashSet::new();
                 let distinct = field.chars().all(|c| seen.insert(c));
-                let ty = if field.len() == 1 { Ty::Scalar(*base) } else { Ty::Vec(*base, field.len() as u8) };
-                E { ty, ce: b.ce, lv: b.lv && distinct, readonly: b.readonly }
+                let ty = if field.len() == 1 {
+                    Ty::Scalar(*base)
+                } else {
+                    Ty::Vec(*base, field.len() as u8)
+                };
+                E {
+                    ty,
+                    ce: b.ce,
+                    lv: b.lv && distinct,
+                    readonly: b.readonly,
+                }
             }
             Ty::Struct(name) => {
-                let Some(fields) = self.structs.get(name) else { return E::unknown() };
+                let Some(fields) = self.structs.get(name) else {
+                    return E::unknown();
+                };
                 match fields.iter().find(|(n, _)| n == field) {
-                    Some((_, ty)) => E { ty: ty.clone(), ce: b.ce, lv: b.lv, readonly: b.readonly },
+                    Some((_, ty)) => E {
+                        ty: ty.clone(),
+                        ce: b.ce,
+                        lv: b.lv,
+                        readonly: b.readonly,
+                    },
                     None => {
                         self.fail(format!("'{field}': no such field in '{name}'"));
                         E::unknown()
@@ -1250,7 +1570,10 @@ impl Checker {
                 }
             }
             other => {
-                self.fail(format!("'{field}': cannot select a field of a '{}'", other.name()));
+                self.fail(format!(
+                    "'{field}': cannot select a field of a '{}'",
+                    other.name()
+                ));
                 E::unknown()
             }
         }
@@ -1266,43 +1589,67 @@ impl Checker {
             FunIdentifierData::TypeSpecifier(ts) => {
                 let target = self.ty_of_spec(ts);
                 self.constructor(&target, &vals);
-                if let ([Ty::Vec(B::Bool, m)], [arg], Some(b), Some(n)) =
-                    (&vals.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()[..], args, target.base(), target.comps())
-                {
+                if let ([Ty::Vec(B::Bool, m)], [arg], Some(b), Some(n)) = (
+                    &vals.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()[..],
+                    args,
+                    target.base(),
+                    target.comps(),
+                ) {
                     if b != B::Bool && n < *m as u32 && !matches!(target, Ty::Mat(_)) {
                         if let Some(span) = arg.span {
                             let r = span.range();
-                            self.bool_truncations.push((usize::from(r.start()), usize::from(r.end()), n as u8));
+                            self.bool_truncations.push((
+                                usize::from(r.start()),
+                                usize::from(r.end()),
+                                n as u8,
+                            ));
                         }
                     }
                 }
-                if let ([Ty::Scalar(B::Bool)], [arg], Some(b)) =
-                    (&vals.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()[..], args, target.base())
-                {
+                if let ([Ty::Scalar(B::Bool)], [arg], Some(b)) = (
+                    &vals.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()[..],
+                    args,
+                    target.base(),
+                ) {
                     if matches!(target, Ty::Vec(..) | Ty::Mat(_)) && b != B::Bool {
                         if let Some(span) = arg.span {
                             let r = span.range();
                             let cast = if b == B::Int { "int" } else { "float" };
-                            self.bool_widenings.push((usize::from(r.start()), usize::from(r.end()), cast));
+                            self.bool_widenings.push((
+                                usize::from(r.start()),
+                                usize::from(r.end()),
+                                cast,
+                            ));
                         }
                     }
                 }
-                E { ty: target, ce: all_const, lv: false, readonly: false }
+                E {
+                    ty: target,
+                    ce: all_const,
+                    lv: false,
+                    readonly: false,
+                }
             }
             FunIdentifierData::Expr(e) => {
-                let ExprData::Variable(name) = &***e else { return E::unknown() };
+                let ExprData::Variable(name) = &***e else {
+                    return E::unknown();
+                };
                 let name = name.as_str();
                 if self.structs.contains_key(name) {
                     let target = Ty::Struct(name.to_string());
                     self.constructor(&target, &vals);
-                    return E { ty: target, ce: all_const, lv: false, readonly: false };
+                    return E {
+                        ty: target,
+                        ce: all_const,
+                        lv: false,
+                        readonly: false,
+                    };
                 }
                 if let Some(overloads) = self.funcs.get(name) {
                     return self.user_call(name, overloads_snapshot(overloads), &vals, args);
                 }
-                let scalar = |n: usize| {
-                    vals.len() == n && vals.iter().all(|v| v.ty == Ty::Scalar(B::Float))
-                };
+                let scalar =
+                    |n: usize| vals.len() == n && vals.iter().all(|v| v.ty == Ty::Scalar(B::Float));
                 let helper = match name {
                     "dot" if scalar(2) => Some("c3d_dot1"),
                     "normalize" if scalar(1) => Some("c3d_normalize1"),
@@ -1313,20 +1660,31 @@ impl Checker {
                 };
                 if let (Some(helper), Some(span)) = (helper, e.span) {
                     let r = span.range();
-                    self.scalar_calls.push((usize::from(r.start()), usize::from(r.end()), helper));
+                    self.scalar_calls
+                        .push((usize::from(r.start()), usize::from(r.end()), helper));
                 }
                 self.builtin_call(name, &vals, all_const)
             }
         }
     }
 
-    fn user_call(&mut self, name: &str, overloads: Vec<(Ty, Vec<Param>)>, vals: &[E], args: &[Expr]) -> E {
+    fn user_call(
+        &mut self,
+        name: &str,
+        overloads: Vec<(Ty, Vec<Param>)>,
+        vals: &[E],
+        args: &[Expr],
+    ) -> E {
         if vals.iter().any(|v| v.ty == Ty::Unknown) {
             return E::unknown();
         }
         self.effects += 1;
         let matched = overloads.iter().find(|(_, params)| {
-            params.len() == vals.len() && params.iter().zip(vals).all(|(p, v)| self.same_type(&p.ty, &v.ty))
+            params.len() == vals.len()
+                && params
+                    .iter()
+                    .zip(vals)
+                    .all(|(p, v)| self.same_type(&p.ty, &v.ty))
         });
         let Some((ret, params)) = matched else {
             self.fail(format!("'{name}': no matching overloaded function"));
@@ -1334,13 +1692,17 @@ impl Checker {
         };
         for (p, v) in params.iter().zip(vals) {
             if p.pq != PQ::In && (!v.lv || v.readonly) {
-                self.fail(format!("'{name}': an out or inout argument must be a writable l-value"));
+                self.fail(format!(
+                    "'{name}': an out or inout argument must be a writable l-value"
+                ));
                 break;
             }
         }
         let mut written: Vec<&str> = Vec::new();
         for (p, a) in params.iter().zip(args) {
-            let ExprData::Variable(v) = &**a else { continue };
+            let ExprData::Variable(v) = &**a else {
+                continue;
+            };
             if p.pq == PQ::In {
                 continue;
             }
@@ -1376,7 +1738,9 @@ impl Checker {
                 self.fail(format!("'{name}' is only available in a vertex shader"));
             }
             ShaderStage::Vertex if is_texture && !lod && vals.len() == 3 => {
-                self.fail(format!("'{name}': a bias is not allowed in a vertex shader"));
+                self.fail(format!(
+                    "'{name}': a bias is not allowed in a vertex shader"
+                ));
             }
             _ => {}
         }
@@ -1389,7 +1753,12 @@ impl Checker {
             }
             _ => Ty::Unknown,
         };
-        E { ty, ce: all_const && !is_texture, lv: false, readonly: false }
+        E {
+            ty,
+            ce: all_const && !is_texture,
+            lv: false,
+            readonly: false,
+        }
     }
 
     fn constructor(&mut self, target: &Ty, vals: &[E]) {
@@ -1397,7 +1766,9 @@ impl Checker {
             return;
         }
         if let Ty::Struct(name) = target {
-            let Some(fields) = self.structs.get(name).cloned() else { return };
+            let Some(fields) = self.structs.get(name).cloned() else {
+                return;
+            };
             if fields.len() != vals.len() {
                 self.fail(format!("'{name}': wrong number of constructor arguments"));
             } else if fields
@@ -1425,7 +1796,11 @@ impl Checker {
                 Some(c) => total += c,
                 None if v.ty == Ty::Unknown => return,
                 None => {
-                    self.fail(format!("cannot construct a '{}' from a '{}'", target.name(), v.ty.name()));
+                    self.fail(format!(
+                        "cannot construct a '{}' from a '{}'",
+                        target.name(),
+                        v.ty.name()
+                    ));
                     return;
                 }
             }
@@ -1440,14 +1815,23 @@ impl Checker {
                 _ => c == 1 || matches!(vals[0].ty, Ty::Mat(_)) || c == need,
             };
             if !ok {
-                self.fail(format!("not enough data to construct a '{}'", target.name()));
+                self.fail(format!(
+                    "not enough data to construct a '{}'",
+                    target.name()
+                ));
             }
         } else {
             let last = vals.last().and_then(|v| v.ty.comps()).unwrap_or(0);
             if total < need {
-                self.fail(format!("not enough data to construct a '{}'", target.name()));
+                self.fail(format!(
+                    "not enough data to construct a '{}'",
+                    target.name()
+                ));
             } else if total - last >= need {
-                self.fail(format!("too many arguments to construct a '{}'", target.name()));
+                self.fail(format!(
+                    "too many arguments to construct a '{}'",
+                    target.name()
+                ));
             }
         }
     }
@@ -1456,9 +1840,9 @@ impl Checker {
 /// Number of parameters of a built-in taking float scalars or vectors.
 fn builtin_float_arity(name: &str) -> Option<usize> {
     match name {
-        "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "exp" | "log" | "exp2"
-        | "log2" | "sqrt" | "inversesqrt" | "abs" | "sign" | "floor" | "ceil" | "fract"
-        | "length" | "normalize" => Some(1),
+        "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "exp" | "log"
+        | "exp2" | "log2" | "sqrt" | "inversesqrt" | "abs" | "sign" | "floor" | "ceil"
+        | "fract" | "length" | "normalize" => Some(1),
         "atan" | "pow" | "mod" | "min" | "max" | "step" | "distance" | "dot" | "cross"
         | "reflect" => Some(2),
         "clamp" | "mix" | "smoothstep" | "faceforward" | "refract" => Some(3),
@@ -1467,7 +1851,10 @@ fn builtin_float_arity(name: &str) -> Option<usize> {
 }
 
 fn overloads_snapshot(overloads: &[Func]) -> Vec<(Ty, Vec<Param>)> {
-    overloads.iter().map(|f| (f.ret.clone(), f.params.clone())).collect()
+    overloads
+        .iter()
+        .map(|f| (f.ret.clone(), f.params.clone()))
+        .collect()
 }
 
 /// The result type of a binary operator, `Ok(Unknown)` when an operand is
@@ -1491,7 +1878,8 @@ fn binary(op: &BinaryOpData, l: &Ty, r: &Ty) -> Result<Ty, ()> {
                 Err(())
             }
         }
-        BinaryOpData::Lt | BinaryOpData::Gt | BinaryOpData::Lte | BinaryOpData::Gte => match (l, r) {
+        BinaryOpData::Lt | BinaryOpData::Gt | BinaryOpData::Lte | BinaryOpData::Gte => match (l, r)
+        {
             (Ty::Scalar(a), Ty::Scalar(b)) if a == b && *a != B::Bool => Ok(Ty::Scalar(B::Bool)),
             _ => Err(()),
         },
@@ -1535,17 +1923,37 @@ mod tests {
             ("", "if (1) {}", "an int condition"),
             ("uniform float u;", "if (u) {}", "a float condition"),
             ("", "float f = 1;", "int to float"),
-            ("", "vec3 v = vec3(vec2(1.0));", "a vec3 from too few components"),
-            ("", "vec2 v = vec2(1.0, 2.0, 3.0);", "too many constructor arguments"),
+            (
+                "",
+                "vec3 v = vec3(vec2(1.0));",
+                "a vec3 from too few components",
+            ),
+            (
+                "",
+                "vec2 v = vec2(1.0, 2.0, 3.0);",
+                "too many constructor arguments",
+            ),
             ("", "vec4 v = ivec4(1);", "ivec4 to vec4"),
-            ("", "float a = 1.0; const float b = a;", "const from a variable"),
+            (
+                "",
+                "float a = 1.0; const float b = a;",
+                "const from a variable",
+            ),
             ("", "const float b;", "const without an initializer"),
             ("", "const float k = 1.0; k = 2.0;", "assign to a const"),
             ("uniform float u;", "u = 1.0;", "assign to a uniform"),
             ("", "int a; float a;", "redeclaration"),
             ("", "float x = y;", "undeclared identifier"),
-            ("", "if (true) float a = 1.0; float b = a;", "a declaration scoped to an if"),
-            ("", "for (int i = 0; i < 2; i++) { int i = 1; }", "redeclaring a for variable"),
+            (
+                "",
+                "if (true) float a = 1.0; float b = a;",
+                "a declaration scoped to an if",
+            ),
+            (
+                "",
+                "for (int i = 0; i < 2; i++) { int i = 1; }",
+                "redeclaring a for variable",
+            ),
             ("", "float f = 1.0 + 1;", "float + int"),
             ("", "vec3 a = vec3(1.0) * vec4(1.0);", "vec3 * vec4"),
             ("", "bool b = 1.0 && true;", "float && bool"),
@@ -1556,24 +1964,63 @@ mod tests {
             ("", "float gl_Foo = 1.0;", "a gl_ identifier"),
             ("float f() { return 1; }", "", "return type mismatch"),
             ("void f() { return 1.0; }", "", "value from a void function"),
-            ("float f() { return; }", "", "no value from a non-void function"),
-            ("float f(float a); float f(int a); void g() { f(true); }", "", "no matching overload"),
-            ("uniform float f();", "", "storage qualifier on a return type"),
+            (
+                "float f() { return; }",
+                "",
+                "no value from a non-void function",
+            ),
+            (
+                "float f(float a); float f(int a); void g() { f(true); }",
+                "",
+                "no matching overload",
+            ),
+            (
+                "uniform float f();",
+                "",
+                "storage qualifier on a return type",
+            ),
             ("", "uniform float u;", "a uniform inside a function"),
-            ("float sin(float x) { return x; }", "", "redefining a built-in"),
+            (
+                "float sin(float x) { return x; }",
+                "",
+                "redefining a built-in",
+            ),
             ("lowp varying float x;", "", "precision before storage"),
-            ("float f(lowp in float x) { return x; }", "", "precision before a parameter qualifier"),
-            ("float f(in const float x) { return x; }", "", "const after a parameter direction"),
+            (
+                "float f(lowp in float x) { return x; }",
+                "",
+                "precision before a parameter qualifier",
+            ),
+            (
+                "float f(in const float x) { return x; }",
+                "",
+                "const after a parameter direction",
+            ),
             ("float f(vec3 a[]);", "", "an unsized array parameter"),
-            ("struct S { float a[2]; }; S f() { S s; return s; }", "", "returning a struct with an array"),
-            ("", "float a = texture2DLod(s, vec2(0.0), 0.0).x;", "Lod in a fragment shader"),
+            (
+                "struct S { float a[2]; }; S f() { S s; return s; }",
+                "",
+                "returning a struct with an array",
+            ),
+            (
+                "",
+                "float a = texture2DLod(s, vec2(0.0), 0.0).x;",
+                "Lod in a fragment shader",
+            ),
         ];
         for (globals, body, what) in cases {
             let src = frag(&format!("uniform sampler2D s;\n{globals}"), body);
-            assert!(!accepts(&src, ShaderStage::Fragment), "should reject {what}:\n{src}");
+            assert!(
+                !accepts(&src, ShaderStage::Fragment),
+                "should reject {what}:\n{src}"
+            );
         }
-        let vertex_bias = "uniform sampler2D s;\nvoid main() { gl_Position = texture2D(s, vec2(0.0), 1.0); }\n";
-        assert!(!accepts(vertex_bias, ShaderStage::Vertex), "a bias in a vertex shader");
+        let vertex_bias =
+            "uniform sampler2D s;\nvoid main() { gl_Position = texture2D(s, vec2(0.0), 1.0); }\n";
+        assert!(
+            !accepts(vertex_bias, ShaderStage::Vertex),
+            "a bias in a vertex shader"
+        );
         assert!(
             !accepts("void main() { discard; }", ShaderStage::Vertex),
             "discard in a vertex shader"
@@ -1584,24 +2031,57 @@ mod tests {
     fn valid_shaders_are_accepted() {
         let cases: &[(&str, &str)] = &[
             ("", "bool b = true; if (b && 1.0 < 2.0) {}"),
-            ("", "float f = 1.0; vec3 v = vec3(f); vec4 w = vec4(v, f); mat2 m = mat2(1.0);"),
-            ("", "vec3 v = vec3(vec4(1.0)); vec2 u = vec2(vec3(1.0)); float f = float(vec2(1.0));"),
+            (
+                "",
+                "float f = 1.0; vec3 v = vec3(f); vec4 w = vec4(v, f); mat2 m = mat2(1.0);",
+            ),
+            (
+                "",
+                "vec3 v = vec3(vec4(1.0)); vec2 u = vec2(vec3(1.0)); float f = float(vec2(1.0));",
+            ),
             ("", "vec2 a = vec2(1.0, vec3(1.0));"),
-            ("", "const float k = 1.0; const vec2 c = vec2(k, k * 2.0); float f = c.y;"),
+            (
+                "",
+                "const float k = 1.0; const vec2 c = vec2(k, k * 2.0); float f = c.y;",
+            ),
             ("", "const bool b = false ? true : (true ? true : false);"),
             ("", "const float m = sqrt(4.0); float f = m;"),
             ("", "vec2 v = vec2(1.0); v.x = 1.0; v.xy = vec2(1.0);"),
             ("", "float f = 1.0; { float f = 2.0; }"),
-            ("", "mat3 m = mat3(1.0); vec3 v = m * vec3(1.0) + vec3(1.0) * m; float x = m[1][2];"),
+            (
+                "",
+                "mat3 m = mat3(1.0); vec3 v = m * vec3(1.0) + vec3(1.0) * m; float x = m[1][2];",
+            ),
             ("int sin(int a) { return -a; }", "int i = sin(1);"),
-            ("float f(const float a) { float b = a; return b; }", "float x = f(1.0);"),
-            ("float f(float a); float f(float a) { return a; }", "float x = f(1.0);"),
-            ("float f(float x) { float x2 = x; { float x = 1.0; } return x2; }", ""),
-            ("struct S { vec2 p; float w; }; uniform S s;", "S t = S(vec2(0.0), 1.0); float x = t.p.y + s.w;"),
-            ("", "for (int i = 0; i < 4; i++) { if (i == 2) break; continue; }"),
-            ("uniform sampler2D s;", "vec4 c = texture2D(s, vec2(0.0)); vec4 d = texture2DProj(s, vec3(0.5));"),
+            (
+                "float f(const float a) { float b = a; return b; }",
+                "float x = f(1.0);",
+            ),
+            (
+                "float f(float a); float f(float a) { return a; }",
+                "float x = f(1.0);",
+            ),
+            (
+                "float f(float x) { float x2 = x; { float x = 1.0; } return x2; }",
+                "",
+            ),
+            (
+                "struct S { vec2 p; float w; }; uniform S s;",
+                "S t = S(vec2(0.0), 1.0); float x = t.p.y + s.w;",
+            ),
+            (
+                "",
+                "for (int i = 0; i < 4; i++) { if (i == 2) break; continue; }",
+            ),
+            (
+                "uniform sampler2D s;",
+                "vec4 c = texture2D(s, vec2(0.0)); vec4 d = texture2DProj(s, vec3(0.5));",
+            ),
             ("varying lowp vec4 v;", "vec4 c = v;"),
-            ("float f(const in lowp float x) { return x; }", "float y = f(1.0);"),
+            (
+                "float f(const in lowp float x) { return x; }",
+                "float y = f(1.0);",
+            ),
             ("precision highp int;", "int i = 1; i++; i += 2;"),
         ];
         for (globals, body) in cases {

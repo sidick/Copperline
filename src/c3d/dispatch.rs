@@ -940,7 +940,9 @@ impl Context {
                 Some(ring::Step::Error(err)) => {
                     if log::log_enabled!(log::Level::Debug) {
                         let at = err.offset as usize;
-                        let hdr = ring.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                        let hdr = ring
+                            .get(at..at + 4)
+                            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
                         let words: Vec<String> = (1..(hdr & 0xFFFF).min(12) as usize)
                             .filter_map(|w| ring.get(at + w * 4..at + w * 4 + 4))
                             .map(|b| format!("{:#x}", u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
@@ -1035,7 +1037,10 @@ impl Context {
     }
 
     fn latch_protocol_error(&mut self, code: ErrorCode, offset: u32) {
-        log::warn!("c3d: protocol error {code:?} at ring offset {offset:#x} in {}", self.last_command);
+        log::warn!(
+            "c3d: protocol error {code:?} at ring offset {offset:#x} in {}",
+            self.last_command
+        );
         if self.error_code == 0 {
             self.error_code = code as u32;
             self.error_offset = offset;
@@ -1534,7 +1539,8 @@ impl Context {
                         let x_ok = x % 4 == 0;
                         let y_ok = y % 4 == 0;
                         let w_ok = width % 4 == 0 || x.checked_add(width) == Some(existing.width);
-                        let h_ok = height % 4 == 0 || y.checked_add(height) == Some(existing.height);
+                        let h_ok =
+                            height % 4 == 0 || y.checked_add(height) == Some(existing.height);
                         if !(x_ok && y_ok && w_ok && h_ok) {
                             self.latch_protocol_error(ErrorCode::BadArg, start);
                             return;
@@ -1844,7 +1850,8 @@ impl Context {
                         let x_ok = x % 4 == 0;
                         let y_ok = y % 4 == 0;
                         let w_ok = width % 4 == 0 || x.checked_add(width) == Some(existing.width);
-                        let h_ok = height % 4 == 0 || y.checked_add(height) == Some(existing.height);
+                        let h_ok =
+                            height % 4 == 0 || y.checked_add(height) == Some(existing.height);
                         if !(x_ok && y_ok && w_ok && h_ok) {
                             self.latch_protocol_error(ErrorCode::BadArg, start);
                             return;
@@ -2377,9 +2384,13 @@ impl Context {
                         .framebuffer_attach_renderbuffer(target, attachment, renderbuffer)
                 {
                     self.latch_protocol_error(code, start);
-                } else if let Some((stencil, depth)) = self.state.framebuffer_stencil_merge(target) {
-                    if let Some(state::RenderbufferStorage::DepthStencil { width, height, samples }) =
-                        self.state.renderbuffer(depth).and_then(|rb| rb.storage)
+                } else if let Some((stencil, depth)) = self.state.framebuffer_stencil_merge(target)
+                {
+                    if let Some(state::RenderbufferStorage::DepthStencil {
+                        width,
+                        height,
+                        samples,
+                    }) = self.state.renderbuffer(depth).and_then(|rb| rb.storage)
                     {
                         out.push(RenderOp::MergeStencil {
                             stencil,
@@ -2975,7 +2986,11 @@ mod tests {
             out,
             vec![RenderOp::Rekey {
                 namespace: state::Namespace::Private(0),
-                rekey: state::Rekey { kind: state::RekeyKind::Surface, old: 1, new: 0 },
+                rekey: state::Rekey {
+                    kind: state::RekeyKind::Surface,
+                    old: 1,
+                    new: 0
+                },
             }]
         );
         assert_eq!(ctx.error_code, ErrorCode::NoSurface as u32);
@@ -3583,7 +3598,11 @@ mod tests {
         ctx.submit(&ring, total, &config(), &mut out);
         let drop3 = RenderOp::Rekey {
             namespace: state::Namespace::Private(0),
-            rekey: state::Rekey { kind: state::RekeyKind::Program, old: 3, new: 0 },
+            rekey: state::Rekey {
+                kind: state::RekeyKind::Program,
+                old: 3,
+                new: 0,
+            },
         };
         assert_eq!(out, vec![drop3.clone(), drop3]);
     }
@@ -3733,8 +3752,15 @@ mod tests {
         let mut out = Vec::new();
         let total = (create.len() + define.len() + undefine.len()) as u32;
         ctx.submit(&ring, total, &config(), &mut out);
-        assert_eq!(ctx.error_code, 0, "a zero-size image is not a protocol error");
-        assert_eq!(out.len(), 2, "the definition, then the release of its storage");
+        assert_eq!(
+            ctx.error_code, 0,
+            "a zero-size image is not a protocol error"
+        );
+        assert_eq!(
+            out.len(),
+            2,
+            "the definition, then the release of its storage"
+        );
         assert!(matches!(out[0], RenderOp::TexImage { .. }));
         assert_eq!(
             out[1],
@@ -3810,7 +3836,8 @@ mod tests {
         let mut out = Vec::new();
         ctx.submit(&ring, total, &config(), &mut out);
         assert!(
-            out.iter().all(|op| !matches!(op, RenderOp::TexGenerateMips { .. })),
+            out.iter()
+                .all(|op| !matches!(op, RenderOp::TexGenerateMips { .. })),
             "no GPU chain for a refused one: {out:?}"
         );
         assert_eq!(ctx.state.gl_error(), GlError::OutOfMemory.to_gl());
@@ -3834,7 +3861,8 @@ mod tests {
         ctx.submit(&ring, total, &config(), &mut out);
         assert_eq!(ctx.error_code, ErrorCode::BadArg as u32);
         assert!(
-            out.iter().all(|op| !matches!(op, RenderOp::TexCopyImageFace { .. })),
+            out.iter()
+                .all(|op| !matches!(op, RenderOp::TexCopyImageFace { .. })),
             "no copy op for a refused format"
         );
     }

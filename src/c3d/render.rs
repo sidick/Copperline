@@ -4484,7 +4484,9 @@ fn module_uniforms(module: &naga::Module) -> Vec<UniformDecl> {
         if gv.space != naga::AddressSpace::Uniform {
             continue;
         }
-        let Some(binding) = gv.binding.as_ref().map(|b| b.binding) else { continue };
+        let Some(binding) = gv.binding.as_ref().map(|b| b.binding) else {
+            continue;
+        };
         // The stage's packed block: one uniform per member.
         if gv.name.is_none() {
             if let naga::TypeInner::Struct { members, .. } = &module.types[gv.ty].inner {
@@ -4492,13 +4494,21 @@ fn module_uniforms(module: &naga::Module) -> Vec<UniformDecl> {
                     for m in members {
                         let Some(name) = m.name.clone() else { continue };
                         let size = module.types[m.ty].inner.size(module.to_ctx());
-                        decls.extend(uniform_decl(module, name, binding, m.ty, Some((m.offset, size))));
+                        decls.extend(uniform_decl(
+                            module,
+                            name,
+                            binding,
+                            m.ty,
+                            Some((m.offset, size)),
+                        ));
                     }
                 }
             }
             continue;
         }
-        let Some(name) = gv.name.clone() else { continue };
+        let Some(name) = gv.name.clone() else {
+            continue;
+        };
         if name == "c3d_fb_height" || name == "c3d_vflip" || name == "c3d_depth_range" {
             continue;
         }
@@ -4586,7 +4596,9 @@ fn packed_uniform_block(module: &naga::Module) -> Option<(u32, u32)> {
         if ty.name.as_deref() != Some(glsl::UNIFORM_BLOCK_NAME) {
             return None;
         }
-        let naga::TypeInner::Struct { span, .. } = &ty.inner else { return None };
+        let naga::TypeInner::Struct { span, .. } = &ty.inner else {
+            return None;
+        };
         Some((gv.binding.as_ref()?.binding, *span))
     })
 }
@@ -5024,7 +5036,10 @@ fn select_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), RenderError> {
 /// either.
 pub fn probe_bc_compression_supported() -> bool {
     select_adapter()
-        .map(|(_, a)| a.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC))
+        .map(|(_, a)| {
+            a.features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        })
         .unwrap_or(false)
 }
 
@@ -5239,32 +5254,31 @@ impl Renderer {
             label: Some("c3d depth-read shader"),
             source: wgpu::ShaderSource::Wgsl(DEPTH_READ_WGSL.into()),
         });
-        let depth_read_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("c3d depth-read pipeline"),
-                layout: Some(&depth_read_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &depth_read_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &depth_read_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
+        let depth_read_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("c3d depth-read pipeline"),
+            layout: Some(&depth_read_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &depth_read_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &depth_read_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R32Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         // The single-sample depth blit -- see [`DEPTH_BLIT_WGSL`].
         let bind_group_layout_depth_blit =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5302,34 +5316,33 @@ impl Renderer {
             label: Some("c3d depth-blit shader"),
             source: wgpu::ShaderSource::Wgsl(DEPTH_BLIT_WGSL.into()),
         });
-        let depth_blit_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("c3d depth-blit pipeline"),
-                layout: Some(&depth_blit_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &depth_blit_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &depth_blit_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
+        let depth_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("c3d depth-blit pipeline"),
+            layout: Some(&depth_blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &depth_blit_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &depth_blit_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         // `TEX_IMAGE`/`TEX_SUBIMAGE` against a `DEPTH`-format texture
         // (G8) -- see [`DEPTH_UPLOAD_WGSL`]'s doc comment.
         // `filterable: false`: `R32Float` (the throwaway upload
@@ -5821,7 +5834,9 @@ impl Renderer {
         // A texture-to-texture copy must take every aspect, which would
         // overwrite the depth plane too: go through a buffer, which can
         // name the stencil aspect alone.
-        let row = size.width.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let row = size
+            .width
+            .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("c3d merge stencil staging"),
             size: u64::from(row) * u64::from(size.height),
@@ -5846,11 +5861,17 @@ impl Renderer {
             });
         encoder.copy_texture_to_buffer(
             plane(&s.0),
-            wgpu::TexelCopyBufferInfo { buffer: &staging, layout },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout,
+            },
             size,
         );
         encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo { buffer: &staging, layout },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout,
+            },
             plane(&d.0),
             size,
         );
@@ -6397,11 +6418,12 @@ impl Renderer {
         // -- `TEXTURE_MAX_ANISOTROPY_EXT` has never been an error to set
         // on a `NEAREST`-filtered texture in real GL either, it simply
         // has nothing to anisotropically filter between.
-        let anisotropy = if filter == wgpu::FilterMode::Linear && mag_filter == wgpu::FilterMode::Linear {
-            anisotropy
-        } else {
-            1
-        };
+        let anisotropy =
+            if filter == wgpu::FilterMode::Linear && mag_filter == wgpu::FilterMode::Linear {
+                anisotropy
+            } else {
+                1
+            };
         let key = (wrap_s, wrap_t, filter, mag_filter, mipmap, anisotropy);
         self.sampler_cache.entry(key).or_insert_with(|| {
             self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -6841,9 +6863,19 @@ impl Renderer {
         // standing in alone (see this function's doc comment). Neither
         // active normalises to the untextured default.
         let (textured, tex_env, tex0_source, tex0_lod_bias_bits) = if unit0_active {
-            (true, env0, TexCoordSourceKey::Texcoord0, lod_bias0.to_bits())
+            (
+                true,
+                env0,
+                TexCoordSourceKey::Texcoord0,
+                lod_bias0.to_bits(),
+            )
         } else if unit1_active {
-            (true, env1, TexCoordSourceKey::Texcoord1, lod_bias1.to_bits())
+            (
+                true,
+                env1,
+                TexCoordSourceKey::Texcoord1,
+                lod_bias1.to_bits(),
+            )
         } else {
             (
                 false,
@@ -6856,7 +6888,11 @@ impl Renderer {
         // once -- unit 1 alone is the primary-stage case above, not this
         // one.
         let textured1 = unit0_active && unit1_active;
-        let tex1_lod_bias_bits = if textured1 { lod_bias1.to_bits() } else { 0.0f32.to_bits() };
+        let tex1_lod_bias_bits = if textured1 {
+            lod_bias1.to_bits()
+        } else {
+            0.0f32.to_bits()
+        };
         let tex_env1 = if textured1 {
             env1
         } else {
@@ -7421,7 +7457,11 @@ impl Renderer {
             mask & proto::CLEAR_MASK_STENCIL != 0 && (scissor_rect.is_some() || !stencil_mask_full);
 
         let [r, g, b, a] = state.raster.clear_color;
-        let a = if Self::draw_target_lacks_alpha(state) { 1.0 } else { a };
+        let a = if Self::draw_target_lacks_alpha(state) {
+            1.0
+        } else {
+            a
+        };
         let load_color = if mask & proto::CLEAR_MASK_COLOR != 0 && !color_needs_draw {
             wgpu::LoadOp::Clear(wgpu::Color {
                 r: r as f64,
@@ -8086,9 +8126,8 @@ impl Renderer {
         // `Rgba16Float` source (G8's `RGBA16F` colour attachment),
         // quantizing it to `u8` RGBA8 exactly as `READ_PIXELS` does for
         // the same source format.
-        let src_rgba = self.copy_texture_rect_to_cpu_rgba8(
-            src, src_format, src_z, src_level, sx, sy, sw, sh,
-        )?;
+        let src_rgba =
+            self.copy_texture_rect_to_cpu_rgba8(src, src_format, src_z, src_level, sx, sy, sw, sh)?;
         let mut out = vec![0u8; (dw * dh * 4) as usize];
         let bilinear = filter == proto::BLIT_FILTER_LINEAR;
         for oy in 0..dh {
@@ -8336,7 +8375,10 @@ impl Renderer {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("c3d depth-blit params"),
-                contents: &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(),
+                contents: &words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<u8>>(),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -8621,7 +8663,12 @@ impl Renderer {
     /// when it is a renderbuffer (`None` for a texture, which keeps its RGBA8
     /// storage's alpha, or no attachment).
     fn framebuffer_alpha_bits(state: &State, fb: u32, slot: Option<usize>) -> Option<u32> {
-        let attachment = state.framebuffer(fb)?.colors.get(slot?).copied().flatten()?;
+        let attachment = state
+            .framebuffer(fb)?
+            .colors
+            .get(slot?)
+            .copied()
+            .flatten()?;
         let (id, face, level) = match attachment {
             state::FramebufferAttachment::Renderbuffer(_) => (0, 0, 0),
             state::FramebufferAttachment::Texture { id, level } => (id, 0, level),
@@ -8642,7 +8689,9 @@ impl Renderer {
             return None;
         };
         match state.renderbuffer(rb)?.storage? {
-            state::RenderbufferStorage::Color { format, .. } => Some(surface_format_alpha_bits(format)),
+            state::RenderbufferStorage::Color { format, .. } => {
+                Some(surface_format_alpha_bits(format))
+            }
             _ => None,
         }
     }
@@ -8659,7 +8708,9 @@ impl Renderer {
                 .surface(state.draw_surface())
                 .is_some_and(|s| surface_format_alpha_bits(s.format) == 0);
         }
-        let slot = state.framebuffer(fb).and_then(|f| f.draw_buffers.first().copied().flatten());
+        let slot = state
+            .framebuffer(fb)
+            .and_then(|f| f.draw_buffers.first().copied().flatten());
         Self::framebuffer_alpha_bits(state, fb, slot) == Some(0)
     }
 
@@ -8719,10 +8770,16 @@ impl Renderer {
         // A mix of both is split by `constant_source_scale`, which moves
         // the source factor into the shader, leaving one kind here.
         let is_alpha = |f: BlendFactor| {
-            matches!(f, BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha)
+            matches!(
+                f,
+                BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha
+            )
         };
         let is_color = |f: BlendFactor| {
-            matches!(f, BlendFactor::ConstantColor | BlendFactor::OneMinusConstantColor)
+            matches!(
+                f,
+                BlendFactor::ConstantColor | BlendFactor::OneMinusConstantColor
+            )
         };
         let (s, d) = (Self::effective_src_rgb(state), state.raster.blend_dst_rgb);
         if (is_alpha(s) || is_alpha(d)) && !is_color(s) && !is_color(d) {
@@ -9301,7 +9358,15 @@ impl Renderer {
         let sampler_key = if key.textured {
             let obj = state.texture(primary_bound_tex);
             let (ws, wt, min, mag, aniso) = obj
-                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.mag_filter, t.max_anisotropy))
+                .map(|t| {
+                    (
+                        t.wrap_s,
+                        t.wrap_t,
+                        t.min_filter,
+                        t.mag_filter,
+                        t.max_anisotropy,
+                    )
+                })
                 .unwrap_or((
                     TexWrap::Repeat,
                     TexWrap::Repeat,
@@ -9329,7 +9394,15 @@ impl Renderer {
         let sampler_key1 = if key.textured1 {
             let obj = state.texture(bound_tex1);
             let (ws, wt, min, mag, aniso) = obj
-                .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.mag_filter, t.max_anisotropy))
+                .map(|t| {
+                    (
+                        t.wrap_s,
+                        t.wrap_t,
+                        t.min_filter,
+                        t.mag_filter,
+                        t.max_anisotropy,
+                    )
+                })
                 .unwrap_or((
                     TexWrap::Repeat,
                     TexWrap::Repeat,
@@ -9604,7 +9677,8 @@ impl Renderer {
         if format.is_compressed() {
             // G9, BC1/BC2/BC3: no palette, no per-texel decode at all --
             // see `decode_wire_compressed`'s own doc comment.
-            let blocks = decode_wire_compressed(format, width, height, row_bytes, data, mem, "TEX_IMAGE")?;
+            let blocks =
+                decode_wire_compressed(format, width, height, row_bytes, data, mem, "TEX_IMAGE")?;
             return self.define_bc_texture_level_generic(
                 namespace,
                 id,
@@ -9682,7 +9756,8 @@ impl Renderer {
             .texture_depth
             .get(&(namespace, id))
             .map(|(_, w, h)| (*w, *h));
-        let (full_w, full_h) = existing.unwrap_or((x.saturating_add(width), y.saturating_add(height)));
+        let (full_w, full_h) =
+            existing.unwrap_or((x.saturating_add(width), y.saturating_add(height)));
         let full_depths: Vec<f32> = if x == 0 && y == 0 && width == full_w && height == full_h {
             depths.to_vec()
         } else {
@@ -10036,7 +10111,16 @@ impl Renderer {
             let block_bytes = tex_format_block_bytes(format) as u32;
             let texture = &self.textures[&key].texture;
             write_blocks_face(
-                &self.queue, texture, 0, level, x, y, width, height, &blocks, block_bytes,
+                &self.queue,
+                texture,
+                0,
+                level,
+                x,
+                y,
+                width,
+                height,
+                &blocks,
+                block_bytes,
             );
             return Ok(());
         }
@@ -10228,7 +10312,16 @@ impl Renderer {
             let block_bytes = tex_format_block_bytes(format) as u32;
             let texture = &self.textures[&key].texture;
             write_blocks_face(
-                &self.queue, texture, face, level, x, y, width, height, &blocks, block_bytes,
+                &self.queue,
+                texture,
+                face,
+                level,
+                x,
+                y,
+                width,
+                height,
+                &blocks,
+                block_bytes,
             );
             return Ok(());
         }
@@ -10935,7 +11028,8 @@ impl Renderer {
                     }
                     let w = mip_extent(tex.width, lvl);
                     let h = mip_extent(tex.height, lvl);
-                    let data = self.copy_blocks_to_cpu_face(&tex.texture, f, lvl, w, h, block_bytes)?;
+                    let data =
+                        self.copy_blocks_to_cpu_face(&tex.texture, f, lvl, w, h, block_bytes)?;
                     carried.push((f, lvl, w, h, data));
                 }
             }
@@ -10954,7 +11048,18 @@ impl Renderer {
             view_formats: &[],
         });
         for (f, lvl, w, h, blocks) in &carried {
-            write_blocks_face(&self.queue, &texture, *f, *lvl, 0, 0, *w, *h, blocks, block_bytes);
+            write_blocks_face(
+                &self.queue,
+                &texture,
+                *f,
+                *lvl,
+                0,
+                0,
+                *w,
+                *h,
+                blocks,
+                block_bytes,
+            );
         }
         write_blocks_face(
             &self.queue,
@@ -11480,7 +11585,9 @@ impl Renderer {
                 // back 0 or 1.
                 let read_fb = state.read_framebuffer();
                 let alpha_bits = if read_fb == 0 {
-                    state.surface(state.draw_surface()).map(|s| surface_format_alpha_bits(s.format))
+                    state
+                        .surface(state.draw_surface())
+                        .map(|s| surface_format_alpha_bits(s.format))
                 } else {
                     let slot = state.framebuffer(read_fb).and_then(|f| f.read_buffer);
                     Self::framebuffer_alpha_bits(state, read_fb, slot)
@@ -11654,7 +11761,9 @@ impl Renderer {
             match glsl::compile_cube(&source, shader_stage(kind), true) {
                 glsl::CompileResult::Ok(m) => Some(m),
                 glsl::CompileResult::Err(e) => {
-                    log::warn!("c3d: non-seamless cube variant of shader {id} failed to compile: {e}");
+                    log::warn!(
+                        "c3d: non-seamless cube variant of shader {id} failed to compile: {e}"
+                    );
                     None
                 }
             }
@@ -11715,8 +11824,12 @@ impl Renderer {
         };
         let mismatch = match (vertex, fragment) {
             (Some(v), Some(f)) => match (
-                self.shaders.get(&(namespace, v)).and_then(|s| s.compiled.as_ref()),
-                self.shaders.get(&(namespace, f)).and_then(|s| s.compiled.as_ref()),
+                self.shaders
+                    .get(&(namespace, v))
+                    .and_then(|s| s.compiled.as_ref()),
+                self.shaders
+                    .get(&(namespace, f))
+                    .and_then(|s| s.compiled.as_ref()),
             ) {
                 (Some(glsl::CompileResult::Ok(vs)), Some(glsl::CompileResult::Ok(fs))) => {
                     glsl::varying_type_mismatch(vs, fs)
@@ -11725,24 +11838,24 @@ impl Renderer {
             },
             _ => None,
         };
-        let (mut link_status, mut info_log) = match (vertex, compiled(vertex), fragment, compiled(fragment))
-        {
-            (Some(_), Some(true), Some(_), Some(true)) if mismatch.is_some() => {
-                (false, mismatch.unwrap_or_default())
-            }
-            (Some(_), Some(true), Some(_), Some(true)) => (true, String::new()),
-            (None, _, _, _) => (false, "no vertex shader attached".to_string()),
-            (_, _, None, _) => (false, "no fragment shader attached".to_string()),
-            (_, Some(false), _, _) => (
-                false,
-                "vertex shader did not compile successfully".to_string(),
-            ),
-            (_, _, _, Some(false)) => (
-                false,
-                "fragment shader did not compile successfully".to_string(),
-            ),
-            _ => (false, "attached shader has not been compiled".to_string()),
-        };
+        let (mut link_status, mut info_log) =
+            match (vertex, compiled(vertex), fragment, compiled(fragment)) {
+                (Some(_), Some(true), Some(_), Some(true)) if mismatch.is_some() => {
+                    (false, mismatch.unwrap_or_default())
+                }
+                (Some(_), Some(true), Some(_), Some(true)) => (true, String::new()),
+                (None, _, _, _) => (false, "no vertex shader attached".to_string()),
+                (_, _, None, _) => (false, "no fragment shader attached".to_string()),
+                (_, Some(false), _, _) => (
+                    false,
+                    "vertex shader did not compile successfully".to_string(),
+                ),
+                (_, _, _, Some(false)) => (
+                    false,
+                    "fragment shader did not compile successfully".to_string(),
+                ),
+                _ => (false, "attached shader has not been compiled".to_string()),
+            };
         // Computed defensively (no unwrap/panic on an internal invariant
         // slipping): if a module genuinely can't be found despite
         // link_status being true, the program just reports an empty
@@ -11925,7 +12038,8 @@ impl Renderer {
             .skip(slot.attrib_count as usize)
             .enumerate()
         {
-            slot.uniform_values.insert(i as u32, default_uniform_blob(entry));
+            slot.uniform_values
+                .insert(i as u32, default_uniform_blob(entry));
         }
         slot.sampler_bindings.clear();
         Ok(())
@@ -12025,7 +12139,8 @@ impl Renderer {
             .skip(slot.attrib_count as usize)
             .enumerate()
         {
-            slot.uniform_values.insert(i as u32, default_uniform_blob(entry));
+            slot.uniform_values
+                .insert(i as u32, default_uniform_blob(entry));
         }
         slot.sampler_bindings.clear();
         Ok(())
@@ -12146,7 +12261,11 @@ impl Renderer {
             .chunks_exact(4)
             .map(|w| [w[0], w[1], w[2], w[3]])
             .collect();
-        let per_elem = if count == 0 { comps } else { (words.len() / count as usize).min(comps) };
+        let per_elem = if count == 0 {
+            comps
+        } else {
+            (words.len() / count as usize).min(comps)
+        };
         for j in 0..count as usize {
             let element = first + j;
             if element >= array_size {
@@ -12174,7 +12293,8 @@ impl Renderer {
             }
             native.resize(stride.max(elem_in.min(stride)), 0);
             let at = element * stride;
-            blob[at..at + stride.min(native.len())].copy_from_slice(&native[..stride.min(native.len())]);
+            blob[at..at + stride.min(native.len())]
+                .copy_from_slice(&native[..stride.min(native.len())]);
         }
         Ok(())
     }
@@ -12345,7 +12465,9 @@ impl Renderer {
             .map(|(_, bytes)| bytes.len())
             .sum();
         if others.saturating_add(size as usize) > MAX_TOTAL_BUFFER_BYTES {
-            return Err(RenderError::LimitExceeded("BUFFER_DATA total buffer storage"));
+            return Err(RenderError::LimitExceeded(
+                "BUFFER_DATA total buffer storage",
+            ));
         }
         let bytes = if data.address == 0 && data.length == 0 {
             vec![0u8; size as usize]
@@ -12471,13 +12593,12 @@ impl Renderer {
             let raw = read_index(bytes, i * bytes_per_index, index_type).unwrap_or(0);
             let sum = raw as i64 + base_vertex as i64;
             if sum < 0 {
-                return Err(RenderError::GlError(state::GlError::InvalidValue))
-                    .inspect_err(|_| {
-                        log::warn!(
-                            "c3d: DRAW_ELEMENTS_BASE_VERTEX_PROG index {raw} + \
+                return Err(RenderError::GlError(state::GlError::InvalidValue)).inspect_err(|_| {
+                    log::warn!(
+                        "c3d: DRAW_ELEMENTS_BASE_VERTEX_PROG index {raw} + \
                              base_vertex {base_vertex} is negative"
-                        )
-                    });
+                    )
+                });
             }
             base_indices.push(sum as u32);
         }
@@ -12550,7 +12671,9 @@ impl Renderer {
             {
                 Some(glsl::CompileResult::Ok(m)) => (**m).clone(),
                 _ => {
-                    log::debug!("c3d: programmable draw dropped: vertex shader {vs_id} gone since link");
+                    log::debug!(
+                        "c3d: programmable draw dropped: vertex shader {vs_id} gone since link"
+                    );
                     return Ok(());
                 } // shader destroyed or re-sourced since link
             };
@@ -12617,13 +12740,19 @@ impl Renderer {
                     return None;
                 }
                 let binding = b.fragment_binding?;
-                let loc = interface.get(attrib_count as usize + i).map_or(i as u32, |e| e.location);
+                let loc = interface
+                    .get(attrib_count as usize + i)
+                    .map_or(i as u32, |e| e.location);
                 let unit = sampler_bindings.get(&loc).copied().unwrap_or(0);
                 let bias = state
                     .texture_units
                     .get(unit as usize)
                     .and_then(|u| {
-                        state.texture(if u.bound_texture != 0 { u.bound_texture } else { u.bound_cube })
+                        state.texture(if u.bound_texture != 0 {
+                            u.bound_texture
+                        } else {
+                            u.bound_cube
+                        })
                     })
                     .map(|t| t.lod_bias)
                     .unwrap_or(0.0);
@@ -12647,12 +12776,17 @@ impl Renderer {
                 // a 2D texture and a cube map.
                 let is_cube = entry.is_some_and(|e| e.gl_type == GL_SAMPLER_CUBE);
                 let t = state.texture_units.get(unit as usize).and_then(|u| {
-                    state.texture(if is_cube { u.bound_cube } else { u.bound_texture })
+                    state.texture(if is_cube {
+                        u.bound_cube
+                    } else {
+                        u.bound_texture
+                    })
                 })?;
                 let applies = t.mag_filter == state::TexFilter::Linear
                     && matches!(
                         t.min_filter,
-                        state::TexFilter::NearestMipmapNearest | state::TexFilter::NearestMipmapLinear
+                        state::TexFilter::NearestMipmapNearest
+                            | state::TexFilter::NearestMipmapLinear
                     );
                 applies.then_some([b.vertex_binding, b.fragment_binding])
             })
@@ -12726,7 +12860,9 @@ impl Renderer {
             .max()
             .map_or(0, |m| m as usize + 1);
         if vertex_count as u64 > MAX_PROG_DRAW_VERTICES {
-            return Err(RenderError::LimitExceeded("programmable draw highest vertex"));
+            return Err(RenderError::LimitExceeded(
+                "programmable draw highest vertex",
+            ));
         }
 
         let inputs = vertex_shader_inputs_typed(&vs_module);
@@ -12803,8 +12939,7 @@ impl Renderer {
                 // multiple of 4 (VERTEX_ALIGNMENT); 8/16-bit attributes of
                 // 1-2 components are narrower, so each vertex is followed
                 // by zero bytes the attribute's format never reads.
-                let to_float =
-                    vertex_attrib_converts_to_float(pointer.type_, pointer.normalized);
+                let to_float = vertex_attrib_converts_to_float(pointer.type_, pointer.normalized);
                 let out_component_bytes = if to_float { 4 } else { component_bytes };
                 let packed_stride = (upload_size as usize * out_component_bytes + 3) & !3;
                 let mut gpu_bytes = Vec::with_capacity(vertex_count * packed_stride);
@@ -12853,11 +12988,7 @@ impl Renderer {
                             contents: &gpu_bytes,
                             usage: wgpu::BufferUsages::VERTEX,
                         });
-                (
-                    packed_stride as u64,
-                    format,
-                    gpu_buffer,
-                )
+                (packed_stride as u64, format, gpu_buffer)
             } else {
                 // Disabled (or enabled with no buffer pointer ever set,
                 // which the spec leaves undefined for a real guest but
@@ -12965,7 +13096,9 @@ impl Renderer {
             }
             let mut texture_ids = Vec::with_capacity(array_len as usize);
             for elem in 0..array_len {
-                let base_loc = interface.get(attrib_count as usize + i).map_or(i as u32, |e| e.location);
+                let base_loc = interface
+                    .get(attrib_count as usize + i)
+                    .map_or(i as u32, |e| e.location);
                 let unit = sampler_bindings
                     .get(&(base_loc + elem))
                     .copied()
@@ -12975,7 +13108,13 @@ impl Renderer {
                 let texture_id = state
                     .texture_units
                     .get(unit as usize)
-                    .map(|u| if want_kind == TexKind::Flat { u.bound_texture } else { u.bound_cube })
+                    .map(|u| {
+                        if want_kind == TexKind::Flat {
+                            u.bound_texture
+                        } else {
+                            u.bound_cube
+                        }
+                    })
                     .unwrap_or(0);
                 // A `samplerCube` uniform reading a unit bound to a 2D
                 // texture (or vice versa) is `GL_INVALID_OPERATION` and
@@ -13015,42 +13154,40 @@ impl Renderer {
                     Some((kind, complete)) => kind_matches(kind) && !complete,
                     None => false,
                 };
-                let missing = !self
-                    .textures
-                    .contains_key(&(state.namespace(), texture_id));
-                let texture_id = if want_kind == TexKind::Flat && (feedback || missing || incomplete)
-                {
-                    let key = (state.namespace(), DEFAULT_BLACK_TEXTURE_ID);
-                    if !self.textures.contains_key(&key) {
-                        self.define_texture_level(
-                            state.namespace(),
-                            DEFAULT_BLACK_TEXTURE_ID,
-                            0,
-                            1,
-                            1,
-                            &[0, 0, 0, 255],
-                        )?;
-                    }
-                    DEFAULT_BLACK_TEXTURE_ID
-                } else if want_kind != TexKind::Flat && (missing || incomplete) {
-                    let key = (state.namespace(), DEFAULT_BLACK_CUBE_TEXTURE_ID);
-                    if !self.textures.contains_key(&key) {
-                        for face in 0..6 {
-                            self.define_texture_level_face(
+                let missing = !self.textures.contains_key(&(state.namespace(), texture_id));
+                let texture_id =
+                    if want_kind == TexKind::Flat && (feedback || missing || incomplete) {
+                        let key = (state.namespace(), DEFAULT_BLACK_TEXTURE_ID);
+                        if !self.textures.contains_key(&key) {
+                            self.define_texture_level(
                                 state.namespace(),
-                                DEFAULT_BLACK_CUBE_TEXTURE_ID,
-                                face,
+                                DEFAULT_BLACK_TEXTURE_ID,
                                 0,
                                 1,
                                 1,
                                 &[0, 0, 0, 255],
                             )?;
                         }
-                    }
-                    DEFAULT_BLACK_CUBE_TEXTURE_ID
-                } else {
-                    texture_id
-                };
+                        DEFAULT_BLACK_TEXTURE_ID
+                    } else if want_kind != TexKind::Flat && (missing || incomplete) {
+                        let key = (state.namespace(), DEFAULT_BLACK_CUBE_TEXTURE_ID);
+                        if !self.textures.contains_key(&key) {
+                            for face in 0..6 {
+                                self.define_texture_level_face(
+                                    state.namespace(),
+                                    DEFAULT_BLACK_CUBE_TEXTURE_ID,
+                                    face,
+                                    0,
+                                    1,
+                                    1,
+                                    &[0, 0, 0, 255],
+                                )?;
+                            }
+                        }
+                        DEFAULT_BLACK_CUBE_TEXTURE_ID
+                    } else {
+                        texture_id
+                    };
                 match self.textures.get(&(state.namespace(), texture_id)) {
                     Some(tex) if tex.kind == want_kind => {}
                     _ => {
@@ -13102,7 +13239,15 @@ impl Renderer {
             for &texture_id in texture_ids {
                 let obj = state.texture(texture_id);
                 let (ws, wt, min, mag, aniso) = obj
-                    .map(|t| (t.wrap_s, t.wrap_t, t.min_filter, t.mag_filter, t.max_anisotropy))
+                    .map(|t| {
+                        (
+                            t.wrap_s,
+                            t.wrap_t,
+                            t.min_filter,
+                            t.mag_filter,
+                            t.max_anisotropy,
+                        )
+                    })
                     .unwrap_or((
                         TexWrap::Repeat,
                         TexWrap::Repeat,
@@ -13155,13 +13300,24 @@ impl Renderer {
             (wgpu::ShaderStages::VERTEX, vs_block),
             (wgpu::ShaderStages::FRAGMENT, fs_block),
         ] {
-            let Some((block_binding, span)) = block else { continue };
+            let Some((block_binding, span)) = block else {
+                continue;
+            };
             let vertex = visibility == wgpu::ShaderStages::VERTEX;
             let mut contents = vec![0u8; span.next_multiple_of(16) as usize];
             for (binding, value) in uniform_bindings.iter().zip(&uniform_values) {
-                let packed = if vertex { binding.vertex_packed } else { binding.fragment_packed };
-                let Some((offset, size)) = packed else { continue };
-                let n = value.len().min(size as usize).min(contents.len() - offset as usize);
+                let packed = if vertex {
+                    binding.vertex_packed
+                } else {
+                    binding.fragment_packed
+                };
+                let Some((offset, size)) = packed else {
+                    continue;
+                };
+                let n = value
+                    .len()
+                    .min(size as usize)
+                    .min(contents.len() - offset as usize);
                 contents[offset as usize..][..n].copy_from_slice(&value[..n]);
             }
             let buf_index = uniform_gpu_buffers.len();
@@ -13198,8 +13354,16 @@ impl Renderer {
                 },
             ));
             for (slot, packed, visibility) in [
-                (binding.vertex_binding, binding.vertex_packed, wgpu::ShaderStages::VERTEX),
-                (binding.fragment_binding, binding.fragment_packed, wgpu::ShaderStages::FRAGMENT),
+                (
+                    binding.vertex_binding,
+                    binding.vertex_packed,
+                    wgpu::ShaderStages::VERTEX,
+                ),
+                (
+                    binding.fragment_binding,
+                    binding.fragment_packed,
+                    wgpu::ShaderStages::FRAGMENT,
+                ),
             ] {
                 let Some(slot) = slot else { continue };
                 if packed.is_some() {
@@ -13373,11 +13537,17 @@ impl Renderer {
         // uniform buffer, so sampler arrays get a group of their own
         // (group 1, `glsl.rs` emits `set = 1` for them).
         let (array_layout_entries, bind_group_layout_entries): (Vec<_>, Vec<_>) =
-            bind_group_layout_entries.into_iter().partition(|e| e.count.is_some());
+            bind_group_layout_entries
+                .into_iter()
+                .partition(|e| e.count.is_some());
         let (array_slot_textures, bind_group_slot_textures): (Vec<_>, Vec<_>) =
-            bind_group_slot_textures.into_iter().partition(|(_, ids)| ids.len() > 1);
+            bind_group_slot_textures
+                .into_iter()
+                .partition(|(_, ids)| ids.len() > 1);
         let (array_slot_samplers, bind_group_slot_samplers): (Vec<_>, Vec<_>) =
-            bind_group_slot_samplers.into_iter().partition(|(_, keys)| keys.len() > 1);
+            bind_group_slot_samplers
+                .into_iter()
+                .partition(|(_, keys)| keys.len() > 1);
         // A cube texture a non-seamless draw samples: its six layers seen as
         // a 2D array, one view per texture, alive until the bind groups
         // below are built.
@@ -13399,80 +13569,81 @@ impl Renderer {
         } else {
             HashMap::new()
         };
-        let build_group = |label: &'static str,
-                           layout_entries: &[wgpu::BindGroupLayoutEntry],
-                           slot_buffers: &[(u32, usize)],
-                           slot_textures: &[(u32, Vec<u32>)],
-                           slot_samplers: &[(u32, Vec<SamplerKey>)]|
-         -> Option<(wgpu::BindGroupLayout, wgpu::BindGroup)> {
-            if layout_entries.is_empty() {
-                return None;
-            }
-            let layout = self
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let build_group =
+            |label: &'static str,
+             layout_entries: &[wgpu::BindGroupLayoutEntry],
+             slot_buffers: &[(u32, usize)],
+             slot_textures: &[(u32, Vec<u32>)],
+             slot_samplers: &[(u32, Vec<SamplerKey>)]|
+             -> Option<(wgpu::BindGroupLayout, wgpu::BindGroup)> {
+                if layout_entries.is_empty() {
+                    return None;
+                }
+                let layout =
+                    self.device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some(label),
+                            entries: layout_entries,
+                        });
+                let mut entries: Vec<wgpu::BindGroupEntry> = slot_buffers
+                    .iter()
+                    .map(|&(binding, idx)| wgpu::BindGroupEntry {
+                        binding,
+                        resource: uniform_gpu_buffers[idx].as_entire_binding(),
+                    })
+                    .collect();
+                // One `Vec<&TextureView>`/`Vec<&Sampler>` per slot, kept
+                // alive until `create_bind_group` below runs: `wgpu`'s array
+                // resource variants borrow the slice itself, not just its
+                // elements, so the `Vec`s need to outlive the `BindGroupEntry`
+                // that references them.
+                let texture_views: Vec<Vec<&wgpu::TextureView>> = slot_textures
+                    .iter()
+                    .map(|(_, ids)| {
+                        ids.iter()
+                            .map(|id| {
+                                cube_array_views
+                                    .get(id)
+                                    .unwrap_or(&self.textures[&(state.namespace(), *id)].view)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                entries.extend(slot_textures.iter().zip(&texture_views).map(
+                    |(&(binding, _), views)| wgpu::BindGroupEntry {
+                        binding,
+                        resource: if let [view] = views[..] {
+                            wgpu::BindingResource::TextureView(view)
+                        } else {
+                            wgpu::BindingResource::TextureViewArray(views)
+                        },
+                    },
+                ));
+                let samplers: Vec<Vec<&wgpu::Sampler>> = slot_samplers
+                    .iter()
+                    .map(|(_, keys)| {
+                        keys.iter()
+                            .map(|key| self.sampler_cache.get(key).expect("just ensured"))
+                            .collect()
+                    })
+                    .collect();
+                entries.extend(slot_samplers.iter().zip(&samplers).map(
+                    |(&(binding, _), samps)| wgpu::BindGroupEntry {
+                        binding,
+                        resource: if let [samp] = samps[..] {
+                            wgpu::BindingResource::Sampler(samp)
+                        } else {
+                            wgpu::BindingResource::SamplerArray(samps)
+                        },
+                    },
+                ));
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(label),
-                    entries: layout_entries,
+                    layout: &layout,
+                    entries: &entries,
                 });
-            let mut entries: Vec<wgpu::BindGroupEntry> = slot_buffers
-                .iter()
-                .map(|&(binding, idx)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: uniform_gpu_buffers[idx].as_entire_binding(),
-                })
-                .collect();
-            // One `Vec<&TextureView>`/`Vec<&Sampler>` per slot, kept
-            // alive until `create_bind_group` below runs: `wgpu`'s array
-            // resource variants borrow the slice itself, not just its
-            // elements, so the `Vec`s need to outlive the `BindGroupEntry`
-            // that references them.
-            let texture_views: Vec<Vec<&wgpu::TextureView>> = slot_textures
-                .iter()
-                .map(|(_, ids)| {
-                    ids.iter()
-                        .map(|id| {
-                            cube_array_views
-                                .get(id)
-                                .unwrap_or(&self.textures[&(state.namespace(), *id)].view)
-                        })
-                        .collect()
-                })
-                .collect();
-            entries.extend(slot_textures.iter().zip(&texture_views).map(
-                |(&(binding, _), views)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: if let [view] = views[..] {
-                        wgpu::BindingResource::TextureView(view)
-                    } else {
-                        wgpu::BindingResource::TextureViewArray(views)
-                    },
-                },
-            ));
-            let samplers: Vec<Vec<&wgpu::Sampler>> = slot_samplers
-                .iter()
-                .map(|(_, keys)| {
-                    keys.iter()
-                        .map(|key| self.sampler_cache.get(key).expect("just ensured"))
-                        .collect()
-                })
-                .collect();
-            entries.extend(slot_samplers.iter().zip(&samplers).map(
-                |(&(binding, _), samps)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: if let [samp] = samps[..] {
-                        wgpu::BindingResource::Sampler(samp)
-                    } else {
-                        wgpu::BindingResource::SamplerArray(samps)
-                    },
-                },
-            ));
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &layout,
-                entries: &entries,
-            });
-            Some((layout, bind_group))
-        };
+                Some((layout, bind_group))
+            };
         let uniform_bind_group = build_group(
             "c3d programmable uniform bind group",
             &bind_group_layout_entries,
@@ -13615,80 +13786,83 @@ impl Renderer {
         // each per face: a draw whose two faces disagree is submitted as
         // two passes over the same triangles, front faces then back faces
         // (see `face_passes` below), each with its own face's values.
-        let build_pipeline = |cull: Option<wgpu::Face>, stencil_read_mask: u8, stencil_write_mask: u8| {
-            self.device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("c3d programmable pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &vs_shader,
-                    entry_point: Some("main"),
-                    compilation_options: Default::default(),
-                    buffers: &vertex_buffers,
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: topology.to_wgpu(),
-                    strip_index_format: None,
-                    front_face: front_face_to_wgpu(state.raster.front_face),
-                    cull_mode: cull,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: self.depth_format,
-                    // GL: no depth writes while the depth test is disabled.
-                    depth_write_enabled: Some(state.raster.depth_mask && state.enables.depth_test),
-                    depth_compare: Some(if state.enables.depth_test {
-                        CompareFuncKey::from(state.raster.depth_func).to_wgpu()
-                    } else {
-                        wgpu::CompareFunction::Always
-                    }),
-                    stencil: if state.enables.stencil_test {
-                        StencilKey {
-                            front: StencilFaceKey {
-                                func: state.raster.stencil_func.into(),
-                                fail: state.raster.stencil_fail_op.into(),
-                                zfail: state.raster.stencil_zfail_op.into(),
-                                zpass: state.raster.stencil_zpass_op.into(),
+        let build_pipeline =
+            |cull: Option<wgpu::Face>, stencil_read_mask: u8, stencil_write_mask: u8| {
+                self.device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("c3d programmable pipeline"),
+                        layout: Some(&pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &vs_shader,
+                            entry_point: Some("main"),
+                            compilation_options: Default::default(),
+                            buffers: &vertex_buffers,
+                        },
+                        primitive: wgpu::PrimitiveState {
+                            topology: topology.to_wgpu(),
+                            strip_index_format: None,
+                            front_face: front_face_to_wgpu(state.raster.front_face),
+                            cull_mode: cull,
+                            unclipped_depth: false,
+                            polygon_mode: wgpu::PolygonMode::Fill,
+                            conservative: false,
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: self.depth_format,
+                            // GL: no depth writes while the depth test is disabled.
+                            depth_write_enabled: Some(
+                                state.raster.depth_mask && state.enables.depth_test,
+                            ),
+                            depth_compare: Some(if state.enables.depth_test {
+                                CompareFuncKey::from(state.raster.depth_func).to_wgpu()
+                            } else {
+                                wgpu::CompareFunction::Always
+                            }),
+                            stencil: if state.enables.stencil_test {
+                                StencilKey {
+                                    front: StencilFaceKey {
+                                        func: state.raster.stencil_func.into(),
+                                        fail: state.raster.stencil_fail_op.into(),
+                                        zfail: state.raster.stencil_zfail_op.into(),
+                                        zpass: state.raster.stencil_zpass_op.into(),
+                                    },
+                                    back: StencilFaceKey {
+                                        func: state.raster.stencil_func_back.into(),
+                                        fail: state.raster.stencil_fail_op_back.into(),
+                                        zfail: state.raster.stencil_zfail_op_back.into(),
+                                        zpass: state.raster.stencil_zpass_op_back.into(),
+                                    },
+                                    read_mask: stencil_read_mask,
+                                    write_mask: stencil_write_mask,
+                                }
+                                .to_wgpu()
+                            } else {
+                                wgpu::StencilState::default()
                             },
-                            back: StencilFaceKey {
-                                func: state.raster.stencil_func_back.into(),
-                                fail: state.raster.stencil_fail_op_back.into(),
-                                zfail: state.raster.stencil_zfail_op_back.into(),
-                                zpass: state.raster.stencil_zpass_op_back.into(),
+                            bias: if state.is_enabled(state::Capability::PolygonOffsetFill) {
+                                PolygonOffsetKey::new(
+                                    state.raster.polygon_offset_factor,
+                                    state.raster.polygon_offset_units,
+                                )
+                                .to_wgpu()
+                            } else {
+                                wgpu::DepthBiasState::default()
                             },
-                            read_mask: stencil_read_mask,
-                            write_mask: stencil_write_mask,
-                        }
-                        .to_wgpu()
-                    } else {
-                        wgpu::StencilState::default()
-                    },
-                    bias: if state.is_enabled(state::Capability::PolygonOffsetFill) {
-                        PolygonOffsetKey::new(
-                            state.raster.polygon_offset_factor,
-                            state.raster.polygon_offset_units,
-                        )
-                        .to_wgpu()
-                    } else {
-                        wgpu::DepthBiasState::default()
-                    },
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: target_samples.max(1),
-                    ..Default::default()
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &fs_shader,
-                    entry_point: Some("main"),
-                    compilation_options: Default::default(),
-                    targets: &targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+                        }),
+                        multisample: wgpu::MultisampleState {
+                            count: target_samples.max(1),
+                            ..Default::default()
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &fs_shader,
+                            entry_point: Some("main"),
+                            compilation_options: Default::default(),
+                            targets: &targets,
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+            };
 
         // Which faces this draw can produce, and the stencil values each
         // is tested with. GL keeps a reference, read mask and write mask
@@ -13740,7 +13914,11 @@ impl Renderer {
             });
         } else if front_visible || back_visible {
             // Only back faces survive: use the back face's values.
-            let vals = if !front_visible { back_vals } else { front_vals };
+            let vals = if !front_visible {
+                back_vals
+            } else {
+                front_vals
+            };
             let cull = if culling {
                 cull_to_wgpu(Some(FaceKey::from(raster.cull_face_mode)))
             } else {
@@ -14217,9 +14395,8 @@ impl Renderer {
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
         if src_format != wgpu::TextureFormat::Rgba16Float {
-            return self.copy_texture_rect_to_cpu_face(
-                texture, face, mip_level, x, y, width, height, 4,
-            );
+            return self
+                .copy_texture_rect_to_cpu_face(texture, face, mip_level, x, y, width, height, 4);
         }
         let raw = self.copy_texture_rect_to_cpu_aspect_z(
             texture,
@@ -14284,7 +14461,11 @@ impl Renderer {
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: face },
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: face,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
@@ -14933,17 +15114,29 @@ mod tests {
         }
         renderer.apply_rekey(
             private,
-            state::Rekey { kind: state::RekeyKind::Buffer, old: 1, new: 0 },
+            state::Rekey {
+                kind: state::RekeyKind::Buffer,
+                old: 1,
+                new: 0,
+            },
         );
         assert!(!renderer.buffers.contains_key(&(private, 1)));
         assert!(renderer.buffers.contains_key(&(shared, 1)));
 
-        renderer.op_buffer_data(1, 64, null, private, &mut mem).unwrap();
+        renderer
+            .op_buffer_data(1, 64, null, private, &mut mem)
+            .unwrap();
         renderer.release_private(3);
-        assert!(renderer.buffers.contains_key(&(private, 1)), "another context's");
+        assert!(
+            renderer.buffers.contains_key(&(private, 1)),
+            "another context's"
+        );
         renderer.release_private(2);
         assert!(!renderer.buffers.contains_key(&(private, 1)));
-        assert!(renderer.buffers.contains_key(&(shared, 1)), "share-group objects stay");
+        assert!(
+            renderer.buffers.contains_key(&(shared, 1)),
+            "share-group objects stay"
+        );
         // The last member of a share group leaving releases the group's.
         renderer.release_namespace(shared);
         assert!(renderer.buffers.is_empty());
@@ -15656,7 +15849,10 @@ mod tests {
             cmd(proto::OP_PROGRAM_CREATE, &[1]),
             cmd(proto::OP_PROGRAM_ATTACH, &[1, 1]),
             cmd(proto::OP_PROGRAM_ATTACH, &[1, 2]),
-            cmd(proto::OP_PROGRAM_BIND_ATTRIB_LOCATION, &[1, 0, 0x1400, name.len() as u32]),
+            cmd(
+                proto::OP_PROGRAM_BIND_ATTRIB_LOCATION,
+                &[1, 0, 0x1400, name.len() as u32],
+            ),
             cmd(proto::OP_PROGRAM_LINK, &[1]),
         ];
         let mut ring: Vec<u8> = commands.concat();
@@ -15664,13 +15860,23 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let slot = &renderer.programs[&(Namespace::Private(0), 1)];
         assert!(slot.link_status, "{}", slot.info_log);
-        let loc = |n: &str| slot.interface.iter().find(|e| e.name == n).map(|e| e.location);
+        let loc = |n: &str| {
+            slot.interface
+                .iter()
+                .find(|e| e.name == n)
+                .map(|e| e.location)
+        };
         assert_eq!(loc("a_second"), Some(0), "bound to 0");
         assert_eq!(loc("a_first"), Some(1), "takes the lowest free location");
     }
@@ -15693,7 +15899,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs = b"precision mediump float;\nuniform bool flag;\nuniform bvec2 pair;\nvoid main() { gl_FragColor = (flag && pair.y) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 1.0, 0.0, 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_fs, a_v) = (0x1000u32, 0x1200u32, 0x2000u32);
         let mut mem = TestMemory::new(65536);
@@ -15715,9 +15923,15 @@ mod tests {
             cmd(proto::OP_PROGRAM_LINK, &[1]),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, a_v, vb.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vb.len() as u32, 0x88E4, a_v, vb.len() as u32],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             // flag set with a float (nonzero), pair.y with an int
             cmd(proto::OP_UNIFORM, &[1, 0, GL_FLOAT, 1, 1.0f32.to_bits()]),
             cmd(proto::OP_UNIFORM, &[1, 1, 0x8B53, 1, 0, 1]),
@@ -15728,13 +15942,23 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let slot = &renderer.programs[&(Namespace::Private(0), 1)];
         assert!(slot.link_status, "{}", slot.info_log);
-        let ty = |n: &str| slot.interface.iter().find(|e| e.name == n).map(|e| e.gl_type);
+        let ty = |n: &str| {
+            slot.interface
+                .iter()
+                .find(|e| e.name == n)
+                .map(|e| e.gl_type)
+        };
         assert_eq!(ty("flag"), Some(0x8B56));
         assert_eq!(ty("pair"), Some(0x8B57));
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
@@ -15759,7 +15983,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs = b"precision mediump float;\nstruct S { float r; vec2 gb; };\nuniform S u_var;\nvoid main() { gl_FragColor = vec4(u_var.r, u_var.gb, 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_fs, a_v) = (0x1000u32, 0x1200u32, 0x2000u32);
         let mut mem = TestMemory::new(65536);
@@ -15781,11 +16007,20 @@ mod tests {
             cmd(proto::OP_PROGRAM_LINK, &[1]),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, a_v, vb.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vb.len() as u32, 0x88E4, a_v, vb.len() as u32],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_UNIFORM, &[1, 0, GL_FLOAT, 1, 1.0f32.to_bits()]),
-            cmd(proto::OP_UNIFORM, &[1, 1, 0x8B50, 1, 0.0f32.to_bits(), 1.0f32.to_bits()]),
+            cmd(
+                proto::OP_UNIFORM,
+                &[1, 1, 0x8B50, 1, 0.0f32.to_bits(), 1.0f32.to_bits()],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
         let mut ring: Vec<u8> = commands.concat();
@@ -15793,13 +16028,23 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let slot = &renderer.programs[&(Namespace::Private(0), 1)];
         assert!(slot.link_status, "{}", slot.info_log);
-        let names: Vec<_> = slot.interface.iter().skip(slot.attrib_count as usize).map(|e| e.name.as_str()).collect();
+        let names: Vec<_> = slot
+            .interface
+            .iter()
+            .skip(slot.attrib_count as usize)
+            .map(|e| e.name.as_str())
+            .collect();
         assert_eq!(names, ["u_var.r", "u_var.gb"]);
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
@@ -15820,10 +16065,17 @@ mod tests {
         let decls = "uniform int i1;\nstruct T { float a; vec2 b[2]; };\nstruct S { float a; T b[2]; int c; };\nuniform S s[2];\n";
         let expr = "vec4(s[1].b[i1].b[i1].y, s[0].b[1].b[0].x, s[1].b[0].a, s[i1].a)";
         let vs_in_vs = format!("attribute vec4 position;\nvarying vec4 v;\n{decls}void main() {{ v = {expr}; gl_Position = position; }}\n");
-        let fs_in_vs = "precision mediump float;\nvarying vec4 v;\nvoid main() { gl_FragColor = v; }\n".to_string();
-        let vs_in_fs = "attribute vec4 position;\nvoid main() { gl_Position = position; }\n".to_string();
-        let fs_in_fs = format!("precision mediump float;\n{decls}void main() {{ gl_FragColor = {expr}; }}\n");
-        for (stage, vs, fs) in [("vertex", vs_in_vs, fs_in_vs), ("fragment", vs_in_fs, fs_in_fs)] {
+        let fs_in_vs =
+            "precision mediump float;\nvarying vec4 v;\nvoid main() { gl_FragColor = v; }\n"
+                .to_string();
+        let vs_in_fs =
+            "attribute vec4 position;\nvoid main() { gl_Position = position; }\n".to_string();
+        let fs_in_fs =
+            format!("precision mediump float;\n{decls}void main() {{ gl_FragColor = {expr}; }}\n");
+        for (stage, vs, fs) in [
+            ("vertex", vs_in_vs, fs_in_vs),
+            ("fragment", vs_in_fs, fs_in_fs),
+        ] {
             let mut renderer = match Renderer::new() {
                 Ok(r) => r,
                 Err(RenderError::NoAdapter) => {
@@ -15832,7 +16084,9 @@ mod tests {
                 }
                 Err(e) => panic!("unexpected renderer error: {e}"),
             };
-            let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+            let verts: Vec<f32> = vec![
+                -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+            ];
             let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
             let mut mem = TestMemory::new(65536);
             mem.write(MemLoc::Aperture(0x1000), vs.as_bytes());
@@ -15857,21 +16111,33 @@ mod tests {
             submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &link);
             let slot = &renderer.programs[&(Namespace::Private(0), 1)];
             assert!(slot.link_status, "{stage}: {}", slot.info_log);
-            let entries: Vec<_> = slot.interface.iter().skip(slot.attrib_count as usize).cloned().collect();
+            let entries: Vec<_> = slot
+                .interface
+                .iter()
+                .skip(slot.attrib_count as usize)
+                .cloned()
+                .collect();
             let mut draw = vec![
                 cmd(proto::OP_BUFFER_CREATE, &[1]),
-                cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2800, vb.len() as u32]),
+                cmd(
+                    proto::OP_BUFFER_DATA,
+                    &[1, vb.len() as u32, 0x88E4, 0x2800, vb.len() as u32],
+                ),
                 cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-                cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+                cmd(
+                    proto::OP_VERTEX_ATTRIB_POINTER,
+                    &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+                ),
             ];
             for e in &entries {
                 let loc = e.location;
                 match (e.gl_type, e.name.as_str()) {
                     (GL_INT, "i1") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 1])),
                     (GL_INT, _) => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
-                    (GL_FLOAT, _) => {
-                        draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_FLOAT, 1, (loc as f32 / 32.0).to_bits()]))
-                    }
+                    (GL_FLOAT, _) => draw.push(cmd(
+                        proto::OP_UNIFORM,
+                        &[1, loc, GL_FLOAT, 1, (loc as f32 / 32.0).to_bits()],
+                    )),
                     (GL_FLOAT_VEC2, _) => {
                         let mut args = vec![1, loc, GL_FLOAT_VEC2, e.array_size];
                         for j in 0..e.array_size {
@@ -15889,9 +16155,13 @@ mod tests {
             let px = &pixels[(4 * 8 + 4) * 4..][..4];
             // s[1].b[1].b[1].y is at location 15, s[0].b[1].b[0].x at 6,
             // s[1].b[0].a at 10 and s[1].a at 9.
-            let want = [(15.5f32 / 32.0), 6.0 / 32.0, 10.0 / 32.0, 9.0 / 32.0].map(|f| (f * 255.0).round() as i32);
+            let want = [(15.5f32 / 32.0), 6.0 / 32.0, 10.0 / 32.0, 9.0 / 32.0]
+                .map(|f| (f * 255.0).round() as i32);
             for (g, w) in px.iter().zip(want) {
-                assert!((*g as i32 - w).abs() <= 3, "{stage}: pixel {px:?}, wanted about {want:?}");
+                assert!(
+                    (*g as i32 - w).abs() <= 3,
+                    "{stage}: pixel {px:?}, wanted about {want:?}"
+                );
             }
         }
     }
@@ -15912,9 +16182,13 @@ mod tests {
         let body = "mediump float r = (s[0].b[ui_one].b[ui_one-1].x + s[ui_one].b[ui_two].b[ui_zero+1].y) * s[0].b[0].a;\nmediump float g = s[ui_two-1].b[ui_two-2].b[ui_zero].y * s[0].b[ui_two].a * s[ui_one].b[2].a;\nmediump float b = (s[ui_zero].b[ui_one+1].b[1].y + s[0].b[ui_one*ui_one].b[0].y + s[ui_one].a) * s[0].b[ui_two-ui_one].a;\nmediump float a = float(s[ui_zero].c) + s[ui_one-ui_zero].b[ui_two].a - s[ui_zero+ui_one].b[ui_two-ui_one].a;\n";
         let vs_in_vs = format!("attribute highp vec4 position;\nvarying mediump vec4 v;\n{decls}void main() {{\n{body}v = vec4(r, g, b, a);\ngl_Position = position;\n}}\n");
         let fs_in_vs = "precision mediump float;\nvarying mediump vec4 v;\nvoid main() { gl_FragColor = v; }\n".to_string();
-        let vs_in_fs = "attribute highp vec4 position;\nvoid main() { gl_Position = position; }\n".to_string();
+        let vs_in_fs =
+            "attribute highp vec4 position;\nvoid main() { gl_Position = position; }\n".to_string();
         let fs_in_fs = format!("precision mediump float;\n{decls}void main() {{\n{body}gl_FragColor = vec4(r, g, b, a);\n}}\n");
-        for (stage, vs, fs) in [("vertex", vs_in_vs, fs_in_vs), ("fragment", vs_in_fs, fs_in_fs)] {
+        for (stage, vs, fs) in [
+            ("vertex", vs_in_vs, fs_in_vs),
+            ("fragment", vs_in_fs, fs_in_fs),
+        ] {
             let mut renderer = match Renderer::new() {
                 Ok(r) => r,
                 Err(RenderError::NoAdapter) => {
@@ -15923,7 +16197,9 @@ mod tests {
                 }
                 Err(e) => panic!("unexpected renderer error: {e}"),
             };
-            let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+            let verts: Vec<f32> = vec![
+                -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+            ];
             let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
             let mut mem = TestMemory::new(65536);
             mem.write(MemLoc::Aperture(0x1000), vs.as_bytes());
@@ -15948,12 +16224,23 @@ mod tests {
             submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &link);
             let slot = &renderer.programs[&(Namespace::Private(0), 1)];
             assert!(slot.link_status, "{stage}: {}", slot.info_log);
-            let entries: Vec<_> = slot.interface.iter().skip(slot.attrib_count as usize).cloned().collect();
+            let entries: Vec<_> = slot
+                .interface
+                .iter()
+                .skip(slot.attrib_count as usize)
+                .cloned()
+                .collect();
             let mut draw = vec![
                 cmd(proto::OP_BUFFER_CREATE, &[1]),
-                cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2800, vb.len() as u32]),
+                cmd(
+                    proto::OP_BUFFER_DATA,
+                    &[1, vb.len() as u32, 0x88E4, 0x2800, vb.len() as u32],
+                ),
                 cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-                cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+                cmd(
+                    proto::OP_VERTEX_ATTRIB_POINTER,
+                    &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+                ),
             ];
             // Leaf values by element name; the value of a leaf is a function of
             // its location (0.25 .. 0.5), the 2 components of a vec2 differ.
@@ -15962,13 +16249,22 @@ mod tests {
             for e in &entries {
                 let loc = e.location;
                 match (e.gl_type, e.name.as_str()) {
-                    (GL_INT, "ui_zero") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
-                    (GL_INT, "ui_one") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 1])),
-                    (GL_INT, "ui_two") => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 2])),
+                    (GL_INT, "ui_zero") => {
+                        draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0]))
+                    }
+                    (GL_INT, "ui_one") => {
+                        draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 1]))
+                    }
+                    (GL_INT, "ui_two") => {
+                        draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 2]))
+                    }
                     (GL_INT, _) => draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_INT, 1, 0])),
                     (GL_FLOAT, name) => {
                         leaf.insert(name.to_string(), (val(loc), 0.0));
-                        draw.push(cmd(proto::OP_UNIFORM, &[1, loc, GL_FLOAT, 1, val(loc).to_bits()]));
+                        draw.push(cmd(
+                            proto::OP_UNIFORM,
+                            &[1, loc, GL_FLOAT, 1, val(loc).to_bits()],
+                        ));
                     }
                     (GL_FLOAT_VEC2, name) => {
                         let base = name.strip_suffix("[0]").unwrap();
@@ -15996,7 +16292,10 @@ mod tests {
             let a = 0.0 + x("s[1].b[2].a") - x("s[1].b[1].a");
             let want = [r, g, b, a].map(|f| (f.clamp(0.0, 1.0) * 255.0).round() as i32);
             for (got, w) in px.iter().zip(want) {
-                assert!((*got as i32 - w).abs() <= 3, "{stage}: pixel {px:?}, wanted about {want:?}");
+                assert!(
+                    (*got as i32 - w).abs() <= 3,
+                    "{stage}: pixel {px:?}, wanted about {want:?}"
+                );
             }
         }
     }
@@ -16016,7 +16315,10 @@ mod tests {
                     Err(_) => return,
                 };
                 let decls: String = (0..n).map(|i| format!("uniform float u{i};\n")).collect();
-                let sum: String = (0..n).map(|i| format!("u{i}")).collect::<Vec<_>>().join(" + ");
+                let sum: String = (0..n)
+                    .map(|i| format!("u{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
                 let (vs, fs) = if stage == "vertex" {
                     (format!("attribute vec4 position;\nvarying float v;\n{decls}void main() {{ v = ({sum}) / 100.0; gl_Position = position; }}\n"),
                      "precision mediump float;\nvarying float v;\nvoid main() { gl_FragColor = vec4(v, 0.0, 0.0, 1.0); }\n".to_string())
@@ -16024,7 +16326,9 @@ mod tests {
                     ("attribute vec4 position;\nvoid main() { gl_Position = position; }\n".to_string(),
                      format!("precision mediump float;\n{decls}void main() {{ gl_FragColor = vec4(({sum}) / 100.0, 0.0, 0.0, 1.0); }}\n"))
                 };
-                let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+                let verts: Vec<f32> = vec![
+                    -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+                ];
                 let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
                 let mut mem = TestMemory::new(65536);
                 mem.write(MemLoc::Aperture(0x1000), vs.as_bytes());
@@ -16046,19 +16350,31 @@ mod tests {
                     cmd(proto::OP_PROGRAM_LINK, &[1]),
                     cmd(proto::OP_USE_PROGRAM, &[1]),
                     cmd(proto::OP_BUFFER_CREATE, &[1]),
-                    cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x5000, vb.len() as u32]),
+                    cmd(
+                        proto::OP_BUFFER_DATA,
+                        &[1, vb.len() as u32, 0x88E4, 0x5000, vb.len() as u32],
+                    ),
                     cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-                    cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+                    cmd(
+                        proto::OP_VERTEX_ATTRIB_POINTER,
+                        &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+                    ),
                 ];
                 for i in 0..n {
-                    cmds.push(cmd(proto::OP_UNIFORM, &[1, i, GL_FLOAT, 1, 1.0f32.to_bits()]));
+                    cmds.push(cmd(
+                        proto::OP_UNIFORM,
+                        &[1, i, GL_FLOAT, 1, 1.0f32.to_bits()],
+                    ));
                 }
                 cmds.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]));
                 submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &cmds);
                 let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
                 let r = pixels[(4 * 8 + 4) * 4] as i32;
                 let want = (n as f32 / 100.0 * 255.0).round() as i32;
-                assert!((r - want).abs() <= 3, "{stage}, {n} uniforms: red {r}, wanted about {want}");
+                assert!(
+                    (r - want).abs() <= 3,
+                    "{stage}, {n} uniforms: red {r}, wanted about {want}"
+                );
             }
         }
     }
@@ -16081,9 +16397,13 @@ mod tests {
         const GL_FRAGMENT_SHADER: u32 = 0x8B30;
         const GL_FLOAT: u32 = 0x1406;
         let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
-        let red = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
-        let green = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let red =
+            b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        let green =
+            b"precision mediump float;\nvoid main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(0x1000), vs);
@@ -16094,8 +16414,11 @@ mod tests {
             cmd(proto::OP_SURFACE_DEFINE, &[1, 8, 8, 32, A8R8G8B8, 0, 0]),
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 0.0, 1.0]),
-            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR | proto::CLEAR_MASK_DEPTH]),
-            cmd(proto::OP_ENABLE, &[0x0B71]), // DEPTH_TEST
+            cmd(
+                proto::OP_CLEAR,
+                &[proto::CLEAR_MASK_COLOR | proto::CLEAR_MASK_DEPTH],
+            ),
+            cmd(proto::OP_ENABLE, &[0x0B71]),     // DEPTH_TEST
             cmd(proto::OP_DEPTH_FUNC, &[0x0201]), // LESS
             cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
             cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
@@ -16115,14 +16438,20 @@ mod tests {
             cmd(proto::OP_PROGRAM_ATTACH, &[2, 3]),
             cmd(proto::OP_PROGRAM_LINK, &[2]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
             cmd(proto::OP_USE_PROGRAM, &[2]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]), // same depth: LESS fails
-            cmd(proto::OP_ENABLE, &[0x8037]), // POLYGON_OFFSET_FILL
+            cmd(proto::OP_ENABLE, &[0x8037]),            // POLYGON_OFFSET_FILL
             cmd_f32(proto::OP_POLYGON_OFFSET, &[0.0, -100_000.0]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]), // pulled forward: wins
         ];
@@ -16131,13 +16460,22 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
-        assert_eq!(px, [0, 255, 0, 255], "the offset draw must win depth: {px:?}");
+        assert_eq!(
+            px,
+            [0, 255, 0, 255],
+            "the offset draw must win depth: {px:?}"
+        );
     }
 
     /// On a surface with no alpha channel, destination alpha is 1.0 for blending
@@ -16157,8 +16495,11 @@ mod tests {
         const GL_FRAGMENT_SHADER: u32 = 0x8B30;
         const GL_FLOAT: u32 = 0x1406;
         let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
-        let fs = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 0.5); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let fs =
+            b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 0.5); }\n";
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(0x1000), vs);
@@ -16185,9 +16526,15 @@ mod tests {
             cmd(proto::OP_PROGRAM_LINK, &[1]),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
         let mut ring: Vec<u8> = commands.concat();
@@ -16195,7 +16542,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -16223,7 +16575,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position + vec4(0.0, 0.0, 0.0, float(gl_MaxVertexAttribs) * 0.0); }\n";
         let fs = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(gl_DepthRange.near, gl_DepthRange.far, gl_DepthRange.diff, float(gl_MaxVaryingVectors) / 16.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(0x1000), vs);
@@ -16245,9 +16599,15 @@ mod tests {
             cmd(proto::OP_PROGRAM_LINK, &[1]),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
         let mut ring: Vec<u8> = commands.concat();
@@ -16255,7 +16615,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -16264,7 +16629,10 @@ mod tests {
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
-        assert!(near(px[0], 64) && near(px[1], 191) && near(px[2], 128) && near(px[3], 255), "{px:?}");
+        assert!(
+            near(px[0], 64) && near(px[1], 191) && near(px[2], 128) && near(px[3], 255),
+            "{px:?}"
+        );
     }
 
     /// A uniform array is reflected as one `name[0]` entry spanning N locations
@@ -16285,7 +16653,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs = b"precision mediump float;\nuniform float w[3];\nuniform vec2 v[2];\nuniform float tail;\nvoid main() { gl_FragColor = vec4(w[0], w[2], v[1].y, tail); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(0x1000), vs);
@@ -16307,11 +16677,20 @@ mod tests {
             cmd(proto::OP_PROGRAM_LINK, &[1]),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             // w: locations 0..3, whole array in one call
-            cmd(proto::OP_UNIFORM, &[1, 0, GL_FLOAT, 3, f(1.0), f(0.0), f(0.5)]),
+            cmd(
+                proto::OP_UNIFORM,
+                &[1, 0, GL_FLOAT, 3, f(1.0), f(0.0), f(0.5)],
+            ),
             // v: locations 3..5; set only element 1 (location 4)
             cmd(proto::OP_UNIFORM, &[1, 4, 0x8B50, 1, f(0.0), f(1.0)]),
             // tail: location 5
@@ -16323,7 +16702,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -16337,12 +16721,19 @@ mod tests {
             .collect();
         assert_eq!(
             uniforms,
-            [("w[0]", 0, 3, GL_FLOAT), ("v[0]", 3, 2, 0x8B50), ("tail", 5, 1, GL_FLOAT)]
+            [
+                ("w[0]", 0, 3, GL_FLOAT),
+                ("v[0]", 3, 2, 0x8B50),
+                ("tail", 5, 1, GL_FLOAT)
+            ]
         );
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
-        assert!(near(px[0], 255) && near(px[1], 128) && near(px[2], 255) && near(px[3], 255), "{px:?}");
+        assert!(
+            near(px[0], 255) && near(px[1], 128) && near(px[2], 255) && near(px[3], 255),
+            "{px:?}"
+        );
     }
 
     /// Arrays of vec4, mat3, int and bool take the right bytes per element.
@@ -16362,7 +16753,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs = b"precision mediump float;\nuniform vec4 c[2];\nuniform mat3 m[2];\nuniform int n[2];\nuniform bool b[2];\nvoid main() { gl_FragColor = vec4(c[1].x, m[1][1][1], float(n[1]) / 10.0, b[1] ? 1.0 : 0.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let vb: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(0x1000), vs);
@@ -16388,11 +16781,33 @@ mod tests {
             cmd(proto::OP_PROGRAM_LINK, &[1]),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[1, vb.len() as u32, 0x88E4, 0x2000, vb.len() as u32],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             // c: locations 0..2; m: 2..4; n: 4..6; b: 6..8
-            cmd(proto::OP_UNIFORM, &[1, 0, 0x8B52, 2, f(0.0), f(0.0), f(0.0), f(0.0), f(1.0), f(0.0), f(0.0), f(0.0)]),
+            cmd(
+                proto::OP_UNIFORM,
+                &[
+                    1,
+                    0,
+                    0x8B52,
+                    2,
+                    f(0.0),
+                    f(0.0),
+                    f(0.0),
+                    f(0.0),
+                    f(1.0),
+                    f(0.0),
+                    f(0.0),
+                    f(0.0),
+                ],
+            ),
             cmd(proto::OP_UNIFORM, &mat_cmd[..]),
             cmd(proto::OP_UNIFORM, &[1, 4, 0x1404, 2, 0, 5]),
             cmd(proto::OP_UNIFORM, &[1, 6, 0x1404, 2, 0, 1]),
@@ -16403,14 +16818,22 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(4 * 8 + 4) * 4..][..4];
         let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
-        assert!(near(px[0], 255) && near(px[1], 255) && near(px[2], 128) && near(px[3], 255), "{px:?}");
+        assert!(
+            near(px[0], 255) && near(px[1], 255) && near(px[2], 128) && near(px[3], 255),
+            "{px:?}"
+        );
     }
 
     /// A wgpu validation error must be logged, not panic the emulator.
@@ -16439,8 +16862,8 @@ mod tests {
         let mut state = State::new(state::Limits::default());
         state.set_viewport(0, 0, 8, 8);
         state.set_depth_range(1.0, 0.0);
-        let (.., near, far) = Renderer::clamped_viewport_for_programmable_draw(&state, 8, 8)
-            .expect("viewport");
+        let (.., near, far) =
+            Renderer::clamped_viewport_for_programmable_draw(&state, 8, 8).expect("viewport");
         assert!(near <= far, "{near} {far}");
     }
 
@@ -16451,9 +16874,15 @@ mod tests {
         let mut state = State::new(state::Limits::default());
         state.enable(state::Capability::ScissorTest);
         state.set_scissor(-4, -2, 8, 6);
-        assert_eq!(Renderer::clamped_scissor_rect(&state, 8, 8), Some((0, 0, 4, 4)));
+        assert_eq!(
+            Renderer::clamped_scissor_rect(&state, 8, 8),
+            Some((0, 0, 4, 4))
+        );
         state.set_scissor(6, 6, 8, 8);
-        assert_eq!(Renderer::clamped_scissor_rect(&state, 8, 8), Some((6, 6, 2, 2)));
+        assert_eq!(
+            Renderer::clamped_scissor_rect(&state, 8, 8),
+            Some((6, 6, 2, 2))
+        );
         state.set_scissor(-9, 0, 8, 8);
         assert_eq!(Renderer::clamped_scissor_rect(&state, 8, 8), None);
     }
@@ -16657,7 +17086,9 @@ mod tests {
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let red = b"precision mediump float;\nuniform float u_k;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
         let green = b"precision mediump float;\nuniform vec3 u_other;\nvoid main() { gl_FragColor = vec4(0.0, u_other.y + 1.0, 0.0, 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_red, a_green, a_verts) = (0x1000u32, 0x1100u32, 0x1300u32, 0x2100u32);
         let mut mem = TestMemory::new(65536);
@@ -16687,9 +17118,18 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
@@ -16698,7 +17138,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -16725,7 +17170,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs_src = b"precision mediump float;\nuniform mat3 m;\nvoid main() { vec3 v = m * vec3(0.25, 0.5, 1.0); gl_FragColor = vec4(v, 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_fs, a_verts) = (0x1000u32, 0x1100u32, 0x2100u32);
         let mut mem = TestMemory::new(65536);
@@ -16754,9 +17201,18 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
@@ -16765,7 +17221,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -16795,7 +17256,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs_src = b"precision mediump float;\nuniform sampler2D t;\nvoid main() { gl_FragColor = texture2D(t, vec2(0.5)) + vec4(0.0, 0.0, 0.0, 0.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_fs, a_verts) = (0x1000u32, 0x1100u32, 0x2100u32);
         let mut mem = TestMemory::new(65536);
@@ -16822,9 +17285,18 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
@@ -16833,7 +17305,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -16862,17 +17339,22 @@ mod tests {
         const GL_FRAMEBUFFER: u32 = 0x8D40;
         const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
-        let red = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        let red =
+            b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
         let probe = b"precision mediump float;\nuniform sampler2D t;\nuniform float v;\nvoid main() { gl_FragColor = texture2D(t, vec2(0.5, v)); }\n";
         // Top half of clip space (y 0..1), two triangles.
         let quad: Vec<f32> = vec![
-            -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+            -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+            1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
         ];
-        let big: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let big: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let quad_bytes: Vec<u8> = quad.iter().flat_map(|f| f.to_be_bytes()).collect();
         let big_bytes: Vec<u8> = big.iter().flat_map(|f| f.to_be_bytes()).collect();
-        let (a_vs, a_red, a_probe, a_quad, a_big, a_tex) =
-            (0x1000u32, 0x1100u32, 0x1200u32, 0x2000u32, 0x2200u32, 0x3000u32);
+        let (a_vs, a_red, a_probe, a_quad, a_big, a_tex) = (
+            0x1000u32, 0x1100u32, 0x1200u32, 0x2000u32, 0x2200u32, 0x3000u32,
+        );
         let tex_init = [0u8, 0, 255, 255].repeat(16 * 16);
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(a_vs), vs_src);
@@ -16887,10 +17369,16 @@ mod tests {
             cmd(proto::OP_TEX_CREATE, &[1]),
             cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
-            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32],
+            ),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 1]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_TEXTURE, &[GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 1, 0]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 1, 0],
+            ),
             cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
             cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
             cmd(proto::OP_SHADER_CREATE, &[3, GL_FRAGMENT_SHADER]),
@@ -16909,13 +17397,34 @@ mod tests {
             cmd(proto::OP_PROGRAM_ATTACH, &[2, 3]),
             cmd(proto::OP_PROGRAM_LINK, &[2]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, quad_bytes.len() as u32, 0x88E4, a_quad, quad_bytes.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    quad_bytes.len() as u32,
+                    0x88E4,
+                    a_quad,
+                    quad_bytes.len() as u32,
+                ],
+            ),
             cmd(proto::OP_BUFFER_CREATE, &[2]),
-            cmd(proto::OP_BUFFER_DATA, &[2, big_bytes.len() as u32, 0x88E4, a_big, big_bytes.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    2,
+                    big_bytes.len() as u32,
+                    0x88E4,
+                    a_big,
+                    big_bytes.len() as u32,
+                ],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             // Pass 1: red in the TOP half of the texture.
             cmd(proto::OP_USE_PROGRAM, &[1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
             // Pass 2: sample the texture into the default framebuffer.
             cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 0]),
@@ -16923,7 +17432,10 @@ mod tests {
             cmd(proto::OP_USE_PROGRAM, &[2]),
             cmd(proto::OP_UNIFORM_SAMPLER, &[2, 0, 0]),
             cmd(proto::OP_UNIFORM, &[2, 1, GL_FLOAT, 1, 0.75f32.to_bits()]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 2]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 2],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
         let mut ring: Vec<u8> = commands.concat();
@@ -16931,13 +17443,22 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(8 * 16 + 8) * 4..][..4];
-        assert_eq!(px, [255, 0, 0, 255], "v=0.75 must read the top half (red), got {px:?}");
+        assert_eq!(
+            px,
+            [255, 0, 0, 255],
+            "v=0.75 must read the top half (red), got {px:?}"
+        );
     }
 
     /// Sampling a rendered-to texture across the whole image must keep GL's
@@ -16960,17 +17481,22 @@ mod tests {
         const GL_FRAMEBUFFER: u32 = 0x8D40;
         const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
-        let red = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        let red =
+            b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
         let probe = b"precision mediump float;\nuniform sampler2D t;\nuniform float v;\nvoid main() { gl_FragColor = texture2D(t, vec2(0.5, gl_FragCoord.y / 16.0)) + v * 0.0; }\n";
         // Top half of clip space (y 0..1), two triangles.
         let quad: Vec<f32> = vec![
-            -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+            -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+            1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
         ];
-        let big: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let big: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let quad_bytes: Vec<u8> = quad.iter().flat_map(|f| f.to_be_bytes()).collect();
         let big_bytes: Vec<u8> = big.iter().flat_map(|f| f.to_be_bytes()).collect();
-        let (a_vs, a_red, a_probe, a_quad, a_big, a_tex) =
-            (0x1000u32, 0x1100u32, 0x1200u32, 0x2000u32, 0x2200u32, 0x3000u32);
+        let (a_vs, a_red, a_probe, a_quad, a_big, a_tex) = (
+            0x1000u32, 0x1100u32, 0x1200u32, 0x2000u32, 0x2200u32, 0x3000u32,
+        );
         let tex_init = [0u8, 0, 255, 255].repeat(16 * 16);
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(a_vs), vs_src);
@@ -16985,10 +17511,16 @@ mod tests {
             cmd(proto::OP_TEX_CREATE, &[1]),
             cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]), // MIN_FILTER NEAREST: level 0 alone is complete
             cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
-            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32],
+            ),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 1]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_TEXTURE, &[GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 1, 0]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 1, 0],
+            ),
             cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
             cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
             cmd(proto::OP_SHADER_CREATE, &[3, GL_FRAGMENT_SHADER]),
@@ -17007,13 +17539,34 @@ mod tests {
             cmd(proto::OP_PROGRAM_ATTACH, &[2, 3]),
             cmd(proto::OP_PROGRAM_LINK, &[2]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, quad_bytes.len() as u32, 0x88E4, a_quad, quad_bytes.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    quad_bytes.len() as u32,
+                    0x88E4,
+                    a_quad,
+                    quad_bytes.len() as u32,
+                ],
+            ),
             cmd(proto::OP_BUFFER_CREATE, &[2]),
-            cmd(proto::OP_BUFFER_DATA, &[2, big_bytes.len() as u32, 0x88E4, a_big, big_bytes.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    2,
+                    big_bytes.len() as u32,
+                    0x88E4,
+                    a_big,
+                    big_bytes.len() as u32,
+                ],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             // Pass 1: red in the TOP half of the texture.
             cmd(proto::OP_USE_PROGRAM, &[1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
             // Pass 2: sample the texture into the default framebuffer.
             cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 0]),
@@ -17021,7 +17574,10 @@ mod tests {
             cmd(proto::OP_USE_PROGRAM, &[2]),
             cmd(proto::OP_UNIFORM_SAMPLER, &[2, 0, 0]),
             cmd(proto::OP_UNIFORM, &[2, 1, GL_FLOAT, 1, 0.75f32.to_bits()]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 2]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 2],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
         let mut ring: Vec<u8> = commands.concat();
@@ -17029,15 +17585,28 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let top = &pixels[(16 + 8) * 4..][..4];
         let bottom = &pixels[(14 * 16 + 8) * 4..][..4];
-        assert_eq!(top, [255, 0, 0, 255], "the top of the image samples the top half: {top:?}");
-        assert_eq!(bottom, [0, 0, 255, 255], "the bottom samples the bottom half: {bottom:?}");
+        assert_eq!(
+            top,
+            [255, 0, 0, 255],
+            "the top of the image samples the top half: {top:?}"
+        );
+        assert_eq!(
+            bottom,
+            [0, 0, 255, 255],
+            "the bottom samples the bottom half: {bottom:?}"
+        );
     }
 
     /// A feedback loop (texture bound for sampling is also the draw
@@ -17061,17 +17630,22 @@ mod tests {
         const GL_FRAMEBUFFER: u32 = 0x8D40;
         const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
-        let red = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        let red =
+            b"precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
         let probe = b"precision mediump float;\nuniform sampler2D t;\nuniform float v;\nvoid main() { gl_FragColor = texture2D(t, vec2(0.5, v)); }\n";
         // Top half of clip space (y 0..1), two triangles.
         let quad: Vec<f32> = vec![
-            -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+            -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+            1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
         ];
-        let big: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let big: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let quad_bytes: Vec<u8> = quad.iter().flat_map(|f| f.to_be_bytes()).collect();
         let big_bytes: Vec<u8> = big.iter().flat_map(|f| f.to_be_bytes()).collect();
-        let (a_vs, a_red, a_probe, a_quad, a_big, a_tex) =
-            (0x1000u32, 0x1100u32, 0x1200u32, 0x2000u32, 0x2200u32, 0x3000u32);
+        let (a_vs, a_red, a_probe, a_quad, a_big, a_tex) = (
+            0x1000u32, 0x1100u32, 0x1200u32, 0x2000u32, 0x2200u32, 0x3000u32,
+        );
         let tex_init = [0u8, 0, 255, 255].repeat(16 * 16);
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(a_vs), vs_src);
@@ -17085,10 +17659,16 @@ mod tests {
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd(proto::OP_TEX_CREATE, &[1]),
             cmd(proto::OP_TEX_PARAM, &[1, 0x2800, 0x2600]),
-            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGBA8, 16, 16, 64, a_tex, tex_init.len() as u32],
+            ),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[GL_FRAMEBUFFER, 1]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_TEXTURE, &[GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 1, 0]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 1, 0],
+            ),
             cmd(proto::OP_SHADER_CREATE, &[1, GL_VERTEX_SHADER]),
             cmd(proto::OP_SHADER_CREATE, &[2, GL_FRAGMENT_SHADER]),
             cmd(proto::OP_SHADER_CREATE, &[3, GL_FRAGMENT_SHADER]),
@@ -17107,20 +17687,44 @@ mod tests {
             cmd(proto::OP_PROGRAM_ATTACH, &[2, 3]),
             cmd(proto::OP_PROGRAM_LINK, &[2]),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, quad_bytes.len() as u32, 0x88E4, a_quad, quad_bytes.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    quad_bytes.len() as u32,
+                    0x88E4,
+                    a_quad,
+                    quad_bytes.len() as u32,
+                ],
+            ),
             cmd(proto::OP_BUFFER_CREATE, &[2]),
-            cmd(proto::OP_BUFFER_DATA, &[2, big_bytes.len() as u32, 0x88E4, a_big, big_bytes.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    2,
+                    big_bytes.len() as u32,
+                    0x88E4,
+                    a_big,
+                    big_bytes.len() as u32,
+                ],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             // Pass 1: red in the TOP half of the texture.
             cmd(proto::OP_USE_PROGRAM, &[1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]),
             // Pass 2: sample the texture while it is still the attachment.
             cmd(proto::OP_TEX_BIND, &[0, 1]),
             cmd(proto::OP_USE_PROGRAM, &[2]),
             cmd(proto::OP_UNIFORM_SAMPLER, &[2, 0, 0]),
             cmd(proto::OP_UNIFORM, &[2, 1, GL_FLOAT, 1, 0.75f32.to_bits()]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 2]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 2],
+            ),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
         let mut ring: Vec<u8> = commands.concat();
@@ -17128,7 +17732,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -17152,7 +17761,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs_src = b"precision mediump float;\nvoid main() { gl_FragColor = vec4(gl_FragCoord.y / 16.0, gl_FragCoord.x / 16.0, 0.0, 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_fs, a_verts) = (0x1000u32, 0x1100u32, 0x2100u32);
         let mut mem = TestMemory::new(65536);
@@ -17176,9 +17787,18 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
@@ -17187,16 +17807,27 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let top = &pixels[3 * 4..][..4];
         let bottom = &pixels[(15 * 16 + 3) * 4..][..4];
-        assert!(top[0] > 230, "top row has the largest gl_FragCoord.y: {top:?}");
+        assert!(
+            top[0] > 230,
+            "top row has the largest gl_FragCoord.y: {top:?}"
+        );
         assert!(bottom[0] < 25, "bottom row has the smallest: {bottom:?}");
-        assert!((top[1] as i32 - 56).abs() <= 2, "x counts from the left: {top:?}");
+        assert!(
+            (top[1] as i32 - 56).abs() <= 2,
+            "x counts from the left: {top:?}"
+        );
     }
 
     /// A function taking a `sampler2D` parameter, called with two
@@ -17218,9 +17849,12 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs_src = b"precision mediump float;\nuniform sampler2D a;\nuniform sampler2D b;\nfloat pick(sampler2D m, float k) { return texture2D(m, vec2(0.5)).r * k; }\nvoid main() { gl_FragColor = vec4(pick(a, 1.0), pick(b, 1.0), 0.0, 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
-        let (a_vs, a_fs, a_verts, a_t1, a_t2) = (0x1000u32, 0x1100u32, 0x2100u32, 0x3000u32, 0x3100u32);
+        let (a_vs, a_fs, a_verts, a_t1, a_t2) =
+            (0x1000u32, 0x1100u32, 0x2100u32, 0x3000u32, 0x3100u32);
         let t1 = [255u8, 0, 0, 255].repeat(4);
         let t2 = [0u8, 0, 0, 255].repeat(4);
         let mut mem = TestMemory::new(65536);
@@ -17256,9 +17890,18 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
@@ -17267,7 +17910,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -17292,7 +17940,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs_src = b"precision mediump float;\nuniform float e;\nuniform float x;\nvoid main() { gl_FragColor = vec4(step(0.3, 0.5), step(0.5, 0.3), step(e, x), 1.0); }\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_fs, a_verts) = (0x1000u32, 0x1100u32, 0x2100u32);
         let mut mem = TestMemory::new(65536);
@@ -17318,9 +17968,18 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
@@ -17329,13 +17988,22 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         let (_, _, pixels) = renderer.read_surface_rgba8(1).unwrap();
         let px = &pixels[(8 * 16 + 8) * 4..][..4];
-        assert_eq!(px, [255, 0, 255, 255], "step(0.3,0.5)=1, step(0.5,0.3)=0, step(e=0.3,x=0.5)=1: {px:?}");
+        assert_eq!(
+            px,
+            [255, 0, 255, 255],
+            "step(0.3,0.5)=1, step(0.5,0.3)=0, step(e=0.3,x=0.5)=1: {px:?}"
+        );
     }
 
     /// `mix(vec3, vec3, float)` and `smoothstep` as boing2026's room
@@ -17356,7 +18024,9 @@ mod tests {
         const GL_FLOAT: u32 = 0x1406;
         let vs_src = b"attribute vec4 position;\nvoid main() { gl_Position = position; }\n";
         let fs_src = b"precision mediump float;\nuniform float t;\nuniform float x;\nvoid main() {\n  vec3 col = vec3(0.0);\n  float panel = (1.0 - smoothstep(0.3, 0.7, x));\n  col = mix(col, vec3(1.0, 0.5, 0.25) * 1.0, panel);\n  vec3 m = mix(vec3(0.0), vec3(1.0), t);\n  gl_FragColor = vec4(col.r, m.r, panel, 1.0);\n}\n";
-        let verts: Vec<f32> = vec![-1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0];
+        let verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
         let (a_vs, a_fs, a_verts) = (0x1000u32, 0x1100u32, 0x2100u32);
         let mut mem = TestMemory::new(65536);
@@ -17382,9 +18052,18 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 0, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 0, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 3]),
         ];
@@ -17393,7 +18072,12 @@ mod tests {
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -17402,7 +18086,10 @@ mod tests {
         // panel = 1 - smoothstep(0.3, 0.7, 0.4) = 1 - 0.15625 = 0.84375 (215).
         // col.r = mix(0, 1, panel) = 0.84375; m.r = mix(0, 1, 0.25) = 0.25 (64).
         let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
-        assert!(near(px[0], 215) && near(px[1], 64) && near(px[2], 215), "{px:?}");
+        assert!(
+            near(px[0], 215) && near(px[1], 64) && near(px[2], 215),
+            "{px:?}"
+        );
     }
 
     /// `MIRRORED_REPEAT` maps to wgpu's mirror address mode.
@@ -17460,14 +18147,22 @@ mod tests {
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 0.5]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
-            cmd(proto::OP_READ_PIXELS, &[0, 0, 1, 1, A8R8G8B8, 4, 0, 0x6000, 4]),
+            cmd(
+                proto::OP_READ_PIXELS,
+                &[0, 0, 1, 1, A8R8G8B8, 4, 0, 0x6000, 4],
+            ),
         ];
         let mut ring: Vec<u8> = commands.concat();
         let total = ring.len() as u32;
         ring.resize(ring.len() + 4, 0);
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         let mut out = Vec::new();
-        ctx.submit(&ring, total, &super::super::ring::DeviceConfig::default(), &mut out);
+        ctx.submit(
+            &ring,
+            total,
+            &super::super::ring::DeviceConfig::default(),
+            &mut out,
+        );
         assert_eq!(ctx.error_code, 0, "unexpected protocol error");
         let errs = renderer.execute(&out, &mut mem);
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -17928,7 +18623,13 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+                &[
+                    1,
+                    vert_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    vert_bytes.len() as u32,
+                ],
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
@@ -17936,14 +18637,29 @@ mod tests {
             cmd(proto::OP_CLEAR_STENCIL, &[0]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_STENCIL]),
             cmd(proto::OP_ENABLE, &[GL_STENCIL_TEST]),
-            cmd(proto::OP_STENCIL_FUNC_SEPARATE, &[GL_FRONT, GL_ALWAYS, front_ref, 0xFF]),
-            cmd(proto::OP_STENCIL_FUNC_SEPARATE, &[GL_BACK, GL_ALWAYS, back_ref, 0xFF]),
-            cmd(proto::OP_STENCIL_OP_SEPARATE, &[GL_FRONT, GL_KEEP, GL_KEEP, GL_REPLACE]),
-            cmd(proto::OP_STENCIL_OP_SEPARATE, &[GL_BACK, GL_KEEP, GL_KEEP, GL_REPLACE]),
+            cmd(
+                proto::OP_STENCIL_FUNC_SEPARATE,
+                &[GL_FRONT, GL_ALWAYS, front_ref, 0xFF],
+            ),
+            cmd(
+                proto::OP_STENCIL_FUNC_SEPARATE,
+                &[GL_BACK, GL_ALWAYS, back_ref, 0xFF],
+            ),
+            cmd(
+                proto::OP_STENCIL_OP_SEPARATE,
+                &[GL_FRONT, GL_KEEP, GL_KEEP, GL_REPLACE],
+            ),
+            cmd(
+                proto::OP_STENCIL_OP_SEPARATE,
+                &[GL_BACK, GL_KEEP, GL_KEEP, GL_REPLACE],
+            ),
             cmd(proto::OP_STENCIL_MASK_SEPARATE, &[GL_FRONT, 0xFF]),
             cmd(proto::OP_STENCIL_MASK_SEPARATE, &[GL_BACK, 0xFF]),
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 12]), // GL_TRIANGLES
-            cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_STENCIL, 4, 0, a_out, 16]),
+            cmd(
+                proto::OP_READ_PIXELS,
+                &[0, 0, 4, 4, DS_FMT_STENCIL, 4, 0, a_out, 16],
+            ),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
         Some(mem.read(MemLoc::Aperture(a_out), 16).unwrap().to_vec())
@@ -17959,7 +18675,11 @@ mod tests {
             return; // no adapter
         };
         for row in 0..4 {
-            assert_eq!(&got[row * 4..row * 4 + 4], &[3, 0, 0, 7], "row {row}: {got:?}");
+            assert_eq!(
+                &got[row * 4..row * 4 + 4],
+                &[3, 0, 0, 7],
+                "row {row}: {got:?}"
+            );
         }
     }
 
@@ -18021,7 +18741,13 @@ mod tests {
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+                &[
+                    1,
+                    vert_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    vert_bytes.len() as u32,
+                ],
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
@@ -18043,7 +18769,10 @@ mod tests {
         // A8R8G8B8, big-endian: A, R, G, B.
         let want = [255i32, 64, 128, 191];
         for (g, w) in px.iter().zip(want) {
-            assert!((*g as i32 - w).abs() <= 2, "pixel {px:?}, wanted about {want:?}");
+            assert!(
+                (*g as i32 - w).abs() <= 2,
+                "pixel {px:?}, wanted about {want:?}"
+            );
         }
     }
 
@@ -18099,7 +18828,13 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+                &[
+                    1,
+                    vert_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    vert_bytes.len() as u32,
+                ],
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
@@ -18113,7 +18848,10 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         // copies), the global `arr` keeps 0.1 and 0.3.
         let want = [255i32, 0, 26, 77];
         for (g, w) in px.iter().zip(want) {
-            assert!((*g as i32 - w).abs() <= 2, "pixel {px:?}, wanted about {want:?}");
+            assert!(
+                (*g as i32 - w).abs() <= 2,
+                "pixel {px:?}, wanted about {want:?}"
+            );
         }
     }
 
@@ -18167,7 +18905,13 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, vert_bytes.len() as u32, 0x88E4, a_verts, vert_bytes.len() as u32],
+                &[
+                    1,
+                    vert_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    vert_bytes.len() as u32,
+                ],
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
@@ -18184,7 +18928,10 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         // A8R8G8B8, big-endian: A, R, G, B. Alpha is 1.0 * 0.8 - 1.0 * 0.8.
         let want = [0i32, 31, 82, 133];
         for (g, w) in px.iter().zip(want) {
-            assert!((*g as i32 - w).abs() <= 3, "pixel {px:?}, wanted about {want:?}");
+            assert!(
+                (*g as i32 - w).abs() <= 3,
+                "pixel {px:?}, wanted about {want:?}"
+            );
         }
     }
 
@@ -18992,8 +19739,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         let Some(enabled) = drawn_depth_at_center(|_| {}) else {
             return; // no adapter
         };
-        let Some(disabled) =
-            drawn_depth_at_center(|s| s.disable(state::Capability::DepthTest))
+        let Some(disabled) = drawn_depth_at_center(|s| s.disable(state::Capability::DepthTest))
         else {
             return;
         };
@@ -21986,12 +22732,15 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(
-                proto::OP_VERTEX_ATTRIB_POINTER,
-                &[0, 4, 0x1406, 0, 0, 0, 1],
-            ),
+            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             // UNIFORM's payload is `program, location, type, count,
             // values...` -- GL_FLOAT_VEC4 (0x8B52), count 1, then the
@@ -22884,7 +23633,11 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             );
         }
         // 0x00010000 is 1.0, 0xFFFF8000 is -0.5, 0x00000001 is 2^-16.
-        for (fixed, want) in [(0x0001_0000i32, 1.0f32), (-0x8000, -0.5), (1, 1.0 / 65536.0)] {
+        for (fixed, want) in [
+            (0x0001_0000i32, 1.0f32),
+            (-0x8000, -0.5),
+            (1, 1.0 / 65536.0),
+        ] {
             assert_eq!(fixed as f32 / 65536.0, want);
         }
     }
@@ -22905,7 +23658,10 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             Some((wgpu::VertexFormat::Float32x3, 3))
         );
         assert_eq!(vertex_attrib_pad_value(T::UnsignedByte, true, 3), 255);
-        assert_eq!(vertex_attrib_pad_value(T::UnsignedByte, false, 3), 1.0f32.to_bits());
+        assert_eq!(
+            vertex_attrib_pad_value(T::UnsignedByte, false, 3),
+            1.0f32.to_bits()
+        );
         // Non-normalized integers are converted to f32 (GLSL ES attributes
         // are float), never fed to a shader through an integer format.
         assert_eq!(
@@ -23624,7 +24380,8 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
         ];
         let verts_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_be_bytes()).collect();
-        let (a_vs, a_fs, a_verts, a_big, a_small) = (0x1000u32, 0x1100u32, 0x2000u32, 0x3000u32, 0x7000u32);
+        let (a_vs, a_fs, a_verts, a_big, a_small) =
+            (0x1000u32, 0x1100u32, 0x2000u32, 0x3000u32, 0x7000u32);
         let mut mem = TestMemory::new(65536);
         mem.write(MemLoc::Aperture(a_vs), vs_src);
         mem.write(MemLoc::Aperture(a_fs), fs_src);
@@ -23653,7 +24410,16 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         let [cube_loc, _] = program_interface_locations(&mut mem, iface, &["cube", "cube"]);
         let mut commands = vec![
             cmd(proto::OP_BUFFER_CREATE, &[1]),
-            cmd(proto::OP_BUFFER_DATA, &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32]),
+            cmd(
+                proto::OP_BUFFER_DATA,
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_UNIFORM_SAMPLER, &[1, cube_loc, 0]),
@@ -23663,23 +24429,39 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         ];
         // First an 8x8 red definition with a second level, then a 5x5 blue one.
         for face in 0..6u32 {
-            commands.push(cmd(proto::OP_TEX_IMAGE_FACE, &[1, face, 0, RGBA8, 8, 8, 32, a_big, red.len() as u32]));
-            commands.push(cmd(proto::OP_TEX_IMAGE_FACE, &[1, face, 1, RGBA8, 4, 4, 16, a_big, 64]));
+            commands.push(cmd(
+                proto::OP_TEX_IMAGE_FACE,
+                &[1, face, 0, RGBA8, 8, 8, 32, a_big, red.len() as u32],
+            ));
+            commands.push(cmd(
+                proto::OP_TEX_IMAGE_FACE,
+                &[1, face, 1, RGBA8, 4, 4, 16, a_big, 64],
+            ));
         }
         for face in 0..6u32 {
-            commands.push(cmd(proto::OP_TEX_IMAGE_FACE, &[1, face, 0, RGBA8, 5, 5, 20, a_small, blue.len() as u32]));
+            commands.push(cmd(
+                proto::OP_TEX_IMAGE_FACE,
+                &[1, face, 0, RGBA8, 5, 5, 20, a_small, blue.len() as u32],
+            ));
         }
         commands.push(cmd(proto::OP_TEX_BIND, &[0, 1]));
         // A 2D texture bound to the same unit afterwards must not displace the
         // cube binding: GL keeps one binding per target.
         commands.push(cmd(proto::OP_TEX_CREATE, &[2]));
         commands.push(cmd(proto::OP_TEX_BIND, &[0, 2]));
-        commands.push(cmd(proto::OP_SURFACE_DEFINE, &[10, 2, 2, 8, A8R8G8B8, 0, 0]));
+        commands.push(cmd(
+            proto::OP_SURFACE_DEFINE,
+            &[10, 2, 2, 8, A8R8G8B8, 0, 0],
+        ));
         commands.push(cmd(proto::OP_SET_DRAW_SURFACE, &[10]));
         commands.push(cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]));
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
         let (_, _, pixels) = renderer.read_surface_rgba8(10).unwrap();
-        assert_eq!(&pixels[0..4], &[0, 0, 255, 255], "the redefined blue image, not the old red or black: {pixels:?}");
+        assert_eq!(
+            &pixels[0..4],
+            &[0, 0, 255, 255],
+            "the redefined blue image, not the old red or black: {pixels:?}"
+        );
     }
 
     /// `TEX_GENERATE_MIPS` on a cube-map object generates each face's mip
@@ -23854,10 +24636,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         // file, which call `Renderer::execute` directly and skip that
         // `State`-layer check entirely.
         commands.push(cmd(proto::OP_TEX_CREATE, &[3]));
-        commands.push(cmd(
-            proto::OP_TEX_COPY_IMAGE,
-            &[3, 0, RGBA8, 0, 0, 2, 2],
-        ));
+        commands.push(cmd(proto::OP_TEX_COPY_IMAGE, &[3, 0, RGBA8, 0, 0, 2, 2]));
 
         let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
@@ -23872,7 +24651,9 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             got, green_argb,
             "READ_PIXELS must read face 2 (green), not face 0 or the draw surface: {got:?}"
         );
-        let tex3 = renderer.textures[&(Namespace::Private(0), 3)].texture.clone();
+        let tex3 = renderer.textures[&(Namespace::Private(0), 3)]
+            .texture
+            .clone();
         let tex3_pixels = renderer.copy_texture_to_cpu(&tex3, 2, 2).unwrap();
         for (i, px) in tex3_pixels.chunks(4).enumerate() {
             assert_eq!(
@@ -23893,10 +24674,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 &[READ_FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 5, 0],
             ),
             cmd(proto::OP_READ_BUFFER, &[COLOR_ATTACHMENT0]),
-            cmd(
-                proto::OP_TEX_COPY_SUBIMAGE,
-                &[3, 0, 0, 0, 0, 0, 2, 2],
-            ),
+            cmd(proto::OP_TEX_COPY_SUBIMAGE, &[3, 0, 0, 0, 0, 0, 2, 2]),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &more_commands);
         assert_eq!(
@@ -23904,7 +24682,9 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             "unexpected GL error after TEX_COPY_SUBIMAGE from face 5"
         );
 
-        let tex3 = renderer.textures[&(Namespace::Private(0), 3)].texture.clone();
+        let tex3 = renderer.textures[&(Namespace::Private(0), 3)]
+            .texture
+            .clone();
         let tex3_pixels = renderer.copy_texture_to_cpu(&tex3, 2, 2).unwrap();
         for (i, px) in tex3_pixels.chunks(4).enumerate() {
             assert_eq!(
@@ -24669,9 +25449,19 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             array_size,
             name: String::new(),
         };
-        assert!(uniform_interface_is_bounded(&[entry(1), entry(256), entry(0)]));
-        assert!(!uniform_interface_is_bounded(&[entry(40_000), entry(40_000)]));
-        assert!(!uniform_interface_is_bounded(&[entry(u32::MAX), entry(u32::MAX)]));
+        assert!(uniform_interface_is_bounded(&[
+            entry(1),
+            entry(256),
+            entry(0)
+        ]));
+        assert!(!uniform_interface_is_bounded(&[
+            entry(40_000),
+            entry(40_000)
+        ]));
+        assert!(!uniform_interface_is_bounded(&[
+            entry(u32::MAX),
+            entry(u32::MAX)
+        ]));
     }
 
     /// Uniform array sizes are the guest's: arrays that are each within bounds
@@ -24885,17 +25675,26 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER, 1]),
             cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
             cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, A8R8G8B8]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
             cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 1.0]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
             // Recreate under the same id.
             cmd(proto::OP_RENDERBUFFER_DESTROY, &[1]),
             cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
             cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, A8R8G8B8]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
             cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 0.0]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
-            cmd(proto::OP_READ_PIXELS, &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4]),
+            cmd(
+                proto::OP_READ_PIXELS,
+                &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4],
+            ),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
         let got = mem.read(MemLoc::Aperture(dest), 4).unwrap().to_vec();
@@ -24929,17 +25728,26 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER, 1]),
             cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
             cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, 1]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
             cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 1.0]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
             // Recreate under the same id.
             cmd(proto::OP_RENDERBUFFER_DESTROY, &[1]),
             cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
             cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 4, 4, 1]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
             cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 0.0]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
-            cmd(proto::OP_READ_PIXELS, &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4]),
+            cmd(
+                proto::OP_READ_PIXELS,
+                &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4],
+            ),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
         let got = mem.read(MemLoc::Aperture(dest), 4).unwrap().to_vec();
@@ -24973,13 +25781,22 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
             cmd(proto::OP_TEX_CREATE, &[1]),
             cmd(proto::OP_TEX_PARAM, &[1, 0x2801, 0x2600]),
-            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGB8, 4, 4, 12, a_tex, tex_init.len() as u32]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGB8, 4, 4, 12, a_tex, tex_init.len() as u32],
+            ),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER, 1]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_TEXTURE, &[FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 0]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 0],
+            ),
             cmd_f32(proto::OP_CLEAR_COLOR, &[0.0, 0.0, 1.0, 0.25]),
             cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
-            cmd(proto::OP_READ_PIXELS, &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4]),
+            cmd(
+                proto::OP_READ_PIXELS,
+                &[1, 1, 1, 1, A8R8G8B8, 4, 0, dest, 4],
+            ),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
         let got = mem.read(MemLoc::Aperture(dest), 4).unwrap().to_vec();
@@ -25449,8 +26266,14 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         mem.write(MemLoc::Aperture(0x3000), &l1);
         let blit = vec![
             cmd(proto::OP_TEX_CREATE, &[1]),
-            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 4, 4, 16, 0x2000, l0.len() as u32]),
-            cmd(proto::OP_TEX_IMAGE, &[1, 1, RGBA8, 2, 2, 8, 0x3000, l1.len() as u32]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, RGBA8, 4, 4, 16, 0x2000, l0.len() as u32],
+            ),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 1, RGBA8, 2, 2, 8, 0x3000, l1.len() as u32],
+            ),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[2]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 2]),
             cmd(
@@ -25464,8 +26287,11 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             ),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &blit);
-        let read_level = |level: u32, ctx: &mut super::super::dispatch::Context,
-                          renderer: &mut Renderer, mem: &mut TestMemory, size: u32| {
+        let read_level = |level: u32,
+                          ctx: &mut super::super::dispatch::Context,
+                          renderer: &mut Renderer,
+                          mem: &mut TestMemory,
+                          size: u32| {
             let dest = 0x5000u32;
             let cmds = vec![
                 cmd(
@@ -25476,18 +26302,36 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 cmd(proto::OP_READ_BUFFER, &[COLOR_ATTACHMENT0]),
                 cmd(
                     proto::OP_READ_PIXELS,
-                    &[0, 0, size, size, A8R8G8B8, size * 4, 0, dest, size * size * 4],
+                    &[
+                        0,
+                        0,
+                        size,
+                        size,
+                        A8R8G8B8,
+                        size * 4,
+                        0,
+                        dest,
+                        size * size * 4,
+                    ],
                 ),
             ];
             submit_commands_ctx(ctx, renderer, mem, &cmds);
-            mem.read(MemLoc::Aperture(dest), (size * size * 4) as usize).unwrap().to_vec()
+            mem.read(MemLoc::Aperture(dest), (size * size * 4) as usize)
+                .unwrap()
+                .to_vec()
         };
         let red = encode_pixel(WireSurfaceFormat::A8r8g8b8, [255, 0, 0, 255]).unwrap();
         let green = encode_pixel(WireSurfaceFormat::A8r8g8b8, [0, 255, 0, 255]).unwrap();
         let level1 = read_level(1, &mut ctx, &mut renderer, &mut mem, 2);
-        assert!(level1.chunks_exact(4).all(|p| p == red.as_slice()), "level 1 got the blit: {level1:?}");
+        assert!(
+            level1.chunks_exact(4).all(|p| p == red.as_slice()),
+            "level 1 got the blit: {level1:?}"
+        );
         let level0 = read_level(0, &mut ctx, &mut renderer, &mut mem, 4);
-        assert!(level0.chunks_exact(4).all(|p| p == green.as_slice()), "level 0 untouched: {level0:?}");
+        assert!(
+            level0.chunks_exact(4).all(|p| p == green.as_slice()),
+            "level 0 untouched: {level0:?}"
+        );
     }
 
     /// `BLIT_FRAMEBUFFER`'s colour copy fans one source out to **every**
@@ -25814,7 +26658,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             // GL writes depth only with the depth test enabled; ALWAYS
             // keeps the draw unconditional.
-            cmd(proto::OP_ENABLE, &[0x0B71]), // DEPTH_TEST
+            cmd(proto::OP_ENABLE, &[0x0B71]),     // DEPTH_TEST
             cmd(proto::OP_DEPTH_FUNC, &[0x0207]), // ALWAYS
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
             cmd(proto::OP_BIND_FRAMEBUFFER, &[READ_FRAMEBUFFER, 1]),
@@ -26002,7 +26846,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
             // GL writes depth only with the depth test enabled; ALWAYS
             // keeps the draw unconditional.
-            cmd(proto::OP_ENABLE, &[0x0B71]), // DEPTH_TEST
+            cmd(proto::OP_ENABLE, &[0x0B71]),     // DEPTH_TEST
             cmd(proto::OP_DEPTH_FUNC, &[0x0207]), // ALWAYS
             cmd(proto::OP_DRAW_ARRAYS_PROG, &[4, 0, 6]), // GL_TRIANGLES
             cmd(proto::OP_DISABLE, &[0x0B71]),
@@ -26165,7 +27009,10 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_PROGRAM_LINK, &[1]),
             cmd(proto::OP_USE_PROGRAM, &[1]),
             cmd(proto::OP_TEX_CREATE, &[1]),
-            cmd(proto::OP_TEX_IMAGE, &[1, 0, DEPTH, 2, 2, 8, a_depth_init, 16]),
+            cmd(
+                proto::OP_TEX_IMAGE,
+                &[1, 0, DEPTH, 2, 2, 8, a_depth_init, 16],
+            ),
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 1]),
             cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
@@ -26181,13 +27028,19 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             // GL writes depth only with the depth test enabled; ALWAYS
             // keeps the draw unconditional.
-            cmd(proto::OP_ENABLE, &[0x0B71]), // DEPTH_TEST
+            cmd(proto::OP_ENABLE, &[0x0B71]),     // DEPTH_TEST
             cmd(proto::OP_DEPTH_FUNC, &[0x0207]), // ALWAYS
             cmd(proto::OP_VIEWPORT, &[0, 0, 2, 2]),
         ];
@@ -26205,7 +27058,9 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             ],
         );
         {
-            let tex = renderer.textures[&(Namespace::Private(0), 1)].texture.clone();
+            let tex = renderer.textures[&(Namespace::Private(0), 1)]
+                .texture
+                .clone();
             let rgba = renderer.copy_texture_to_cpu(&tex, 2, 2).unwrap();
             assert_eq!(
                 &rgba[0..4],
@@ -26227,7 +27082,9 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             ],
         );
         {
-            let tex = renderer.textures[&(Namespace::Private(0), 1)].texture.clone();
+            let tex = renderer.textures[&(Namespace::Private(0), 1)]
+                .texture
+                .clone();
             let rgba = renderer.copy_texture_to_cpu(&tex, 2, 2).unwrap();
             assert_eq!(
                 &rgba[0..4],
@@ -26310,7 +27167,13 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
             cmd(
                 proto::OP_VERTEX_ATTRIB_POINTER,
@@ -26324,7 +27187,13 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[1, 1]),
             cmd(
                 proto::OP_DRAW_ELEMENTS_PROG,
-                &[GL_TRIANGLES, 6, GL_UNSIGNED_INT, a_indices, indices_bytes.len() as u32],
+                &[
+                    GL_TRIANGLES,
+                    6,
+                    GL_UNSIGNED_INT,
+                    a_indices,
+                    indices_bytes.len() as u32,
+                ],
             ),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
@@ -26429,11 +27298,23 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 32, 0, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[0, 4, GL_FLOAT, 0, 32, 0, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
-            cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[1, 4, GL_FLOAT, 0, 32, 16, 1]),
+            cmd(
+                proto::OP_VERTEX_ATTRIB_POINTER,
+                &[1, 4, GL_FLOAT, 0, 32, 16, 1],
+            ),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[1, 1]),
         ];
         submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &base_commands);
@@ -26539,9 +27420,18 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 cmd(proto::OP_BUFFER_CREATE, &[1]),
                 cmd(
                     proto::OP_BUFFER_DATA,
-                    &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                    &[
+                        1,
+                        verts_bytes.len() as u32,
+                        0x88E4,
+                        a_verts,
+                        verts_bytes.len() as u32,
+                    ],
                 ),
-                cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, GL_FLOAT, 0, 16, 0, 1]),
+                cmd(
+                    proto::OP_VERTEX_ATTRIB_POINTER,
+                    &[0, 4, GL_FLOAT, 0, 16, 0, 1],
+                ),
                 cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             ],
         );
@@ -26851,11 +27741,17 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             mem.write(MemLoc::Aperture(addr), &texels);
             commands.extend([
                 cmd(proto::OP_TEX_CREATE, &[pattern]),
-                cmd(proto::OP_TEX_IMAGE, &[pattern, 0, DS_PACKED, 4, 4, 16, addr, 64]),
+                cmd(
+                    proto::OP_TEX_IMAGE,
+                    &[pattern, 0, DS_PACKED, 4, 4, 16, addr, 64],
+                ),
                 cmd(proto::OP_FRAMEBUFFER_CREATE, &[pattern]),
                 cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_DRAW_FB, pattern]),
                 cmd(proto::OP_RENDERBUFFER_CREATE, &[pattern]),
-                cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[pattern, 4, 4, DS_A8R8G8B8]),
+                cmd(
+                    proto::OP_RENDERBUFFER_STORAGE_COLOR,
+                    &[pattern, 4, 4, DS_A8R8G8B8],
+                ),
                 cmd(
                     proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
                     &[DS_DRAW_FB, DS_COLOR0, pattern],
@@ -26884,8 +27780,14 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             let (d, s) = (0x6000u32, 0x6200u32);
             let commands = vec![
                 cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_READ_FB, read_fb]),
-                cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_DEPTH, 16, 0, d, 64]),
-                cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_STENCIL, 4, 0, s, 16]),
+                cmd(
+                    proto::OP_READ_PIXELS,
+                    &[0, 0, 4, 4, DS_FMT_DEPTH, 16, 0, d, 64],
+                ),
+                cmd(
+                    proto::OP_READ_PIXELS,
+                    &[0, 0, 4, 4, DS_FMT_STENCIL, 4, 0, s, 16],
+                ),
             ];
             submit_commands_ctx_with_texfmt(
                 &mut self.ctx,
@@ -26911,7 +27813,9 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_DRAW_FB, 2]),
                 cmd(
                     proto::OP_BLIT_FRAMEBUFFER,
-                    &[src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], mask, 0],
+                    &[
+                        src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], mask, 0,
+                    ],
                 ),
             ];
             submit_commands_ctx_with_texfmt(
@@ -26985,8 +27889,14 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             cmd(proto::OP_FRAMEBUFFER_CREATE, &[3]),
             cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_DRAW_FB, 3]),
             cmd(proto::OP_RENDERBUFFER_CREATE, &[3]),
-            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[3, 4, 4, DS_A8R8G8B8]),
-            cmd(proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER, &[DS_DRAW_FB, DS_COLOR0, 3]),
+            cmd(
+                proto::OP_RENDERBUFFER_STORAGE_COLOR,
+                &[3, 4, 4, DS_A8R8G8B8],
+            ),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DS_DRAW_FB, DS_COLOR0, 3],
+            ),
         ];
         submit_commands_ctx_with_texfmt(
             &mut f.ctx,
@@ -26997,7 +27907,10 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         );
         let bad = [
             cmd(proto::OP_BIND_FRAMEBUFFER, &[DS_READ_FB, 3]),
-            cmd(proto::OP_READ_PIXELS, &[0, 0, 4, 4, DS_FMT_DEPTH, 16, 0, 0x6000, 64]),
+            cmd(
+                proto::OP_READ_PIXELS,
+                &[0, 0, 4, 4, DS_FMT_DEPTH, 16, 0, 0x6000, 64],
+            ),
         ];
         let mut ring: Vec<u8> = bad.concat();
         let total = ring.len() as u32;
@@ -27111,7 +28024,9 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             [0, 0, 4, 4],
             proto::CLEAR_MASK_DEPTH | proto::CLEAR_MASK_STENCIL,
         );
-        let tex = f.renderer.textures[&(Namespace::Private(0), 2)].texture.clone();
+        let tex = f.renderer.textures[&(Namespace::Private(0), 2)]
+            .texture
+            .clone();
         let rgba = f.renderer.copy_texture_to_cpu(&tex, 4, 4).unwrap();
         for idx in 0..16u32 {
             let want = (ds_expect(1, idx).0 * 255.0).round() as u8;
@@ -27231,19 +28146,33 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             ),
             cmd(
                 proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
-                &[PACKED_DRAW_FRAMEBUFFER, PACKED_DEPTH_STENCIL_ATTACHMENT, 1, 0],
+                &[
+                    PACKED_DRAW_FRAMEBUFFER,
+                    PACKED_DEPTH_STENCIL_ATTACHMENT,
+                    1,
+                    0,
+                ],
             ),
             cmd(proto::OP_BUFFER_CREATE, &[1]),
             cmd(
                 proto::OP_BUFFER_DATA,
-                &[1, verts_bytes.len() as u32, 0x88E4, a_verts, verts_bytes.len() as u32],
+                &[
+                    1,
+                    verts_bytes.len() as u32,
+                    0x88E4,
+                    a_verts,
+                    verts_bytes.len() as u32,
+                ],
             ),
             cmd(proto::OP_VERTEX_ATTRIB_POINTER, &[0, 4, 0x1406, 0, 0, 0, 1]),
             cmd(proto::OP_VERTEX_ATTRIB_ENABLE, &[0, 1]),
             cmd(proto::OP_VIEWPORT, &[0, 0, 4, 4]),
             cmd(proto::OP_ENABLE, &[PACKED_GL_STENCIL_TEST]),
             // READ_PIXELS unconditionally resolves the draw surface first.
-            cmd(proto::OP_SURFACE_DEFINE, &[8, 4, 4, 16, PACKED_A8R8G8B8, 0, 0]),
+            cmd(
+                proto::OP_SURFACE_DEFINE,
+                &[8, 4, 4, 16, PACKED_A8R8G8B8, 0, 0],
+            ),
             cmd(proto::OP_SET_DRAW_SURFACE, &[8]),
         ];
         submit_commands_ctx_with_texfmt(
@@ -27824,10 +28753,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                     proto::OP_TEX_IMAGE,
                     &[3, 0, RGBA8, 4, 4, 16, a_sub_init, 64],
                 ),
-                cmd(
-                    proto::OP_TEX_COPY_SUBIMAGE,
-                    &[3, 0, 1, 1, 0, 0, 2, 2],
-                ),
+                cmd(proto::OP_TEX_COPY_SUBIMAGE, &[3, 0, 1, 1, 0, 0, 2, 2]),
             ];
             submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &sub);
             let tex = renderer.textures[&(Namespace::Private(0), 3)]
@@ -28348,10 +29274,7 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 proto::OP_TEX_IMAGE,
                 &[1, 0, RGBA8, 2, 2, 8, a_level0, level0_px.len() as u32],
             ),
-            cmd(
-                proto::OP_TEX_IMAGE,
-                &[1, 1, RGBA8, 1, 1, 4, a_level1, 4],
-            ),
+            cmd(proto::OP_TEX_IMAGE, &[1, 1, RGBA8, 1, 1, 4, a_level1, 4]),
             cmd(proto::OP_TEX_BIND, &[0, 1]),
             cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
             cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
@@ -28426,6 +29349,3 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
         );
     }
 }
-
-
-
