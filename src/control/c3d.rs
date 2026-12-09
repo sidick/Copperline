@@ -112,19 +112,22 @@ pub(super) fn c3d_trace_stop(emu: &mut Emulator) -> Value {
     let Some(board) = emu.bus_mut().c3d_board_mut() else {
         return json!({"active": false});
     };
-    match board.trace_stop() {
+    let status = board.trace_stop();
+    // Any pending failure (this stop's own, or an earlier replacement's) is
+    // reported once, here, and cleared.
+    let error = board.take_trace_error();
+    let mut v = match status {
         Some(status) => {
             let mut v = c3d_trace_status_json(&status);
             v["active"] = json!(false);
             v
         }
-        // A rolling capture whose file could not be written is not the same
-        // as nothing having been running: say why.
-        None => match board.take_trace_error() {
-            Some(error) => json!({"active": false, "error": error}),
-            None => json!({"active": false}),
-        },
+        None => json!({"active": false}),
+    };
+    if let Some(error) = error {
+        v["error"] = json!(error);
     }
+    v
 }
 #[cfg(not(feature = "c3d"))]
 pub(super) fn c3d_trace_stop(_emu: &mut Emulator) -> Value {

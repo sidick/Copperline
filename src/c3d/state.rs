@@ -2274,6 +2274,10 @@ pub struct State {
     /// whole-namespace storage sum whatever its size. Transient.
     #[serde(skip)]
     texture_defines: u32,
+    /// Set once a full storage sum found the namespace past half its
+    /// budget: from then on every definition takes the sum. Transient.
+    #[serde(skip)]
+    texture_budget_tight: bool,
     /// A texture id a trace trigger is waiting for, and whether a `TEX_BIND`
     /// of it has happened since (see [`State::set_trace_watch`]). Transient.
     #[serde(skip)]
@@ -2329,6 +2333,10 @@ pub struct Rekey {
 /// every texture in a namespace. Counted at 4 bytes a texel (16 for the
 /// float formats), without the GPU's own padding.
 const MAX_TOTAL_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Most mip levels a texture may define (`log2(MAX_TEXTURE_SIZE) + 1` with
+/// room to spare): an unbounded level number is an unbounded map.
+const MAX_TEXTURE_LEVELS: u32 = 16;
 
 /// Levels smaller than this skip the (whole-namespace) budget sum...
 const TEXTURE_BUDGET_CHECK_MIN_BYTES: u64 = 256 * 1024;
@@ -2405,6 +2413,7 @@ impl Clone for State {
             retired_renderbuffers: self.retired_renderbuffers.clone(),
             retired_textures: self.retired_textures.clone(),
             texture_defines: self.texture_defines,
+            texture_budget_tight: self.texture_budget_tight,
             trace_watch: self.trace_watch,
             trace_watch_hit: self.trace_watch_hit,
             draw_framebuffer: self.draw_framebuffer,
@@ -2456,6 +2465,7 @@ impl State {
             retired_renderbuffers: BTreeSet::new(),
             retired_textures: BTreeSet::new(),
             texture_defines: 0,
+            texture_budget_tight: false,
             trace_watch: None,
             trace_watch_hit: false,
             draw_framebuffer: 0,
@@ -3566,6 +3576,12 @@ impl State {
             self.raise_gl_error(GlError::InvalidOperation);
             return Err(GlError::InvalidOperation);
         }
+        // A level number is a guest u32 and every one adds a map entry: a
+        // chain never needs more than log2(MAX_TEXTURE_SIZE) + 1.
+        if level >= MAX_TEXTURE_LEVELS {
+            self.raise_gl_error(GlError::InvalidValue);
+            return Err(GlError::InvalidValue);
+        }
         let mut textures = self.textures.borrow_mut();
         // Total storage budget over every texture in the namespace: each is
         // within its own size limit, but thousands of them together would
@@ -3577,11 +3593,16 @@ impl State {
         let this = u64::from(width) * u64::from(height) * texel_bytes(format);
         self.texture_defines = self.texture_defines.wrapping_add(1);
         let others = if this >= TEXTURE_BUDGET_CHECK_MIN_BYTES
+            || self.texture_budget_tight
             || self
                 .texture_defines
                 .is_multiple_of(TEXTURE_BUDGET_SUM_EVERY)
         {
-            texture_storage_bytes(&textures, Some((id, face, level)))
+            let others = texture_storage_bytes(&textures, Some((id, face, level)));
+            // Near the limit every definition is summed, so the sampling
+            // cannot be used to creep past it 31 small levels at a time.
+            self.texture_budget_tight = others.saturating_add(this) > MAX_TOTAL_TEXTURE_BYTES / 2;
+            others
         } else {
             0
         };
@@ -7333,6 +7354,44 @@ mod tests {
         let at =
             refused_at.expect("3000 x 240 KiB (700 MB) must pass the 512 MiB budget somewhere");
         assert!((2000..=2300).contains(&at), "refused at {at}");
+    }
+
+    /// A level number is bounded (every one adds a map entry), and once the
+    /// namespace is past half its storage budget every definition is summed,
+    /// so small levels cannot creep past the limit between the sampled sums.
+    #[test]
+    fn level_numbers_are_bounded_and_the_budget_cannot_be_crept_past() {
+        let mut s = state();
+        s.tex_create(1);
+        assert_eq!(
+            s.define_tex_level(1, 16, TexFormat::Rgba8, 1, 1),
+            Err(GlError::InvalidValue)
+        );
+        assert!(s.define_tex_level(1, 15, TexFormat::Rgba8, 1, 1).is_ok());
+        s.ack_gl_error();
+        // Fill past the half-budget mark with big levels, then try to creep.
+        for id in 2..=20u32 {
+            s.tex_create(id);
+            s.define_tex_level(id, 0, TexFormat::Rgba8, 2048, 2048)
+                .unwrap();
+        }
+        let mut accepted_small = 0;
+        for id in 21..=2000u32 {
+            s.tex_create(id);
+            if s.define_tex_level(id, 0, TexFormat::Rgba8, 256, 240)
+                .is_ok()
+            {
+                accepted_small += 1;
+            } else {
+                break;
+            }
+        }
+        // 19 x 16 MiB = 304 MiB in; only the remaining 208 MiB (887 levels
+        // of 240 KiB) fit: no creeping past it between sampled sums.
+        assert!(
+            (880..=888).contains(&accepted_small),
+            "accepted {accepted_small}"
+        );
     }
 
     /// Regenerating a mip chain replaces the old levels rather than adding to

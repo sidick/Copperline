@@ -1775,6 +1775,8 @@ impl C3dBoard {
                         roll.path.display()
                     );
                     self.trace_error = Some(format!("{}: {e}", roll.path.display()));
+                    // Not retried silently on drop: the failure is reported.
+                    roll.finalized = true;
                     None
                 }
             },
@@ -1917,6 +1919,7 @@ impl C3dBoard {
     ) {
         if let Err(e) = self.try_record_doorbell(n, old_tail, new_tail, ring_bytes, blobs) {
             log::warn!("c3d: trace capture write failed, stopping capture: {e}");
+            self.trace_error = Some(format!("capture stopped by a write failure: {e}"));
             self.capture = None;
         }
     }

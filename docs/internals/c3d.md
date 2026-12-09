@@ -529,13 +529,13 @@ real client needs.
 | Guest-memory ref | at most 128 MiB (`MAX_GUEST_REF_BYTES`) | `ring.rs` |
 | Result writes (`QUERY`, `*_STATUS`, `PROGRAM_INTERFACE`, `PROGRAM_GET_BINARY`) | never past the dest ref's length: truncated, with a warning | `render.rs` `write_result` |
 | Buffer storage | 256 MiB per `BUFFER_DATA`, 1 GiB in total | `render.rs` |
-| Texture storage | 512 MiB over a namespace's levels (4 bytes a texel, 16 for float formats), checked on every definition at 256 KiB or more and on every 32nd otherwise; also bounds mip chains | `state.rs` |
+| Texture storage | 512 MiB over a namespace's levels (4 bytes a texel, 16 for float formats), checked on every definition at 256 KiB or more, on every 32nd otherwise, and on every one once the namespace is past half the budget; also bounds mip chains; a level number is at most 15 (`GL_INVALID_VALUE`) | `state.rs` |
 | Draws | 1 M vertices (window-space array draws), 4 Mi (programmable: count and highest vertex index) | `render.rs` |
 | Uniform arrays | 65536 elements in total per linked program (also `PROGRAM_BINARY`) | `render.rs` |
 | Shader source | 128 KiB; compiled on its own 512 MiB stack (address space only), falling back to the caller's stack, where only 8 KiB sources with nesting at most 128 and 512 operators are accepted | `glsl.rs` |
 | Shader structure (after macro expansion) | nesting depth 16384, 20000 operator characters, 4096 `else`, array lengths 65536, a struct at most 65536 flattened members, `#if` expressions 2048 bytes and 128 deep | `glsl.rs` `complexity_exceeded`, `max_nesting` |
 | Macro expansion | 2 Mi expansion events and 4 MiB of expanded text per shader (the vendored `crates/glsl-lang-pp` keeps the budget per thread) | `glsl.rs`, `crates/glsl-lang-pp` |
-| Programmable-tier registers | `MAX_VERTEX_ATTRIBS` 8, `MAX_COLOR_ATTACHMENTS` 4, `MAX_SAMPLES` 2, `MAX_TEXTURE_UNITS` 8, `PROGRAM_BINARY_FORMAT` `"CP01"` | `state.rs` `Limits` |
+| Programmable-tier registers (0 / absent without `CAP_PROGRAMMABLE`) | `MAX_VERTEX_ATTRIBS` 8, `MAX_COLOR_ATTACHMENTS` 4, `MAX_SAMPLES` 2, `PROGRAM_BINARY_FORMAT` `"CP01"` (`state.rs` `Limits`); `MAX_TEXTURE_UNITS` 8 (`board.rs` `device_config_for_caps`, 1 if `CAP_MULTITEXTURE` is masked, 2 without `CAP_PROGRAMMABLE`) | `state.rs`, `board.rs` |
 
 A `TEX_IMAGE`/`TEX_IMAGE_FACE` with a null ref (address 0, length 0) defines
 its level zero-filled instead of reading the aperture (`glTexImage2D(...,
