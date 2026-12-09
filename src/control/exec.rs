@@ -1946,11 +1946,26 @@ pub fn parse_method(method: &str, params: &Value) -> Result<Request, CtlError> {
         }
         "waveform.stop" => core(CoreOp::WaveformStop),
         "waveform.status" => core(CoreOp::WaveformStatus),
-        "c3d.trace_start" => core(CoreOp::C3dTraceStart {
-            path: p.str_opt("path")?.map(PathBuf::from),
-            rolling_bytes: p.u64_opt("rolling_bytes")?,
-            trigger_texture: p.u32_opt("trigger_texture")?,
-        }),
+        "c3d.trace_start" => {
+            let rolling_bytes = p.u64_opt("rolling_bytes")?;
+            let trigger_texture = p.u32_opt("trigger_texture")?;
+            // The schema says both are at least 1: texture 0 is "none" (it
+            // would fire on any unbound unit, i.e. at once) and a zero byte
+            // budget keeps nothing.
+            if rolling_bytes == Some(0) {
+                return Err(CtlError::invalid_params("rolling_bytes must be at least 1"));
+            }
+            if trigger_texture == Some(0) {
+                return Err(CtlError::invalid_params(
+                    "trigger_texture must be at least 1",
+                ));
+            }
+            core(CoreOp::C3dTraceStart {
+                path: p.str_opt("path")?.map(PathBuf::from),
+                rolling_bytes,
+                trigger_texture,
+            })
+        }
         "c3d.trace_stop" => core(CoreOp::C3dTraceStop),
         "c3d.trace_status" => core(CoreOp::C3dTraceStatus),
         "c3d.trace_snapshot" => core(CoreOp::C3dTraceSnapshot {

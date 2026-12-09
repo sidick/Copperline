@@ -1371,6 +1371,12 @@ pub struct RasterState {
     pub color_mask: ColorMask,
     pub scissor: Rect,
     pub viewport: Rect,
+    /// Whether `scissor` / `viewport` have ever been set (by SCISSOR/VIEWPORT
+    /// or by SET_DRAW_SURFACE). Until they are, the all-zero rectangle is not
+    /// an empty one: a draw to an FBO on a context that never set a surface
+    /// covers the whole target, as GL's initial window-sized values do.
+    pub scissor_set: bool,
+    pub viewport_set: bool,
     pub polygon_offset_factor: f32,
     pub polygon_offset_units: f32,
     pub clear_color: Rgba,
@@ -1471,6 +1477,8 @@ impl Default for RasterState {
             },
             scissor: Rect::ZERO,
             viewport: Rect::ZERO,
+            scissor_set: false,
+            viewport_set: false,
             polygon_offset_factor: 0.0,
             polygon_offset_units: 0.0,
             clear_color: [0.0, 0.0, 0.0, 0.0],
@@ -2809,10 +2817,12 @@ impl State {
 
     pub fn set_scissor(&mut self, x: i32, y: i32, w: u32, h: u32) {
         self.raster.scissor = Rect { x, y, w, h };
+        self.raster.scissor_set = true;
     }
 
     pub fn set_viewport(&mut self, x: i32, y: i32, w: u32, h: u32) {
         self.raster.viewport = Rect { x, y, w, h };
+        self.raster.viewport_set = true;
     }
 
     pub fn set_polygon_offset(&mut self, factor: f32, units: f32) {
@@ -3670,6 +3680,8 @@ impl State {
             };
             self.raster.scissor = full;
             self.raster.viewport = full;
+            self.raster.scissor_set = true;
+            self.raster.viewport_set = true;
         }
     }
 
@@ -7296,6 +7308,20 @@ mod tests {
             "again, over its own old chain"
         );
         assert_eq!(s.gl_error(), 0);
+    }
+
+    /// The scissor and viewport start "never set": an all-zero rectangle that
+    /// is not an empty one, until SCISSOR/VIEWPORT/SET_DRAW_SURFACE say so.
+    #[test]
+    fn scissor_and_viewport_know_whether_they_were_ever_set() {
+        let mut s = state();
+        assert!(!s.raster.scissor_set && !s.raster.viewport_set);
+        s.set_viewport(0, 0, 0, 0);
+        assert!(s.raster.viewport_set, "an explicit empty viewport is set");
+        s.reset_state();
+        assert!(!s.raster.viewport_set, "reset returns to never-set");
+        s.set_scissor(1, 2, 3, 4);
+        assert!(s.raster.scissor_set);
     }
 
     /// A retired texture sits in the shared map but is attached only by its

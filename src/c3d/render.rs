@@ -291,6 +291,30 @@ fn offset_backing(b: state::Backing, extra: u32) -> MemLoc {
 /// than a plain `+` specifically because those array-read callers are the
 /// first to feed this helper an `extra` whose size is guest-controlled
 /// rather than bounded by an already-validated rectangle/row count.
+/// Writes a result record to `dest`, never past the length the ref gives it:
+/// the guest sized the buffer, and a longer record (an info log, a binary)
+/// must not spill into the memory after it. Truncated, with a warning.
+fn write_result(
+    mem: &mut dyn Memory,
+    dest: Ref,
+    bytes: &[u8],
+    what: &str,
+) -> Result<(), RenderError> {
+    let loc = MemLoc::from_ref(dest);
+    let fit = bytes.len().min(dest.length as usize);
+    if fit < bytes.len() {
+        log::warn!(
+            "c3d: {what} result is {} bytes but its dest ref holds {}: truncated",
+            bytes.len(),
+            dest.length
+        );
+    }
+    if fit > 0 && !mem.write(loc, &bytes[..fit]) {
+        return Err(RenderError::BadMemory(format!("{what} write to {loc:?}")));
+    }
+    Ok(())
+}
+
 fn offset_ref(r: Ref, extra: u32) -> Option<MemLoc> {
     let address = r.address.checked_add(extra)?;
     Some(match r.space {
@@ -8732,7 +8756,8 @@ impl Renderer {
     /// clears nothing, rather than treating the rect as absent.
     fn scissor_excludes_everything(state: &State, width: u32, height: u32) -> bool {
         let sc = state.raster.scissor;
-        if !state.is_enabled(state::Capability::ScissorTest) {
+        // Never set: GL's initial scissor is the whole target.
+        if !state.is_enabled(state::Capability::ScissorTest) || !state.raster.scissor_set {
             return false;
         }
         if sc.w == 0 || sc.h == 0 {
@@ -8749,7 +8774,11 @@ impl Renderer {
         height: u32,
     ) -> Option<(u32, u32, u32, u32)> {
         let scissor = state.raster.scissor;
-        if scissor.w == 0 || scissor.h == 0 || !state.is_enabled(state::Capability::ScissorTest) {
+        if !state.raster.scissor_set
+            || scissor.w == 0
+            || scissor.h == 0
+            || !state.is_enabled(state::Capability::ScissorTest)
+        {
             return None;
         }
         // The rect may hang off any edge: intersect it with the target
@@ -11711,11 +11740,7 @@ impl Renderer {
             .iter()
             .flat_map(|f| f.to_be_bytes())
             .collect();
-        let loc = MemLoc::from_ref(dest);
-        if !mem.write(loc, &bytes) {
-            return Err(RenderError::BadMemory(format!("QUERY write to {loc:?}")));
-        }
-        Ok(())
+        write_result(mem, dest, &bytes, "QUERY")
     }
 
     /// `SHADER_SOURCE`: reads the UTF-8 source text named by `source` and
@@ -12175,13 +12200,7 @@ impl Renderer {
                 bytes.extend_from_slice(&0u32.to_be_bytes());
             }
         }
-        let loc = MemLoc::from_ref(dest);
-        if !mem.write(loc, &bytes) {
-            return Err(RenderError::BadMemory(format!(
-                "PROGRAM_GET_BINARY write to {loc:?}"
-            )));
-        }
-        Ok(())
+        write_result(mem, dest, &bytes, "PROGRAM_GET_BINARY")
     }
 
     /// `PROGRAM_VALIDATE`. This milestone has no pipeline-level validation
@@ -12347,12 +12366,7 @@ impl Renderer {
             bytes.extend_from_slice(&(entry.name.len() as u32).to_be_bytes());
             bytes.extend_from_slice(entry.name.as_bytes());
         }
-        let loc = MemLoc::from_ref(dest);
-        if !mem.write(loc, &bytes) {
-            return Err(RenderError::BadMemory(format!(
-                "PROGRAM_INTERFACE write to {loc:?}"
-            )));
-        }
+        write_result(mem, dest, &bytes, "PROGRAM_INTERFACE")?;
         Ok(())
     }
 
@@ -12376,12 +12390,7 @@ impl Renderer {
         bytes.extend_from_slice(&compile_status.to_be_bytes());
         bytes.extend_from_slice(&(log.len() as u32).to_be_bytes());
         bytes.extend_from_slice(log.as_bytes());
-        let loc = MemLoc::from_ref(dest);
-        if !mem.write(loc, &bytes) {
-            return Err(RenderError::BadMemory(format!(
-                "SHADER_STATUS write to {loc:?}"
-            )));
-        }
+        write_result(mem, dest, &bytes, "SHADER_STATUS")?;
         Ok(())
     }
 
@@ -12395,12 +12404,7 @@ impl Renderer {
         status: u32,
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
-        let loc = MemLoc::from_ref(dest);
-        if !mem.write(loc, &status.to_be_bytes()) {
-            return Err(RenderError::BadMemory(format!(
-                "FRAMEBUFFER_STATUS write to {loc:?}"
-            )));
-        }
+        write_result(mem, dest, &status.to_be_bytes(), "FRAMEBUFFER_STATUS")?;
         Ok(())
     }
 
@@ -12413,12 +12417,7 @@ impl Renderer {
         status: u32,
         mem: &mut dyn Memory,
     ) -> Result<(), RenderError> {
-        let loc = MemLoc::from_ref(dest);
-        if !mem.write(loc, &status.to_be_bytes()) {
-            return Err(RenderError::BadMemory(format!(
-                "SYNC_STATUS write to {loc:?}"
-            )));
-        }
+        write_result(mem, dest, &status.to_be_bytes(), "SYNC_STATUS")?;
         Ok(())
     }
 
@@ -12437,12 +12436,7 @@ impl Renderer {
         bytes.extend_from_slice(&binary_length.to_be_bytes());
         bytes.extend_from_slice(&(slot.info_log.len() as u32).to_be_bytes());
         bytes.extend_from_slice(slot.info_log.as_bytes());
-        let loc = MemLoc::from_ref(dest);
-        if !mem.write(loc, &bytes) {
-            return Err(RenderError::BadMemory(format!(
-                "PROGRAM_STATUS write to {loc:?}"
-            )));
-        }
+        write_result(mem, dest, &bytes, "PROGRAM_STATUS")?;
         Ok(())
     }
 
@@ -12606,7 +12600,11 @@ impl Renderer {
                     )
                 });
             }
-            base_indices.push(sum as u32);
+            // Past u32::MAX the index would wrap onto an unrelated vertex.
+            let index = u32::try_from(sum).map_err(|_| {
+                RenderError::LimitExceeded("DRAW_ELEMENTS_PROG index + base_vertex")
+            })?;
+            base_indices.push(index);
         }
         self.draw_prog(prim, count, &base_indices, state)
     }
@@ -12859,11 +12857,12 @@ impl Renderer {
         }
         // A viewport that covers no pixel of the target -- empty, or wholly
         // off any edge -- draws nothing; without this the draw would fall back
-        // to wgpu's full-target default. An all-zero rectangle is the state's
-        // "never set" value (only SET_DRAW_SURFACE fills it, and an FBO draw
-        // needs no draw surface), which keeps meaning the full target.
+        // to wgpu's full-target default. A viewport never set (only
+        // SET_DRAW_SURFACE fills it by itself, and an FBO draw needs no draw
+        // surface) keeps meaning the full target; an explicitly empty one
+        // (VIEWPORT 0 0 0 0) is empty.
         let vp = state.raster.viewport;
-        let never_set = vp.x == 0 && vp.y == 0 && vp.w == 0 && vp.h == 0;
+        let never_set = !state.raster.viewport_set;
         let (right, bottom) = (
             i64::from(vp.x) + i64::from(vp.w),
             i64::from(vp.y) + i64::from(vp.h),
@@ -25499,6 +25498,29 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             entry(u32::MAX),
             entry(u32::MAX)
         ]));
+    }
+
+    /// A result record never spills past the length its dest ref gives it.
+    #[test]
+    fn a_result_write_is_clamped_to_its_dest_refs_length() {
+        let mut mem = TestMemory::new(256);
+        mem.write(MemLoc::Aperture(0x20), &[0xEE; 16]);
+        let dest = Ref {
+            address: 0x20,
+            space: RefSpace::Aperture,
+            length: 6,
+        };
+        write_result(&mut mem, dest, &[1u8; 12], "TEST").unwrap();
+        let after = mem.read(MemLoc::Aperture(0x20), 16).unwrap().to_vec();
+        assert_eq!(&after[..6], &[1; 6]);
+        assert_eq!(
+            &after[6..],
+            &[0xEE; 10],
+            "the neighbouring bytes are untouched"
+        );
+        let none = Ref { length: 0, ..dest };
+        write_result(&mut mem, none, &[2u8; 4], "TEST").unwrap();
+        assert_eq!(mem.read(MemLoc::Aperture(0x20), 1).unwrap(), &[1]);
     }
 
     /// Uniform array sizes are the guest's: arrays that are each within bounds
