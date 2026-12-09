@@ -232,7 +232,7 @@ impl Default for DeviceConfig {
             max_surfaces: 16,
             max_lights: 8,
             max_clip_planes: 6,
-            max_texture_size: 2048,
+            max_texture_size: MAX_TEXTURE_SIZE,
             max_surface_width: 1024,
             max_surface_height: 768,
             max_shaders: 512,
@@ -301,6 +301,10 @@ const REF_WORDS: u32 = 2;
 /// sizes a host buffer, so it is bounded: this is above the largest texture
 /// the device accepts (a 2048 x 2048 RGBA32F level is 64 MiB) and well below
 /// anything that could exhaust the host.
+/// The device's `MAX_TEXTURE_SIZE` (also what its register reports and what
+/// the state's mip-level cap is derived from).
+pub const MAX_TEXTURE_SIZE: u32 = 2048;
+
 pub const MAX_GUEST_REF_BYTES: u32 = 0x0800_0000;
 
 /// Decodes commands from `ring[head..]` up to `tail`, advancing `head` as

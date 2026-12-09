@@ -56,7 +56,12 @@ pub(super) fn c3d_trace_start(
     match trigger_texture {
         Some(id) => {
             board.trace_arm_on_texture_bind(id, path, rolling_bytes);
-            Ok(json!({"active": false, "trigger_pending": id}))
+            let mut value = json!({"active": false, "trigger_pending": id});
+            // Arming stopped any running capture: report why if that failed.
+            if let Some(error) = board.take_trace_error() {
+                value["previous_error"] = json!(error);
+            }
+            Ok(value)
         }
         None => {
             board
@@ -67,7 +72,7 @@ pub(super) fn c3d_trace_start(
             // here, once, rather than hanging on the new capture's status.
             if let Some(board) = emu.bus_mut().c3d_board_mut() {
                 if let Some(error) = board.take_trace_error() {
-                    value["replaced_error"] = json!(error);
+                    value["previous_error"] = json!(error);
                     value.as_object_mut().map(|o| o.remove("last_error"));
                 }
             }

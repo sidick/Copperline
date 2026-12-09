@@ -1078,7 +1078,7 @@ impl C3dBoard {
             APERTURE_SIZE => self.aperture_size(),
             MAX_CONTEXTS => CONTEXT_COUNT as u32,
             MAX_RING_SIZE => RING_SIZE_LIMIT,
-            MAX_TEXTURE_SIZE => 2048,
+            MAX_TEXTURE_SIZE => ring::MAX_TEXTURE_SIZE,
             // `MAX_TEXTURE_UNITS > 1` is documented to imply
             // `CAP_MULTITEXTURE`, so a masked bit caps the report at 1.
             // `device_config().max_texture_units` is itself `>= 8`
@@ -2137,6 +2137,19 @@ impl Memory for ApertureMemory<'_, '_> {
 
 impl ZorroDevice for C3dBoard {
     fn read(&mut self, off: u32, size: usize, _host: &mut DeviceHost) -> u32 {
+        // A long that is not long-aligned straddles two registers: the bus
+        // splits it into smaller accesses (two words at +2, bytes at an odd
+        // offset) -- the register space has no unaligned long of its own.
+        if size == 4 && off & 3 != 0 && off < self.aperture_offset {
+            let parts: &[(u32, usize)] = if off & 3 == 2 {
+                &[(0, 2), (2, 2)]
+            } else {
+                &[(0, 1), (1, 1), (2, 1), (3, 1)]
+            };
+            return parts.iter().fold(0u32, |acc, &(delta, n)| {
+                (acc << (8 * n)) | self.read(off + delta, n, _host)
+            });
+        }
         let value = if off < CONTEXT_PAGE_BASE {
             self.read_global(off & !0x3)
         } else if off < self.aperture_offset {
@@ -2165,6 +2178,22 @@ impl ZorroDevice for C3dBoard {
     }
 
     fn write(&mut self, off: u32, size: usize, value: u32, host: &mut DeviceHost) {
+        // See `read`: a straddling long is split by the bus into word / byte
+        // writes, high bytes first.
+        if size == 4 && off & 3 != 0 && off < self.aperture_offset {
+            let parts: &[(u32, usize)] = if off & 3 == 2 {
+                &[(0, 2), (2, 2)]
+            } else {
+                &[(0, 1), (1, 1), (2, 1), (3, 1)]
+            };
+            let mut shift = 32;
+            for &(delta, n) in parts {
+                shift -= 8 * n as u32;
+                let part = (value >> shift) & (u32::MAX >> (32 - 8 * n as u32));
+                self.write(off + delta, n, part, host);
+            }
+            return;
+        }
         let reg_off = off & !0x3;
         let sub = off & 0x3;
         if off < CONTEXT_PAGE_BASE {
@@ -4624,15 +4653,27 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A 68020 long at a word-aligned, not long-aligned register offset
-    /// straddles the register: it must read/write the in-range bytes, not
-    /// underflow the shift.
+    /// A 68020 long at a word-aligned (or odd) register offset straddles two
+    /// registers: the bus splits it into word / byte accesses, the high part
+    /// to the first register's low bytes, the rest to the next.
     #[test]
-    fn straddling_register_accesses_do_not_underflow() {
-        assert_eq!(extract_be(0x1122_3344, 2, 4), 0x3344);
-        assert_eq!(extract_be(0x1122_3344, 3, 2), 0x44);
-        assert_eq!(patch_be(0x1122_3344, 2, 4, 0xAABB_CCDD), 0x1122_CCDD);
-        assert_eq!(patch_be(0x1122_3344, 3, 2, 0xFFFF), 0x1122_33FF);
+    fn straddling_long_accesses_are_split_across_the_registers() {
+        let mut b = board();
+        let mut mem = dummy_mem();
+        let mut h = host(&mut mem);
+        // IRQ_ENABLE (0x1C) low half <- 0xAAAA; the next register (0x20) gets
+        // 0xCCDD as its high half. Only IRQ_ENABLE is observably writable
+        // here: it reads back with 0xAAAA in its low half.
+        b.write(greg::IRQ_ENABLE + 2, 4, 0xAAAA_CCDD, &mut h);
+        assert_eq!(b.read(greg::IRQ_ENABLE, 4, &mut h) & 0xFFFF, 0xAAAA);
+        // A straddling long read is the two word reads joined.
+        let hi = b.read(greg::IRQ_ENABLE + 2, 2, &mut h);
+        let lo = b.read(greg::IRQ_ENABLE + 4, 2, &mut h);
+        assert_eq!(b.read(greg::IRQ_ENABLE + 2, 4, &mut h), (hi << 16) | lo);
+        // And an odd-offset one does not panic either.
+        let _ = b.read(greg::IRQ_ENABLE + 1, 4, &mut h);
+        b.write(greg::IRQ_ENABLE + 1, 4, 0x1122_3344, &mut h);
+        // The byte-lane helpers themselves stay in range.
         assert_eq!(extract_be(0x1122_3344, 0, 4), 0x1122_3344);
     }
 

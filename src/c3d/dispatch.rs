@@ -1493,7 +1493,9 @@ impl Context {
                 // renderer keeps it in level-0 depth storage regardless of the
                 // `level` sent).
                 if fmt.is_depth_like() && level != 0 {
-                    self.latch_protocol_error(ErrorCode::BadArg, start);
+                    // The guest forwards such a call as it stands: a GL
+                    // error, not a sticky protocol error.
+                    self.state.raise_gl_error(GlError::InvalidOperation);
                     return;
                 }
                 if width == 0 && height == 0 {
@@ -1541,7 +1543,9 @@ impl Context {
                 // renderer keeps it in level-0 depth storage regardless of the
                 // `level` sent).
                 if fmt.is_depth_like() && level != 0 {
-                    self.latch_protocol_error(ErrorCode::BadArg, start);
+                    // The guest forwards such a call as it stands: a GL
+                    // error, not a sticky protocol error.
+                    self.state.raise_gl_error(GlError::InvalidOperation);
                     return;
                 }
                 let existing_level = self
@@ -3660,7 +3664,7 @@ mod tests {
     }
 
     /// A depth texture has one level: a depth TEX_IMAGE/TEX_SUBIMAGE at any
-    /// other level is E_BAD_ARG and records nothing.
+    /// other level is GL_INVALID_OPERATION and records nothing.
     #[test]
     fn depth_texture_images_at_a_nonzero_level_are_e_bad_arg() {
         let mut ctx = context();
@@ -3673,7 +3677,8 @@ mod tests {
         let ring = ring_of(&commands);
         let mut out = Vec::new();
         ctx.submit(&ring, total, &config(), &mut out);
-        assert_eq!(ctx.error_code, ErrorCode::BadArg as u32);
+        assert_eq!(ctx.error_code, 0, "a GL error, not a protocol error");
+        assert_eq!(ctx.state.gl_error(), GlError::InvalidOperation.to_gl());
         assert!(ctx.state.texture(1).unwrap().levels.is_empty());
     }
 

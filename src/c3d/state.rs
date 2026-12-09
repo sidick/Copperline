@@ -2341,7 +2341,7 @@ const MAX_TEXTURE_LEVELS: u32 = 12;
 /// The device's `MAX_TEXTURE_SIZE` (the ring decoder's own limit): level `n`
 /// of a texture can be no larger than `max(1, this >> n)`, or no base size
 /// could hold it.
-const MAX_TEXTURE_BASE_SIZE: u32 = 2048;
+const MAX_TEXTURE_BASE_SIZE: u32 = super::ring::MAX_TEXTURE_SIZE;
 
 /// Levels smaller than this skip the (whole-namespace) budget sum...
 const TEXTURE_BUDGET_CHECK_MIN_BYTES: u64 = 256 * 1024;
