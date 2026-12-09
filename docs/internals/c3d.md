@@ -264,8 +264,9 @@ project's spec-first loop exists to surface.
   -- but the array/element vertex fetch decodes the `NORMAL`
   descriptor without reading its data yet (see the bullet above), so an
   array-supplied per-vertex normal falls back to the current-state
-  normal there; `SPHERE_MAP`/`EYE_LINEAR` with true per-vertex array
-  normals is the documented follow-up alongside lighting.
+  normal there (so lit array draws and `SPHERE_MAP`/`EYE_LINEAR` use the
+  current normal for every vertex, while inline draws carry per-vertex
+  normals).
 - **Texture matrix.** The per-unit `GL_TEXTURE` matrix (the third
   matrix mode, its own stack per unit) is applied to each unit's
   texture coordinates in GL-space draws, *after* texgen per GL 1.1's
@@ -510,3 +511,32 @@ project's spec-first loop exists to surface.
   applied: the fixed-function path bakes it into the WGSL as
   `textureSampleBias`, and the programmable path rewrites the sampling
   calls (`glsl::apply_lod_bias`); `MAX_TEXTURE_LOD_BIAS` reports `4.0`.
+
+## Resource limits
+
+Everything a guest chooses the size of is bounded, so no guest -- hostile
+or buggy -- can exhaust the host or hang the emulation thread inside a
+doorbell. A limit that trips never panics: the command is dropped, a
+warning is logged, and (for storage, draw and size limits) the submitting
+context's `GL_ERROR` becomes `GL_OUT_OF_MEMORY`. A shader that exceeds a
+compile limit fails to compile, with the reason in its info log. The
+numbers are Copperline's, not the spec's; they sit far above anything a
+real client needs.
+
+| Area | Limit | Where |
+| --- | --- | --- |
+| Command ring | `RING_SIZE` at most 256 KiB (a larger write is discarded); a head or tail at the ring end halts with `E_RING_OVERRUN` | `board.rs`, `ring.rs` |
+| Guest-memory ref | at most 128 MiB (`MAX_GUEST_REF_BYTES`) | `ring.rs` |
+| Result writes (`QUERY`, `*_STATUS`, `PROGRAM_INTERFACE`, `PROGRAM_GET_BINARY`) | never past the dest ref's length: truncated, with a warning | `render.rs` `write_result` |
+| Buffer storage | 256 MiB per `BUFFER_DATA`, 1 GiB in total | `render.rs` |
+| Texture storage | 512 MiB over a namespace's levels (4 bytes a texel, 16 for float formats), checked on every definition at 256 KiB or more and on every 32nd otherwise; also bounds mip chains | `state.rs` |
+| Draws | 1 M vertices (window-space array draws), 4 Mi (programmable: count and highest vertex index) | `render.rs` |
+| Uniform arrays | 65536 elements in total per linked program (also `PROGRAM_BINARY`) | `render.rs` |
+| Shader source | 128 KiB; compiled on its own 512 MiB stack (address space only), falling back to the caller's stack, where only 8 KiB sources with nesting at most 128 and 512 operators are accepted | `glsl.rs` |
+| Shader structure (after macro expansion) | nesting depth 16384, 20000 operator characters, 4096 `else`, array lengths 65536, a struct at most 65536 flattened members, `#if` expressions 2048 bytes and 128 deep | `glsl.rs` `complexity_exceeded`, `max_nesting` |
+| Macro expansion | 2 Mi expansion events and 4 MiB of expanded text per shader (the vendored `crates/glsl-lang-pp` keeps the budget per thread) | `glsl.rs`, `crates/glsl-lang-pp` |
+| Programmable-tier registers | `MAX_VERTEX_ATTRIBS` 8, `MAX_COLOR_ATTACHMENTS` 4, `MAX_SAMPLES` 2, `MAX_TEXTURE_UNITS` 8, `PROGRAM_BINARY_FORMAT` `"CP01"` | `state.rs` `Limits` |
+
+A `TEX_IMAGE`/`TEX_IMAGE_FACE` with a null ref (address 0, length 0) defines
+its level zero-filled instead of reading the aperture (`glTexImage2D(...,
+NULL)`); an unset scissor or viewport means the whole target.

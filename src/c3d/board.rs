@@ -1761,8 +1761,6 @@ impl C3dBoard {
         // A stop also cancels a trigger still waiting for its texture, or it
         // would start a capture nobody wants after the fact.
         self.pending_trigger = None;
-        // An error from an earlier stop is not this one's.
-        self.trace_error = None;
         match self.capture.take()? {
             CaptureMode::Direct(cap) => Some(TraceCaptureStatus::direct(&cap)),
             CaptureMode::Rolling(mut roll) => match roll.write_to(&roll.path.clone()) {
@@ -1850,6 +1848,11 @@ impl C3dBoard {
 
     /// The reason the last [`Self::trace_stop`] could not write its file, if
     /// it could not; read once.
+    pub fn trace_last_error(&self) -> Option<&str> {
+        self.trace_error.as_deref()
+    }
+
+    /// [`Self::trace_last_error`], read and cleared.
     pub fn take_trace_error(&mut self) -> Option<String> {
         self.trace_error.take()
     }
@@ -1884,6 +1887,10 @@ impl C3dBoard {
                 "c3d: trace trigger fired (texture {}) but failed to start capture: {e}",
                 trigger.texture_id
             );
+            self.trace_error = Some(format!(
+                "trigger on texture {} fired but the capture could not start: {e}",
+                trigger.texture_id
+            ));
         }
     }
 

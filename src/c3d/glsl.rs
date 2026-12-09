@@ -4126,11 +4126,6 @@ fn max_nesting(source: &str) -> usize {
     deepest.max(longest_run)
 }
 
-/// Cheap structural bounds on (macro-expanded) shader text, for the axes
-/// the bracket/unary nesting measure misses: a left-deep chain of binary
-/// operators or `else if`s recurses once per element, and nested structs
-/// with several members each multiply the work per level (`struct S2 {
-/// S1 a; S1 b; }` ...). Real shaders are nowhere near these.
 /// The value of an array length written as a product of integer literals
 /// (decimal or hex, optionally parenthesised) at the start of `after_bracket`,
 /// up to the closing `]`; `None` when it is anything else (a name, a sum...).
@@ -4156,6 +4151,11 @@ fn array_len_literal(after_bracket: &str) -> Option<u64> {
     Some(product)
 }
 
+/// Cheap structural bounds on (macro-expanded) shader text, for the axes
+/// the bracket/unary nesting measure misses: a left-deep chain of binary
+/// operators or `else if`s recurses once per element, and nested structs
+/// with several members each multiply the work per level (`struct S2 {
+/// S1 a; S1 b; }` ...). Real shaders are nowhere near these.
 fn complexity_exceeded(source: &str, max_operators: usize) -> Option<String> {
     const MAX_ELSE: usize = 4_096;
     const MAX_STRUCT_FLATTENED_MEMBERS: u64 = 65_536;

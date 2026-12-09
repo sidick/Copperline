@@ -136,13 +136,19 @@ pub(super) fn c3d_trace_status_value(emu: &mut Emulator) -> Value {
     let Some(board) = emu.bus_mut().c3d_board_mut() else {
         return json!({"active": false});
     };
-    match board.trace_status() {
+    let mut value = match board.trace_status() {
         Some(status) => c3d_trace_status_json(&status),
         None => match board.trace_trigger_pending() {
             Some(id) => json!({"active": false, "trigger_pending": id}),
             None => json!({"active": false}),
         },
+    };
+    // A capture that could not be finalised or started, until a
+    // `c3d.trace_stop` has reported (and cleared) it.
+    if let Some(error) = board.trace_last_error() {
+        value["last_error"] = json!(error);
     }
+    value
 }
 #[cfg(not(feature = "c3d"))]
 pub(super) fn c3d_trace_status_value(_emu: &mut Emulator) -> Value {
