@@ -273,11 +273,22 @@ impl MemLoc {
 /// [`RenderOp::SurfaceReadback`] or [`RenderOp::SurfaceUpload`] rectangle
 /// that does not start at the surface's own first row/column, per
 /// `def.stride_bytes` and the rectangle's own `x`/`y`.
-fn offset_backing(b: state::Backing, extra: u32) -> MemLoc {
+fn offset_backing(b: state::Backing, extra: u32) -> Option<MemLoc> {
     match b {
-        state::Backing::Aperture(a) => MemLoc::Aperture(a + extra),
-        state::Backing::Guest(a) => MemLoc::Guest(a + extra),
+        state::Backing::Aperture(a) => a.checked_add(extra).map(MemLoc::Aperture),
+        state::Backing::Guest(a) => a.checked_add(extra).map(MemLoc::Guest),
     }
+}
+
+/// Where row `row` (counted from `y`) of a surface rectangle starting at
+/// column `x` lies in its backing memory: `(y + row) * stride_bytes +
+/// x * bpp` past the base. The stride and rectangle are guest-chosen (a
+/// guest-address surface is not range-checked at definition), so this is
+/// computed wide and `None` if it does not fit a 32-bit address.
+fn surface_row_loc(def: &Surface, x: u32, y: u32, row: u32, bpp: u32) -> Option<MemLoc> {
+    let offset = u64::from(y.checked_add(row)?) * u64::from(def.stride_bytes)
+        + u64::from(x) * u64::from(bpp);
+    offset_backing(def.backing, u32::try_from(offset).ok()?)
 }
 
 /// Writes a result record to `dest`, never past the length the ref gives it:
@@ -332,6 +343,11 @@ fn offset_ref(r: Ref, extra: u32) -> Option<MemLoc> {
 /// scratch buffer it owns, which needs `&mut` to fill. Every caller in
 /// this module already holds `&mut dyn Memory`, so this costs nothing at
 /// the call sites.
+pub trait Memory {
+    fn read(&mut self, loc: MemLoc, len: usize) -> Option<&[u8]>;
+    fn write(&mut self, loc: MemLoc, data: &[u8]) -> bool;
+}
+
 /// A read-only memory of zeros, for a null ref's contents.
 #[derive(Default)]
 struct ZeroMemory {
@@ -349,11 +365,6 @@ impl Memory for ZeroMemory {
     fn write(&mut self, _loc: MemLoc, _data: &[u8]) -> bool {
         false
     }
-}
-
-pub trait Memory {
-    fn read(&mut self, loc: MemLoc, len: usize) -> Option<&[u8]>;
-    fn write(&mut self, loc: MemLoc, data: &[u8]) -> bool;
 }
 
 // ---------------------------------------------------------------------
@@ -920,9 +931,10 @@ pub fn surface_format_alpha_bits(fmt: WireSurfaceFormat) -> u32 {
     match fmt {
         WireSurfaceFormat::R5g6b5
         | WireSurfaceFormat::R5g6b5Le
+        | WireSurfaceFormat::R5g5b5
+        | WireSurfaceFormat::R5g5b5Le
         | WireSurfaceFormat::R8g8b8
         | WireSurfaceFormat::B8g8r8 => 0,
-        WireSurfaceFormat::R5g5b5 | WireSurfaceFormat::R5g5b5Le => 1,
         _ => 8,
     }
 }
@@ -949,12 +961,13 @@ fn pack565(r: u8, g: u8, b: u8) -> u16 {
     (r5 << 11) | (g6 << 5) | b5
 }
 
-fn pack555(r: u8, g: u8, b: u8, a: u8) -> u16 {
+/// `R5G5B5`: `xRRRRRGG GGGBBBBB` -- bit 15 is unused and there is no alpha
+/// channel (bit 0 is blue's least significant bit, not an alpha bit).
+fn pack555(r: u8, g: u8, b: u8, _a: u8) -> u16 {
     let r5 = (r as u16 * 31 + 127) / 255;
     let g5 = (g as u16 * 31 + 127) / 255;
     let b5 = (b as u16 * 31 + 127) / 255;
-    let a1 = if a >= 128 { 1u16 } else { 0 };
-    (r5 << 10) | (g5 << 5) | b5 | a1
+    (r5 << 10) | (g5 << 5) | b5
 }
 
 fn unpack565(v: u16) -> (u8, u8, u8) {
@@ -971,12 +984,10 @@ fn unpack555(v: u16) -> (u8, u8, u8, u8) {
     let r5 = (v >> 10) & 0x1F;
     let g5 = (v >> 5) & 0x1F;
     let b5 = v & 0x1F;
-    let a1 = v & 0x1;
     let r = ((r5 << 3) | (r5 >> 2)) as u8;
     let g = ((g5 << 3) | (g5 >> 2)) as u8;
     let b = ((b5 << 3) | (b5 >> 2)) as u8;
-    let a = if a1 != 0 { 255u8 } else { 0u8 };
-    (r, g, b, a)
+    (r, g, b, 255)
 }
 
 /// The exact inverse of [`encode_pixel`], for [`RenderOp::SurfaceUpload`]:
@@ -2987,12 +2998,19 @@ pub struct FogKey {
 }
 impl FogKey {
     fn new(mode: FogModeKey, density: f32, start: f32, end: f32, color: [f32; 4]) -> Self {
+        // These are baked into WGSL source as literals; a NaN or infinity from
+        // the guest is not a WGSL literal and would fail the whole shader.
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         Self {
             mode,
-            density_bits: density.to_bits(),
-            start_bits: start.to_bits(),
-            end_bits: end.to_bits(),
-            color_bits: [color[0].to_bits(), color[1].to_bits(), color[2].to_bits()],
+            density_bits: finite(density).to_bits(),
+            start_bits: finite(start).to_bits(),
+            end_bits: finite(end).to_bits(),
+            color_bits: [
+                finite(color[0]).to_bits(),
+                finite(color[1]).to_bits(),
+                finite(color[2]).to_bits(),
+            ],
         }
     }
 }
@@ -3424,6 +3442,8 @@ fn texture_sample_expr_named(
     lod_bias_bits: u32,
 ) -> String {
     let bias = f32::from_bits(lod_bias_bits);
+    // Baked into the WGSL source as a literal: NaN/inf would not parse.
+    let bias = if bias.is_finite() { bias } else { 0.0 };
     if bias == 0.0 {
         format!("let {var} = textureSample({tex}, {samp}, {texcoord});")
     } else {
@@ -6983,7 +7003,11 @@ impl Renderer {
             polygon_mode: raster.polygon_mode_front.into(),
             color_write: Self::effective_color_write(state),
             surface_format: surface_format.into(),
-            polygon_offset: if state.is_enabled(state::Capability::PolygonOffsetFill) {
+            // wgpu refuses a depth bias on a point or line pipeline: the offset
+            // is a polygon (triangle) feature, as in GL.
+            polygon_offset: if state.is_enabled(state::Capability::PolygonOffsetFill)
+                && topology == PrimTopologyKey::Triangles
+            {
                 Some(PolygonOffsetKey::new(
                     raster.polygon_offset_factor,
                     raster.polygon_offset_units,
@@ -9166,7 +9190,19 @@ impl Renderer {
         // (see the module doc comment: "window-space draws ignore
         // [VIEWPORT], per the spec"); `set_draw_surface` resets it to the
         // full surface, so an untouched viewport still covers everything.
-        let vp = state.raster.viewport;
+        // A viewport that was never set (SET_DRAW_SURFACE normally fills it)
+        // is the whole surface, not a zero rectangle that collapses every
+        // vertex to a point.
+        let vp = if state.raster.viewport_is_set() {
+            state.raster.viewport
+        } else {
+            state::Rect {
+                x: 0,
+                y: 0,
+                w: def.width,
+                h: def.height,
+            }
+        };
         let (near, far) = state.raster.depth_range;
         let (w, h) = (def.width as f32, def.height as f32);
 
@@ -11479,8 +11515,11 @@ impl Renderer {
         let bpp = surface_format_bytes_per_pixel(def.format);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         for row in 0..h {
-            let row_offset = (y + row) * def.stride_bytes + x * bpp;
-            let loc = offset_backing(def.backing, row_offset);
+            let loc = surface_row_loc(&def, x, y, row, bpp).ok_or_else(|| {
+                RenderError::BadMemory(format!(
+                    "SURFACE_UPLOAD row {row} address overflows 32 bits"
+                ))
+            })?;
             let needed = (w * bpp) as usize;
             let src = mem.read(loc, needed).ok_or_else(|| {
                 RenderError::BadMemory(format!("SURFACE_UPLOAD read from {loc:?} (row {row})"))
@@ -11740,11 +11779,14 @@ impl Renderer {
                 let at = (col * bpp) as usize;
                 encode_at(&raw, src_width, sx, sy, &mut row_out[at..])?;
             }
-            let loc = offset_ref(dest, out_row * row_bytes).ok_or_else(|| {
-                RenderError::BadMemory(format!(
-                    "READ_PIXELS dest address overflowed 32 bits (row {out_row})"
-                ))
-            })?;
+            let loc = out_row
+                .checked_mul(row_bytes)
+                .and_then(|offset| offset_ref(dest, offset))
+                .ok_or_else(|| {
+                    RenderError::BadMemory(format!(
+                        "READ_PIXELS dest address overflowed 32 bits (row {out_row})"
+                    ))
+                })?;
             if !mem.write(loc, &row_out) {
                 return Err(RenderError::BadMemory(format!(
                     "READ_PIXELS write to {loc:?} (row {out_row})"
@@ -11767,12 +11809,15 @@ impl Renderer {
         let def = *state
             .surface(id)
             .ok_or(RenderError::UnknownObject("surface", id))?;
-        let gpu = self
-            .surfaces
-            .get(&(Namespace::Private(state.context_index()), id))
-            .ok_or(RenderError::UnknownObject("surface", id))?;
+        // `ensure_surface`, like every other consumer: a surface defined but
+        // never drawn to has no GPU texture yet, and one redefined at another
+        // size has a stale one the copy below would run off the end of.
+        let color = self
+            .ensure_surface(Namespace::Private(state.context_index()), id, &def)?
+            .color
+            .clone();
 
-        let rgba = self.copy_texture_to_cpu(&gpu.color, def.width, def.height)?;
+        let rgba = self.copy_texture_to_cpu(&color, def.width, def.height)?;
 
         let bpp = surface_format_bytes_per_pixel(def.format);
         // Each row lands at its own offset inside the surface's backing
@@ -11801,8 +11846,11 @@ impl Renderer {
                 let dst_at = (col * bpp) as usize;
                 encode_pixel_into(def.format, pixel, &mut out_row[dst_at..])?;
             }
-            let row_offset = (y + row) * def.stride_bytes + x * bpp;
-            let loc = offset_backing(def.backing, row_offset);
+            let loc = surface_row_loc(&def, x, y, row, bpp).ok_or_else(|| {
+                RenderError::BadMemory(format!(
+                    "SURFACE_READBACK row {row} address overflows 32 bits"
+                ))
+            })?;
             if !mem.write(loc, &out_row) {
                 return Err(RenderError::BadMemory(format!(
                     "SURFACE_READBACK write to {loc:?} (row {row})"
@@ -13964,7 +14012,9 @@ impl Renderer {
                             } else {
                                 wgpu::StencilState::default()
                             },
-                            bias: if state.is_enabled(state::Capability::PolygonOffsetFill) {
+                            bias: if state.is_enabled(state::Capability::PolygonOffsetFill)
+                                && topology == PrimTopologyKey::Triangles
+                            {
                                 PolygonOffsetKey::new(
                                     state.raster.polygon_offset_factor,
                                     state.raster.polygon_offset_units,
@@ -25587,6 +25637,60 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
             entry(u32::MAX),
             entry(u32::MAX)
         ]));
+    }
+
+    /// `R5G5B5` is `xRRRRRGG GGGBBBBB`: no alpha, and bit 0 is blue's low bit.
+    #[test]
+    fn r5g5b5_has_no_alpha_and_keeps_blues_low_bit() {
+        let v = pack555(0, 0, 8, 0); // blue 8/255 -> b5 = 1: bit 0 is blue, alpha ignored
+        assert_eq!(v & 1, 1);
+        let (r, g, b, a) = unpack555(0x0000);
+        assert_eq!((r, g, b, a), (0, 0, 0, 255), "opaque whatever bit 0 says");
+        let (_, _, b2, a2) = unpack555(0x0002);
+        assert_eq!((b2 > 0, a2), (true, 255));
+        assert_eq!(surface_format_alpha_bits(WireSurfaceFormat::R5g5b5), 0);
+        assert_eq!(surface_format_alpha_bits(WireSurfaceFormat::R5g5b5Le), 0);
+    }
+
+    /// Guest-chosen strides and rectangles must not overflow a 32-bit
+    /// address (wrapping would redirect a readback/upload to low memory).
+    #[test]
+    fn surface_row_addresses_that_overflow_are_refused() {
+        let def = Surface {
+            width: 4,
+            height: 4,
+            stride_bytes: 0x4000_0000,
+            format: WireSurfaceFormat::A8r8g8b8,
+            backing: state::Backing::Guest(0),
+        };
+        assert!(surface_row_loc(&def, 0, 0, 3, 4).is_some());
+        assert!(
+            surface_row_loc(&def, 0, 0, 4, 4).is_none(),
+            "4 * 2^30 > u32"
+        );
+        let near_top = Surface {
+            backing: state::Backing::Guest(0xFFFF_FFF0),
+            stride_bytes: 16,
+            ..def
+        };
+        assert!(surface_row_loc(&near_top, 0, 0, 1, 4).is_none());
+    }
+
+    /// Non-finite fog parameters / LOD bias are not WGSL literals.
+    #[test]
+    fn non_finite_fog_and_lod_bias_are_baked_as_zero() {
+        let fog = FogKey::new(
+            FogModeKey::Exp,
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+            [f32::NAN, 0.5, 1.0, 1.0],
+        );
+        assert_eq!(f32::from_bits(fog.density_bits), 0.0);
+        assert_eq!(f32::from_bits(fog.start_bits), 0.0);
+        assert_eq!(f32::from_bits(fog.end_bits), 0.0);
+        assert_eq!(f32::from_bits(fog.color_bits[0]), 0.0);
+        assert_eq!(f32::from_bits(fog.color_bits[1]), 0.5);
     }
 
     /// `glTexImage2D(..., NULL)` encodes a null ref: the level is defined
