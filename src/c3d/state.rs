@@ -3563,6 +3563,15 @@ impl State {
         Ok(())
     }
 
+    /// Forgets every recorded level of texture `id`, on every face: the
+    /// renderer's allocation (sized by level 0) has been released, so no
+    /// level it held exists any more. A no-op for an unknown texture.
+    pub fn undefine_all_tex_levels(&mut self, id: u32) {
+        if let Some(tex) = self.textures.borrow_mut().get_mut(&id) {
+            tex.levels.clear();
+        }
+    }
+
     /// `TEX_PALETTE`. `entries == 0` unbinds, per the spec.
     pub fn set_tex_palette(&mut self, id: u32, entries: u32) -> Result<(), GlError> {
         if !self.textures.borrow().contains_key(&id) {

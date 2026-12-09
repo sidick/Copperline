@@ -6265,6 +6265,22 @@ mod tests {
         assert!(compile(ok, ShaderStage::Fragment).is_ok());
     }
 
+    /// ES 1.00 lets a user function overload a built-in with new
+    /// signatures; calls of the built-in's own signatures stay the built-in.
+    #[test]
+    fn a_user_overload_of_a_builtin_does_not_hide_the_builtin() {
+        let src = "precision mediump float;\nint max(int a, int b, int c) { return a; }\nvoid main() { gl_FragColor = vec4(max(1.0, 2.0), float(max(1, 2, 3)), 0.0, 1.0); }\n";
+        let result = compile(src, ShaderStage::Fragment);
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            match &result {
+                CompileResult::Err(e) => e.as_str(),
+                _ => "",
+            }
+        );
+    }
+
     #[test]
     fn nesting_is_measured_by_brackets_and_operator_runs() {
         assert_eq!(max_nesting("a(b(c))"), 2);

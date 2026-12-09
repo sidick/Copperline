@@ -463,7 +463,10 @@ fn replay_watching(
                             u32::from_be_bytes([word[0], word[1], word[2], word[3]]) & 0xFFFF;
                         // A zero-length command is the framing error itself:
                         // step one word so replay still makes progress.
-                        entry.ctx.ring_head += words.max(1) * 4;
+                        // Never past the data present (a BadLength command's
+                        // length can claim more than the section holds).
+                        entry.ctx.ring_head =
+                            (entry.ctx.ring_head + words.max(1) * 4).min(entry.ctx.ring_tail);
                     }
                 }
 

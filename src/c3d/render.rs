@@ -4945,6 +4945,8 @@ struct ClearRectPipelineKey {
     /// like `PipelineKey`'s own stencil handling).
     stencil_write_mask: u8,
     surface_format: TextureFormatKey,
+    /// The attachments' sample count: the pipeline must match the pass.
+    samples: u32,
 }
 
 /// Uniform bytes for the clear-rect shader: the clear colour and the
@@ -6748,7 +6750,10 @@ impl Renderer {
                     },
                     bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: key.samples.max(1),
+                    ..Default::default()
+                },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs_main"),
@@ -7409,7 +7414,7 @@ impl Renderer {
             color_views,
             depth_view,
             _persistent_depth,
-            _color_samples,
+            color_samples,
             depth_texture_target,
         )) = self.resolve_draw_target(state)?
         else {
@@ -7590,6 +7595,7 @@ impl Renderer {
                     0
                 },
                 surface_format: active_color_format.into(),
+                samples: color_samples,
             };
             self.clear_rect_pipeline_for(&key, active_color_format);
             let pipeline = self.clear_rect_pipelines.get(&key).expect("just ensured");
@@ -7631,7 +7637,7 @@ impl Renderer {
             // pipeline's structural shape; nothing reads it back.
             let scratch_color = active_colors
                 .is_empty()
-                .then(|| self.scratch_color_view(width, height, 1));
+                .then(|| self.scratch_color_view(width, height, color_samples));
             let views_to_draw: Vec<&wgpu::TextureView> = match &scratch_color {
                 Some(view) => vec![view],
                 None => active_colors.clone(),
@@ -12851,10 +12857,24 @@ impl Renderer {
         if Self::scissor_excludes_everything(state, target_width, target_height) {
             return Ok(());
         }
-        // An empty or wholly off-target viewport covers no pixels: without
-        // this the draw would fall back to wgpu's full-target default.
-        if Self::clamped_viewport_for_programmable_draw(state, target_width, target_height)
-            .is_none()
+        // A viewport that covers no pixel of the target -- empty, or wholly
+        // off any edge -- draws nothing; without this the draw would fall back
+        // to wgpu's full-target default. An all-zero rectangle is the state's
+        // "never set" value (only SET_DRAW_SURFACE fills it, and an FBO draw
+        // needs no draw surface), which keeps meaning the full target.
+        let vp = state.raster.viewport;
+        let never_set = vp.x == 0 && vp.y == 0 && vp.w == 0 && vp.h == 0;
+        let (right, bottom) = (
+            i64::from(vp.x) + i64::from(vp.w),
+            i64::from(vp.y) + i64::from(vp.h),
+        );
+        if !never_set
+            && (vp.w == 0
+                || vp.h == 0
+                || right <= 0
+                || bottom <= 0
+                || i64::from(vp.x) >= i64::from(target_width)
+                || i64::from(vp.y) >= i64::from(target_height))
         {
             return Ok(());
         }
@@ -26240,6 +26260,63 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 "texel {i} of the texture-backed destination must be the blitted red, not the original green or any other leftover content: {got:?}"
             );
         }
+    }
+
+    /// A scissored CLEAR (the clear-rect pipeline) on a multisampled
+    /// framebuffer: the pipeline and scratch attachments must carry the
+    /// attachments' sample count, or wgpu rejects the pass.
+    #[test]
+    fn a_scissored_clear_on_a_multisampled_framebuffer_does_not_mismatch_sample_counts() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        const DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
+        let mut mem = TestMemory::new(65536);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let commands = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 4, 4, 16, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(
+                proto::OP_RENDERBUFFER_STORAGE_COLOR_MULTISAMPLE,
+                &[1, 4, 4, A8R8G8B8, 2],
+            ),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[2]),
+            cmd(
+                proto::OP_RENDERBUFFER_STORAGE_DEPTH_STENCIL_MULTISAMPLE,
+                &[2, 4, 4, 2],
+            ),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, 2],
+            ),
+            cmd(proto::OP_ENABLE, &[0x0C11]), // SCISSOR_TEST
+            cmd(proto::OP_SCISSOR, &[0, 0, 2, 2]),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 1.0]),
+            cmd(
+                proto::OP_CLEAR,
+                &[proto::CLEAR_MASK_COLOR | proto::CLEAR_MASK_DEPTH],
+            ),
+            // Depth-only scissored clear: scratch colour attachment path.
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_DEPTH]),
+        ];
+        // A sample-count mismatch is a wgpu validation error (a panic with
+        // the default handler), so completing at all is the assertion.
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &commands);
     }
 
     /// A blit into a texture attachment at mip level 1 lands in level 1 (at

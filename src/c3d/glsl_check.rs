@@ -264,7 +264,6 @@ struct Checker {
     loop_depth: u32,
     ret: Option<Ty>,
     in_function: bool,
-    last_cond_const: bool,
     struct_eqs: Vec<StructEq>,
     bare_declarations: Vec<(usize, usize)>,
     bool_truncations: Vec<(usize, usize, u8)>,
@@ -409,7 +408,6 @@ pub fn check_with_rewrites(tu: &TranslationUnit, stage: ShaderStage) -> (Option<
         loop_depth: 0,
         ret: None,
         in_function: false,
-        last_cond_const: false,
         struct_eqs: Vec::new(),
         bare_declarations: Vec::new(),
         do_whiles: Vec::new(),
@@ -1356,7 +1354,6 @@ impl Checker {
             }
             ExprData::Ternary(c, a, b) => {
                 let cond = self.expr(c);
-                self.last_cond_const = cond.ce;
                 if self.err.is_none() && cond.ty != Ty::Unknown && cond.ty != Ty::Scalar(B::Bool) {
                     self.fail(format!(
                         "a ternary condition must be a scalar bool, not '{}'",
@@ -1368,7 +1365,7 @@ impl Checker {
                 {
                     self.fail("the two results of ?: must have the same type");
                 }
-                let cond_const = self.last_cond_const;
+                let cond_const = cond.ce;
                 E {
                     ty: x.ty,
                     ce: cond_const && x.ce && y.ce,
@@ -1646,7 +1643,21 @@ impl Checker {
                     };
                 }
                 if let Some(overloads) = self.funcs.get(name) {
-                    return self.user_call(name, overloads_snapshot(overloads), &vals, args);
+                    let overloads = overloads_snapshot(overloads);
+                    // A user function may overload a built-in with new
+                    // signatures (legal in ES 1.00): a call none of the user
+                    // overloads match is a call of the built-in.
+                    let user_matches = vals.iter().any(|v| v.ty == Ty::Unknown)
+                        || overloads.iter().any(|(_, params)| {
+                            params.len() == vals.len()
+                                && params
+                                    .iter()
+                                    .zip(&vals)
+                                    .all(|(p, v)| self.same_type(&p.ty, &v.ty))
+                        });
+                    if user_matches || !BUILTIN_FUNCTIONS.contains(&name) {
+                        return self.user_call(name, overloads, &vals, args);
+                    }
                 }
                 let scalar =
                     |n: usize| vals.len() == n && vals.iter().all(|v| v.ty == Ty::Scalar(B::Float));

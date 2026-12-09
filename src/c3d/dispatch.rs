@@ -1079,12 +1079,15 @@ impl Context {
     /// base level, with every other level a part of the same allocation -- is
     /// released too (the object itself stays), or a guest could pin GPU
     /// memory the state's storage budget no longer counts.
-    fn release_texture_storage_if_undefined(&self, id: u32, out: &mut Vec<RenderOp<'_>>) {
+    fn release_texture_storage_if_undefined(&mut self, id: u32, out: &mut Vec<RenderOp<'_>>) {
         if self
             .state
             .texture(id)
             .is_some_and(|t| t.levels.keys().all(|(_, level)| *level != 0))
         {
+            // The renderer's allocation (every level of it) goes; the state
+            // must not keep claiming the smaller levels it held.
+            self.state.undefine_all_tex_levels(id);
             out.push(RenderOp::Rekey {
                 namespace: self.state.namespace(),
                 rekey: state::Rekey {
@@ -3798,8 +3801,8 @@ mod tests {
         let mut out = Vec::new();
         ctx.submit(&ring, total, &config(), &mut out);
         assert!(
-            !ctx.state.texture(1).unwrap().levels.is_empty(),
-            "level 1 remains"
+            ctx.state.texture(1).unwrap().levels.is_empty(),
+            "the released allocation took level 1 with it"
         );
         assert!(out.iter().any(|op| matches!(
             op,
