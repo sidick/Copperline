@@ -3619,7 +3619,13 @@ type SamplerKey = (
 
 /// `BLIT_FRAMEBUFFER`'s colour-copy destination(s):
 /// [`Renderer::resolve_blit_color_destinations`]'s return shape.
-type BlitColorDestinations = Option<(u32, u32, Vec<(wgpu::Texture, wgpu::TextureView)>)>;
+/// One blit colour destination: the texture, its view, and the attachment's
+/// mip level, array layer (cube face) and extent at that level.
+type BlitDest = (wgpu::Texture, wgpu::TextureView, u32, u32, u32, u32);
+/// `resolve_color_attachment_texture`'s result: extent, texture, view, mip
+/// level and array layer.
+type ResolvedColorAttachment = (u32, u32, wgpu::Texture, wgpu::TextureView, u32, u32);
+type BlitColorDestinations = Option<(u32, u32, Vec<BlitDest>)>;
 
 /// A mip level's extent given its base (level 0) extent, per the
 /// standard `max(1, base >> level)` chain -- what wgpu itself computes
@@ -6972,6 +6978,10 @@ impl Renderer {
                 relocate(&mut self.palettes, old, new, keep);
                 relocate(&mut self.texture_depth, old, new, keep);
             }
+            state::RekeyKind::TextureStorage => {
+                relocate(&mut self.textures, old, new, keep);
+                relocate(&mut self.texture_depth, old, new, keep);
+            }
             // Only ever dropped (`new == 0`): these have no retired-id
             // form, a destroyed one simply stops existing.
             state::RekeyKind::Surface => relocate(&mut self.surfaces, old, new, keep),
@@ -7752,9 +7762,8 @@ impl Renderer {
         let flip_x = (src_x1 >= src_x0) != (dst_x1 >= dst_x0);
         let flip_y = (src_y1 >= src_y0) != (dst_y1 >= dst_y0);
 
-        for (dst_tex, dst_view) in &dests {
-            let dw = dst_tex.size().width;
-            let dh = dst_tex.size().height;
+        for (dst_tex, dst_view, dst_level, dst_z, dw, dh) in &dests {
+            let (dst_level, dst_z, dw, dh) = (*dst_level, *dst_z, *dw, *dh);
             let dx = dst_x0.min(dst_x1).clamp(0, dw as i32) as u32;
             let dy = dst_y0.min(dst_y1).clamp(0, dh as i32) as u32;
             let dst_w = (dst_x0.max(dst_x1).clamp(0, dw as i32) as u32).saturating_sub(dx);
@@ -7765,7 +7774,7 @@ impl Renderer {
             if src_samples > 1 {
                 if dst_tex.sample_count() == src_samples {
                     self.copy_texture_region(
-                        &src_tex, src_level, sx, sy, src_z, dst_tex, 0, dx, dy, sw, sh,
+                        &src_tex, src_level, sx, sy, src_z, dst_tex, dst_level, dx, dy, sw, sh,
                     );
                 } else {
                     // Dispatch-time validation already guarantees this is
@@ -7775,8 +7784,8 @@ impl Renderer {
                 }
             } else {
                 self.cpu_blit_color(
-                    &src_tex, src_format, src_level, src_z, sx, sy, sw, sh, dst_tex, dx, dy,
-                    dst_w, dst_h, flip_x, flip_y, filter,
+                    &src_tex, src_format, src_level, src_z, sx, sy, sw, sh, dst_tex, dst_level,
+                    dst_z, dx, dy, dst_w, dst_h, flip_x, flip_y, filter,
                 )?;
             }
         }
@@ -7808,7 +7817,14 @@ impl Renderer {
             return Ok(Some((
                 def.width,
                 def.height,
-                vec![(gpu.color.clone(), gpu.color_view.clone())],
+                vec![(
+                    gpu.color.clone(),
+                    gpu.color_view.clone(),
+                    0,
+                    0,
+                    def.width,
+                    def.height,
+                )],
             )));
         }
         if state.framebuffer_status(state::FramebufferTarget::Draw)
@@ -7822,16 +7838,16 @@ impl Renderer {
             .clone();
         let mut width = 0;
         let mut height = 0;
-        let mut resolved: Vec<Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>> =
+        let mut resolved: Vec<Option<ResolvedColorAttachment>> =
             Vec::with_capacity(fb.colors.len());
         for color in &fb.colors {
             resolved.push(match color {
                 Some(attachment) => {
-                    let (w, h, tex, view) =
+                    let (w, h, tex, view, level, layer) =
                         self.resolve_color_attachment_texture(state, *attachment)?;
                     width = w;
                     height = h;
-                    Some((w, h, tex, view))
+                    Some((w, h, tex, view, level, layer))
                 }
                 None => None,
             });
@@ -7839,8 +7855,8 @@ impl Renderer {
         let mut out = Vec::new();
         for slot in &fb.draw_buffers {
             let Some(idx) = slot else { continue };
-            if let Some(Some((_, _, tex, view))) = resolved.get(*idx) {
-                out.push((tex.clone(), view.clone()));
+            if let Some(Some((w, h, tex, view, level, layer))) = resolved.get(*idx) {
+                out.push((tex.clone(), view.clone(), *level, *layer, *w, *h));
             }
         }
         Ok(Some((width, height, out)))
@@ -7855,7 +7871,7 @@ impl Renderer {
         &mut self,
         state: &State,
         attachment: state::FramebufferAttachment,
-    ) -> Result<(u32, u32, wgpu::Texture, wgpu::TextureView), RenderError> {
+    ) -> Result<ResolvedColorAttachment, RenderError> {
         match attachment {
             state::FramebufferAttachment::Renderbuffer(rb_id) => {
                 let Some(state::RenderbufferStorage::Color {
@@ -7880,7 +7896,7 @@ impl Renderer {
                     .expect("just ensured")
                     .0
                     .clone();
-                Ok((width, height, tex, view))
+                Ok((width, height, tex, view, 0, 0))
             }
             // Mirrors `resolve_color_attachment`'s identical arms below
             // (the draw path's own render-to-texture lookup) -- a
@@ -7907,7 +7923,7 @@ impl Renderer {
                     ..Default::default()
                 });
                 let texture = tex.texture.clone();
-                Ok((width, height, texture, view))
+                Ok((width, height, texture, view, level, 0))
             }
             state::FramebufferAttachment::TextureFace { id, face, level } => {
                 let tex = self
@@ -7930,7 +7946,7 @@ impl Renderer {
                     ..Default::default()
                 });
                 let texture = tex.texture.clone();
-                Ok((width, height, texture, view))
+                Ok((width, height, texture, view, level, face))
             }
         }
     }
@@ -8052,6 +8068,8 @@ impl Renderer {
         sw: u32,
         sh: u32,
         dst: &wgpu::Texture,
+        dst_level: u32,
+        dst_z: u32,
         dx: u32,
         dy: u32,
         dw: u32,
@@ -8117,8 +8135,12 @@ impl Renderer {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: dst,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: dx, y: dy, z: 0 },
+                mip_level: dst_level,
+                origin: wgpu::Origin3d {
+                    x: dx,
+                    y: dy,
+                    z: dst_z,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             &out,
@@ -25384,6 +25406,88 @@ void main() { set(arr, vec4(0.1, 0.2, 0.3, 0.4)); gl_FragColor = vec4(func(arr, 
                 "texel {i} of the texture-backed destination must be the blitted red, not the original green or any other leftover content: {got:?}"
             );
         }
+    }
+
+    /// A blit into a texture attachment at mip level 1 lands in level 1 (at
+    /// that level's extent), not in level 0.
+    #[test]
+    fn blit_framebuffer_into_a_texture_mip_level_writes_that_level() {
+        let mut renderer = match Renderer::new() {
+            Ok(r) => r,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("skipping: no wgpu adapter available");
+                return;
+            }
+            Err(e) => panic!("unexpected renderer error: {e}"),
+        };
+        const A8R8G8B8: u32 = 5;
+        const RGBA8: u32 = 0;
+        const FRAMEBUFFER: u32 = 0x8D40;
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const READ_FRAMEBUFFER: u32 = 0x8CA8;
+        const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+        let mut mem = TestMemory::new(65536);
+        let mut ctx = super::super::dispatch::Context::new(state::Limits::default());
+        let setup = vec![
+            cmd(proto::OP_SURFACE_DEFINE, &[1, 2, 2, 8, A8R8G8B8, 0, 0]),
+            cmd(proto::OP_SET_DRAW_SURFACE, &[1]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[1]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[FRAMEBUFFER, 1]),
+            cmd(proto::OP_RENDERBUFFER_CREATE, &[1]),
+            cmd(proto::OP_RENDERBUFFER_STORAGE_COLOR, &[1, 2, 2, A8R8G8B8]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_RENDERBUFFER,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1],
+            ),
+            cmd_f32(proto::OP_CLEAR_COLOR, &[1.0, 0.0, 0.0, 1.0]),
+            cmd(proto::OP_CLEAR, &[proto::CLEAR_MASK_COLOR]),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &setup);
+        // Destination: a 4x4 texture (green) with a 2x2 level 1 (green).
+        let (l0, l1) = ([0u8, 255, 0, 255].repeat(16), [0u8, 255, 0, 255].repeat(4));
+        mem.write(MemLoc::Aperture(0x2000), &l0);
+        mem.write(MemLoc::Aperture(0x3000), &l1);
+        let blit = vec![
+            cmd(proto::OP_TEX_CREATE, &[1]),
+            cmd(proto::OP_TEX_IMAGE, &[1, 0, RGBA8, 4, 4, 16, 0x2000, l0.len() as u32]),
+            cmd(proto::OP_TEX_IMAGE, &[1, 1, RGBA8, 2, 2, 8, 0x3000, l1.len() as u32]),
+            cmd(proto::OP_FRAMEBUFFER_CREATE, &[2]),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[DRAW_FRAMEBUFFER, 2]),
+            cmd(
+                proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1, 1],
+            ),
+            cmd(proto::OP_BIND_FRAMEBUFFER, &[READ_FRAMEBUFFER, 1]),
+            cmd(
+                proto::OP_BLIT_FRAMEBUFFER,
+                &[0, 0, 2, 2, 0, 0, 2, 2, proto::CLEAR_MASK_COLOR, 0],
+            ),
+        ];
+        submit_commands_ctx(&mut ctx, &mut renderer, &mut mem, &blit);
+        let read_level = |level: u32, ctx: &mut super::super::dispatch::Context,
+                          renderer: &mut Renderer, mem: &mut TestMemory, size: u32| {
+            let dest = 0x5000u32;
+            let cmds = vec![
+                cmd(
+                    proto::OP_FRAMEBUFFER_ATTACH_TEXTURE,
+                    &[DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, 1, level],
+                ),
+                cmd(proto::OP_BIND_FRAMEBUFFER, &[READ_FRAMEBUFFER, 2]),
+                cmd(proto::OP_READ_BUFFER, &[COLOR_ATTACHMENT0]),
+                cmd(
+                    proto::OP_READ_PIXELS,
+                    &[0, 0, size, size, A8R8G8B8, size * 4, 0, dest, size * size * 4],
+                ),
+            ];
+            submit_commands_ctx(ctx, renderer, mem, &cmds);
+            mem.read(MemLoc::Aperture(dest), (size * size * 4) as usize).unwrap().to_vec()
+        };
+        let red = encode_pixel(WireSurfaceFormat::A8r8g8b8, [255, 0, 0, 255]).unwrap();
+        let green = encode_pixel(WireSurfaceFormat::A8r8g8b8, [0, 255, 0, 255]).unwrap();
+        let level1 = read_level(1, &mut ctx, &mut renderer, &mut mem, 2);
+        assert!(level1.chunks_exact(4).all(|p| p == red.as_slice()), "level 1 got the blit: {level1:?}");
+        let level0 = read_level(0, &mut ctx, &mut renderer, &mut mem, 4);
+        assert!(level0.chunks_exact(4).all(|p| p == green.as_slice()), "level 0 untouched: {level0:?}");
     }
 
     /// `BLIT_FRAMEBUFFER`'s colour copy fans one source out to **every**

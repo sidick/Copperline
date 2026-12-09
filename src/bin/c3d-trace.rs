@@ -445,6 +445,12 @@ fn replay_watching(
                         r.context
                     ));
                 }
+                // Reported once, then acknowledged: the trace holds no
+                // ERROR_ACK / GL_ERROR_ACK register writes, and an unacked
+                // latch would be re-reported (and keep a halted context
+                // halted) for every later section.
+                entry.ctx.error_ack();
+                entry.ctx.state.ack_gl_error();
 
                 // Execute up to and including each fence, then read the
                 // surface: a doorbell commonly batches several fences, and

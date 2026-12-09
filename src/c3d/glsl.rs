@@ -3874,9 +3874,9 @@ pub fn compile_cube(source: &str, stage: ShaderStage, cube_as_array: bool) -> Co
     const INLINE_MAX_SOURCE_BYTES: usize = 8 * 1024;
     const INLINE_MAX_NESTING: usize = 128;
     // A left-deep operator chain recurses on the caller's own small stack
-    // there: about a thousand terms is safe, and an 8 KiB shader (the
-    // inline size cap) can hold no more than that.
-    const INLINE_MAX_OPERATORS: usize = 1024;
+    // there, a few KiB a level (not measured): kept well under what a
+    // 2 MiB stack could take. A real 8 KiB shader has far fewer.
+    const INLINE_MAX_OPERATORS: usize = 512;
     // With the big stack: well past anything real, far below what the
     // stack can take (a few KiB of frames per level). Measured on the
     // *expanded* text, since macros can multiply a short source into

@@ -1069,6 +1069,23 @@ impl Context {
         }
     }
 
+    /// A zero-size TEX_IMAGE made a level undefined; if that was the last
+    /// one, the renderer's storage for the texture is released too (the
+    /// object itself stays), or a guest could pin GPU memory the state's
+    /// storage budget no longer counts.
+    fn release_texture_storage_if_undefined(&self, id: u32, out: &mut Vec<RenderOp<'_>>) {
+        if self.state.texture(id).is_some_and(|t| t.levels.is_empty()) {
+            out.push(RenderOp::Rekey {
+                namespace: self.state.namespace(),
+                rekey: state::Rekey {
+                    kind: state::RekeyKind::TextureStorage,
+                    old: id,
+                    new: 0,
+                },
+            });
+        }
+    }
+
     fn apply_command<'a>(
         &mut self,
         cmd: Command<'a>,
@@ -1462,6 +1479,7 @@ impl Context {
                 if width == 0 && height == 0 {
                     // GL's zero-size image: the level becomes undefined.
                     let _ = self.state.undefine_tex_level(id, 0, level);
+                    self.release_texture_storage_if_undefined(id, out);
                     return;
                 }
                 if self
@@ -1772,6 +1790,7 @@ impl Context {
                 }
                 if width == 0 && height == 0 {
                     let _ = self.state.undefine_tex_level(id, face, level);
+                    self.release_texture_storage_if_undefined(id, out);
                     return;
                 }
                 if self
@@ -3705,7 +3724,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_size_tex_image_undefines_the_level_without_an_op_or_an_error() {
+    fn a_zero_size_tex_image_undefines_the_level_and_releases_the_storage_without_an_error() {
         let mut ctx = context();
         let create = cmd(OP_TEX_CREATE, &[1]);
         let define = cmd(OP_TEX_IMAGE, &[1, 0, 0, 4, 4, 16, 0, 16]);
@@ -3715,7 +3734,19 @@ mod tests {
         let total = (create.len() + define.len() + undefine.len()) as u32;
         ctx.submit(&ring, total, &config(), &mut out);
         assert_eq!(ctx.error_code, 0, "a zero-size image is not a protocol error");
-        assert_eq!(out.len(), 1, "only the real definition emits an op");
+        assert_eq!(out.len(), 2, "the definition, then the release of its storage");
+        assert!(matches!(out[0], RenderOp::TexImage { .. }));
+        assert_eq!(
+            out[1],
+            RenderOp::Rekey {
+                namespace: state::Namespace::Private(0),
+                rekey: state::Rekey {
+                    kind: state::RekeyKind::TextureStorage,
+                    old: 1,
+                    new: 0
+                },
+            }
+        );
         assert!(ctx.state.texture(1).unwrap().levels.is_empty());
     }
 

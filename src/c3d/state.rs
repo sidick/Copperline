@@ -2246,6 +2246,10 @@ pub struct State {
     retired_renderbuffers: BTreeSet<u32>,
     #[serde(default)]
     retired_textures: BTreeSet<u32>,
+    /// Level definitions seen: every [`TEXTURE_BUDGET_SUM_EVERY`]th takes the
+    /// whole-namespace storage sum whatever its size. Transient.
+    #[serde(skip)]
+    texture_defines: u32,
     draw_framebuffer: u32,
     read_framebuffer: u32,
 
@@ -2271,6 +2275,9 @@ pub struct State {
 pub enum RekeyKind {
     Renderbuffer,
     Texture,
+    /// Only a texture's GPU storage (not its palette): released when every
+    /// level of a still-existing texture has been made undefined.
+    TextureStorage,
     /// Surfaces are never shareable: the renderer keys them by the owning
     /// context, whatever the share group (see `dispatch`'s `apply`).
     Surface,
@@ -2293,8 +2300,12 @@ pub struct Rekey {
 /// float formats), without the GPU's own padding.
 const MAX_TOTAL_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Levels smaller than this skip the (whole-namespace) budget sum.
+/// Levels smaller than this skip the (whole-namespace) budget sum...
 const TEXTURE_BUDGET_CHECK_MIN_BYTES: u64 = 256 * 1024;
+/// ...except every this-many definitions, so a flood of just-under-threshold
+/// levels is still caught within a bounded overshoot (this many x the
+/// threshold, a few MiB).
+const TEXTURE_BUDGET_SUM_EVERY: u32 = 32;
 
 fn texel_bytes(format: TexFormat) -> u64 {
     if format.is_float() {
@@ -2365,6 +2376,7 @@ impl Clone for State {
             rekeys: Vec::new(),
             retired_renderbuffers: self.retired_renderbuffers.clone(),
             retired_textures: self.retired_textures.clone(),
+            texture_defines: self.texture_defines,
             draw_framebuffer: self.draw_framebuffer,
             read_framebuffer: self.read_framebuffer,
             sync_objects: Rc::new(RefCell::new(self.sync_objects.borrow().clone())),
@@ -2413,6 +2425,7 @@ impl State {
             rekeys: Vec::new(),
             retired_renderbuffers: BTreeSet::new(),
             retired_textures: BTreeSet::new(),
+            texture_defines: 0,
             draw_framebuffer: 0,
             read_framebuffer: 0,
             sync_objects: Rc::new(RefCell::new(BTreeMap::new())),
@@ -3483,12 +3496,14 @@ impl State {
         // within its own size limit, but thousands of them together would
         // exhaust the host's GPU/host memory (and abort on allocation
         // failure).
-        // The full sum walks every level of every texture, so it is only
-        // taken for levels big enough to matter: the namespace holds at most
-        // `max_textures` objects, and levels under this size cannot add up to
-        // more than a small multiple of the budget between them.
+        // The full sum walks every level of every texture, so it is taken for
+        // levels big enough to matter and, whatever the size, every
+        // `TEXTURE_BUDGET_SUM_EVERY`th definition.
         let this = u64::from(width) * u64::from(height) * texel_bytes(format);
-        let others = if this >= TEXTURE_BUDGET_CHECK_MIN_BYTES {
+        self.texture_defines = self.texture_defines.wrapping_add(1);
+        let others = if this >= TEXTURE_BUDGET_CHECK_MIN_BYTES
+            || self.texture_defines.is_multiple_of(TEXTURE_BUDGET_SUM_EVERY)
+        {
             texture_storage_bytes(&textures, Some((id, face, level)))
         } else {
             0
@@ -7097,6 +7112,23 @@ mod tests {
         s.define_tex_level(1, 0, TexFormat::Rgba8, 2048, 2048).unwrap();
         s.define_tex_level(1, 0, TexFormat::Rgba8, 4, 4).unwrap();
         s.define_tex_level(33, 0, TexFormat::Rgba8, 512, 512).unwrap();
+    }
+
+    /// Levels each just under the per-level check threshold still trip the
+    /// budget: every 32nd definition takes the whole sum.
+    #[test]
+    fn a_flood_of_just_under_threshold_levels_still_hits_the_budget() {
+        let mut s = state();
+        let mut refused_at = None;
+        for id in 1..=3000u32 {
+            s.tex_create(id);
+            if s.define_tex_level(id, 0, TexFormat::Rgba8, 256, 240).is_err() {
+                refused_at = Some(id);
+                break;
+            }
+        }
+        let at = refused_at.expect("3000 x 240 KiB (700 MB) must pass the 512 MiB budget somewhere");
+        assert!((2000..=2300).contains(&at), "refused at {at}");
     }
 
     /// Regenerating a mip chain replaces the old levels rather than adding to

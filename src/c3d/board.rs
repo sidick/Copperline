@@ -765,13 +765,24 @@ impl RollingCapture {
         let mut writer = TraceWriter::new(BufWriter::new(file));
         writer.header(proto::PROTOCOL_VERSION, self.caps0)?;
         let (mut rings, mut blobs, mut bytes) = (0u64, 0u64, 0u64);
+        // Eviction drops the oldest records, but each keeps its absolute
+        // logical tail. A replay lays a context's first RING section at
+        // offset 0, so rebase every context's tails by the bytes evicted
+        // ahead of its first retained record.
+        let mut base: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        for record in &self.records {
+            base.entry(record.context).or_insert_with(|| {
+                record.ring_tail.saturating_sub(record.ring_bytes.len() as u32)
+            });
+        }
         for record in &self.records {
             for (space, address, data) in &record.blobs {
                 writer.blob(*space, *address, data)?;
                 blobs += 1;
                 bytes += data.len() as u64;
             }
-            writer.ring(record.context, record.ring_tail, &record.ring_bytes)?;
+            let rebased = record.ring_tail - base.get(&record.context).copied().unwrap_or(0);
+            writer.ring(record.context, rebased, &record.ring_bytes)?;
             rings += 1;
             bytes += record.ring_bytes.len() as u64;
         }
@@ -3864,8 +3875,12 @@ mod tests {
 
         let config = b.device_config();
         let mut ids_seen = Vec::new();
+        let mut first_tail = None;
         for section in crate::c3d::trace::TraceReader::new(&file_bytes) {
             if let crate::c3d::trace::Section::Ring(r) = section.expect("well-formed trace") {
+                // Tails are rebased past the evicted doorbell, so the file
+                // replays from offset 0.
+                first_tail.get_or_insert((r.ring_tail, r.bytes.len() as u32));
                 for cmd in decode_ring_commands(r.bytes, config) {
                     if let proto::Command::Fence { id } = cmd {
                         ids_seen.push(id);
@@ -3873,6 +3888,8 @@ mod tests {
                 }
             }
         }
+        let (tail, len) = first_tail.expect("a ring section");
+        assert_eq!(tail, len, "the first retained section starts at logical offset 0");
         assert_eq!(
             ids_seen,
             vec![2, 3],
