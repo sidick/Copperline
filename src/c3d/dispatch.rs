@@ -2329,7 +2329,12 @@ impl Context {
                 offset,
                 buffer,
             } => {
-                if let Some(type_) = self.decode_gl(state::VertexAttribType::from_gl(type_)) {
+                // `size` is 1..4 components (GL_INVALID_VALUE otherwise); the
+                // pointer is not recorded.
+                if !(1..=4).contains(&size) {
+                    self.state.raise_gl_error(GlError::InvalidValue);
+                } else if let Some(type_) = self.decode_gl(state::VertexAttribType::from_gl(type_))
+                {
                     self.state.vertex_attrib_pointer(
                         index,
                         state::VertexAttribPointer {
@@ -2793,10 +2798,6 @@ impl Context {
         }
     }
 
-    /// `QUERY`'s `what`, resolved against live state *now* -- see
-    /// [`RenderOp::Query`]'s doc comment on why this cannot be deferred to
-    /// the renderer. `None` means `what` is not one of the spec's
-    /// accepted enumerants; the caller raises `GL_INVALID_ENUM`.
     /// `rect` if `set`, else the whole draw surface (or `rect` unchanged
     /// when there is none).
     fn rect_or_whole_surface(&self, rect: state::Rect, set: bool) -> state::Rect {
@@ -2813,6 +2814,10 @@ impl Context {
             })
     }
 
+    /// `QUERY`'s `what`, resolved against live state *now* -- see
+    /// [`RenderOp::Query`]'s doc comment on why this cannot be deferred to
+    /// the renderer. `None` means `what` is not one of the spec's
+    /// accepted enumerants; the caller raises `GL_INVALID_ENUM`.
     fn resolve_query(&self, what: u32) -> Option<QueryResult> {
         Some(match what {
             GL_MODELVIEW_MATRIX => QueryResult::matrix(
@@ -3638,6 +3643,32 @@ mod tests {
             },
         };
         assert_eq!(out, vec![drop3.clone(), drop3]);
+    }
+
+    /// VERTEX_ATTRIB_POINTER's `size` is 1..4: anything else is
+    /// GL_INVALID_VALUE and leaves the pointer unrecorded.
+    #[test]
+    fn vertex_attrib_pointer_size_outside_one_to_four_is_gl_invalid_value() {
+        for size in [0u32, 5] {
+            let mut ctx = context();
+            let commands = [
+                cmd(OP_BUFFER_CREATE, &[1]),
+                cmd(OP_VERTEX_ATTRIB_POINTER, &[0, size, 0x1406, 0, 0, 0, 1]),
+            ];
+            let total: u32 = commands.iter().map(|c| c.len() as u32).sum();
+            let ring = ring_of(&commands);
+            let mut out = Vec::new();
+            ctx.submit(&ring, total, &config(), &mut out);
+            assert_eq!(
+                ctx.state.gl_error(),
+                GlError::InvalidValue.to_gl(),
+                "size {size}"
+            );
+            assert!(
+                ctx.state.vertex_attrib(0).unwrap().pointer.is_none(),
+                "size {size}"
+            );
+        }
     }
 
     #[test]

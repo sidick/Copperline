@@ -2447,7 +2447,6 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
                 // exact), while the second leads with v3 as specified.
                 tris.push([v2, v0, v1]);
                 tris.push([v3, v0, v2]);
-                let _ = v1;
                 i += 4;
             }
             Ok(tris)
@@ -2461,7 +2460,6 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
                 // (both rotated to lead with it, cyclically).
                 tris.push([v3, v0, v1]);
                 tris.push([v3, v2, v0]);
-                let _ = v1;
                 i += 2;
             }
             Ok(tris)
@@ -2477,6 +2475,25 @@ pub fn triangulate(prim: PrimitiveType, vertex_count: usize) -> Result<Vec<Trian
             }
             Ok(tris)
         }
+    }
+}
+
+/// For each triangle [`triangulate`] emits for a quad or polygon primitive,
+/// the vertex whose colour `SHADE_MODEL FLAT` must use (the spec's `v3` for
+/// `QUADS`/`QUAD_STRIP`, `vn` for `POLYGON`): a triangle's leading vertex
+/// carries the flat colour, and the decomposition cannot always lead with
+/// the provoking vertex because that vertex is not always one of its
+/// corners. Empty for every other primitive (their last-vertex rule is met
+/// by the leading rotation alone).
+fn flat_provoking_sources(prim: PrimitiveType, vertex_count: usize) -> Vec<usize> {
+    let n = vertex_count;
+    match prim {
+        PrimitiveType::Quads => (0..n / 4).flat_map(|q| [4 * q + 3, 4 * q + 3]).collect(),
+        PrimitiveType::QuadStrip => (0..n.saturating_sub(2) / 2)
+            .flat_map(|q| [2 * q + 3, 2 * q + 3])
+            .collect(),
+        PrimitiveType::Polygon => (1..n.saturating_sub(1)).map(|_| n - 1).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -9080,6 +9097,17 @@ impl Renderer {
             vbuf.push(to_gpu(v));
         }
 
+        // Flat shading takes the quad's/polygon's own provoking vertex
+        // (`v3` / `vn`), which a decomposed triangle may not contain: give
+        // each such triangle's leading vertex that vertex's colour.
+        if state.raster.shade_model == ShadeModel::Flat {
+            for (t, &src) in flat_provoking_sources(prim, verts.len()).iter().enumerate() {
+                if let (Some(v), Some(lead)) = (verts.get(src), vbuf.get_mut(3 * t)) {
+                    lead.color = to_gpu(v).color;
+                }
+            }
+        }
+
         self.submit_draw(state, id, def, topology, vbuf, true)
     }
 
@@ -9375,6 +9403,17 @@ impl Renderer {
                 return Err(RenderError::ShortPayload("primitive vertex index"));
             };
             vbuf.push(to_gpu(v));
+        }
+
+        // Flat shading takes the quad's/polygon's own provoking vertex
+        // (`v3` / `vn`), which a decomposed triangle may not contain: give
+        // each such triangle's leading vertex that vertex's colour.
+        if state.raster.shade_model == ShadeModel::Flat {
+            for (t, &src) in flat_provoking_sources(prim, verts.len()).iter().enumerate() {
+                if let (Some(v), Some(lead)) = (verts.get(src), vbuf.get_mut(3 * t)) {
+                    lead.color = to_gpu(v).color;
+                }
+            }
         }
 
         self.submit_draw(state, id, def, topology, vbuf, false)
@@ -15466,12 +15505,46 @@ mod tests {
     }
 
     #[test]
-    fn quads_split_normatively_with_v3_as_the_provoking_vertex() {
+    fn quads_split_into_the_two_normative_triangles() {
         let tris = triangulate(PrimitiveType::Quads, 4).unwrap();
         // (v0 v1 v2), (v0 v2 v3): the second leads with v3 (flat colour);
         // the first cannot (v3 is not a corner), so it leads with v2 --
         // both cyclic rotations, winding-preserving.
         assert_eq!(tris, vec![[2, 0, 1], [3, 0, 2]]);
+    }
+
+    /// The vertex whose colour flat shading must use, per decomposed
+    /// triangle: `v3` for both triangles of every quad (or strip quad), `vn`
+    /// for each polygon fan triangle; nothing for the other primitives.
+    #[test]
+    fn flat_provoking_sources_follow_the_spec_for_quads_strips_and_polygons() {
+        assert_eq!(
+            flat_provoking_sources(PrimitiveType::Quads, 8),
+            vec![3, 3, 7, 7]
+        );
+        assert_eq!(
+            flat_provoking_sources(PrimitiveType::QuadStrip, 6),
+            vec![3, 3, 5, 5]
+        );
+        assert_eq!(
+            flat_provoking_sources(PrimitiveType::Polygon, 5),
+            vec![4, 4, 4]
+        );
+        assert!(flat_provoking_sources(PrimitiveType::Triangles, 6).is_empty());
+        // One source per emitted triangle, whatever the count.
+        for n in 0..12 {
+            for prim in [
+                PrimitiveType::Quads,
+                PrimitiveType::QuadStrip,
+                PrimitiveType::Polygon,
+            ] {
+                assert_eq!(
+                    flat_provoking_sources(prim, n).len(),
+                    triangulate(prim, n).unwrap().len(),
+                    "{prim:?} {n}"
+                );
+            }
+        }
     }
 
     #[test]
